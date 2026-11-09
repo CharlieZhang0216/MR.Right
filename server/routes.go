@@ -28,12 +28,14 @@ func (s *Server) Routes() http.Handler {
 		}
 	}
 	mux.HandleFunc("POST /api/internal/claim", internal(s.internalClaim))
+	mux.HandleFunc("GET /api/internal/rules", internal(s.internalRules))
 	mux.HandleFunc("POST /api/internal/precheck", internal(s.internalPrecheck))
 	mux.HandleFunc("POST /api/internal/approval", internal(s.internalApprovalWait))
 	mux.HandleFunc("POST /api/internal/step", internal(s.internalStep))
 	mux.HandleFunc("POST /api/internal/writeback", internal(s.internalWriteback))
 	mux.HandleFunc("POST /api/internal/finish", internal(s.internalFinish))
 	mux.HandleFunc("POST /api/internal/traffic", internal(s.internalTraffic))
+	mux.HandleFunc("POST /api/internal/llm", internal(s.internalLLM))
 
 	// 业务 API (JWT)
 	mux.HandleFunc("GET /api/tasks", s.requireAuth(s.listTasks))
