@@ -1,0 +1,396 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"time"
+)
+
+// ---------- tasks ----------
+
+func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT t.id, t.title, t.goal, t.scope, t.status, t.result, t.created_at, t.updated_at,
+		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id) AS findings,
+		       (SELECT count(*) FROM intents i WHERE i.task_id=t.id) AS intents
+		FROM tasks t ORDER BY created_at DESC LIMIT 100`)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id, title, goal, status, result string
+		var scope []byte
+		var created, updated time.Time
+		var nf, ni int
+		if err := rows.Scan(&id, &title, &goal, &scope, &status, &result, &created, &updated, &nf, &ni); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": id, "title": title, "goal": goal, "scope": jsonRaw(scope), "status": status,
+			"result": result, "created_at": created, "updated_at": updated,
+			"findings": nf, "intents": ni,
+		})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
+	req, err := decode[struct {
+		Title  string   `json:"title"`
+		Goal   string   `json:"goal"`
+		Scope  []string `json:"scope"`
+		Budget struct {
+			MaxRounds int `json:"max_rounds"`
+			Workers   int `json:"workers"`
+			MaxTurns  int `json:"max_turns"`
+		} `json:"budget"`
+		Start bool `json:"start"`
+	}](r)
+	if err != nil || req.Title == "" || len(req.Scope) == 0 {
+		writeErr(w, 400, "title and scope required")
+		return
+	}
+	if req.Budget.MaxRounds == 0 {
+		req.Budget.MaxRounds = 3
+	}
+	if req.Budget.Workers == 0 {
+		req.Budget.Workers = 2
+	}
+	if req.Budget.MaxTurns == 0 {
+		req.Budget.MaxTurns = 8
+	}
+	scopeB, _ := json.Marshal(req.Scope)
+	budgetB, _ := json.Marshal(req.Budget)
+	var id string
+	err = s.pool.QueryRow(r.Context(), `
+		INSERT INTO tasks(title, goal, scope, budget) VALUES($1,$2,$3,$4) RETURNING id`,
+		req.Title, req.Goal, scopeB, budgetB).Scan(&id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	s.logActivity(r.Context(), id, "", "system", map[string]any{"msg": "task created", "scope": req.Scope})
+	if req.Start {
+		s.startPlanner(id)
+	}
+	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var title, goal, status, result string
+	var scope, budget []byte
+	var created, updated time.Time
+	err := s.pool.QueryRow(r.Context(),
+		`SELECT title, goal, scope, status, budget, result, created_at, updated_at FROM tasks WHERE id=$1`, id).
+		Scan(&title, &goal, &scope, &status, &budget, &result, &created, &updated)
+	if err != nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"id": id, "title": title, "goal": goal, "scope": jsonRaw(scope), "status": status,
+		"budget": jsonRaw(budget), "result": result, "created_at": created, "updated_at": updated,
+	})
+}
+
+func (s *Server) controlTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	req, err := decode[struct {
+		Action string `json:"action"` // start|stop
+	}](r)
+	if err != nil {
+		writeErr(w, 400, "bad request")
+		return
+	}
+	switch req.Action {
+	case "start":
+		s.startPlanner(id)
+		writeJSON(w, 200, map[string]any{"ok": true})
+	case "stop":
+		s.stopPlanner(id)
+		writeJSON(w, 200, map[string]any{"ok": true})
+	default:
+		writeErr(w, 400, "unknown action")
+	}
+}
+
+func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.stopPlanner(id)
+	s.stopSandbox(id)
+	if _, err := s.pool.Exec(r.Context(), `DELETE FROM tasks WHERE id=$1`, id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) taskActivity(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	after := atoi64(r.URL.Query().Get("after"))
+	rows, err := s.pool.Query(r.Context(),
+		`SELECT id, intent_id, kind, payload, created_at FROM activity WHERE task_id=$1 AND id>$2 ORDER BY id LIMIT 500`,
+		id, after)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var aid int64
+		var intentID, kind string
+		var payload []byte
+		var ts time.Time
+		if err := rows.Scan(&aid, &intentID, &kind, &payload, &ts); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{"id": aid, "intent_id": intentID, "kind": kind, "payload": jsonRaw(payload), "ts": ts.UnixMilli()})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) taskAssets(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rows, err := s.pool.Query(r.Context(),
+		`SELECT id, kind, value, meta, created_at FROM assets WHERE task_id=$1 ORDER BY created_at`, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var aid, kind, value, meta string
+		var ts time.Time
+		if err := rows.Scan(&aid, &kind, &value, &meta, &ts); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{"id": aid, "kind": kind, "value": value, "meta": meta, "created_at": ts})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rows, err := s.pool.Query(r.Context(),
+		`SELECT id, intent_id, title, severity, detail, evidence, status, created_at
+		 FROM findings WHERE task_id=$1 ORDER BY created_at`, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var fid, intentID, title, sev, detail, ev, status string
+		var ts time.Time
+		if err := rows.Scan(&fid, &intentID, &title, &sev, &detail, &ev, &status, &ts); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": fid, "intent_id": intentID, "title": title, "severity": sev,
+			"detail": detail, "evidence": ev, "status": status, "created_at": ts,
+		})
+	}
+	writeJSON(w, 200, out)
+}
+
+// ---------- findings ----------
+
+func (s *Server) listFindings(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT f.id, f.task_id, t.title, f.title, f.severity, f.status, f.created_at
+		FROM findings f JOIN tasks t ON t.id=f.task_id ORDER BY f.created_at DESC LIMIT 200`)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var fid, tid, ttitle, ftitle, sev, status string
+		var ts time.Time
+		if err := rows.Scan(&fid, &tid, &ttitle, &ftitle, &sev, &status, &ts); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{"id": fid, "task_id": tid, "task_title": ttitle, "title": ftitle, "severity": sev, "status": status, "created_at": ts})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	req, err := decode[struct {
+		Status string `json:"status"`
+	}](r)
+	if err != nil || req.Status == "" {
+		writeErr(w, 400, "status required")
+		return
+	}
+	if _, err := s.pool.Exec(r.Context(), `UPDATE findings SET status=$2 WHERE id=$1`, id, req.Status); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ---------- approvals ----------
+
+func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT id, task_id, intent_id, tool, command, rule_name, status, created_at, decided_at
+		FROM approvals ORDER BY created_at DESC LIMIT 100`)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id, tid, iid, tool, cmd, rule, status string
+		var created time.Time
+		var decided *time.Time
+		if err := rows.Scan(&id, &tid, &iid, &tool, &cmd, &rule, &status, &created, &decided); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": id, "task_id": tid, "intent_id": iid, "tool": tool, "command": cmd,
+			"rule_name": rule, "status": status, "created_at": created, "decided_at": decided,
+		})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	req, err := decode[struct {
+		Decision string `json:"decision"` // approved | denied
+	}](r)
+	if err != nil || (req.Decision != "approved" && req.Decision != "denied") {
+		writeErr(w, 400, "decision must be approved|denied")
+		return
+	}
+	user := s.whoAmI(r)
+	tag, err := s.pool.Exec(r.Context(), `
+		UPDATE approvals SET status=$2, decided_by=$3, decided_at=now()
+		WHERE id=$1 AND status='pending'`, id, req.Decision, user)
+	if err != nil || tag.RowsAffected() == 0 {
+		writeErr(w, 409, "approval not pending")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ---------- rules ----------
+
+func (s *Server) listRules(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT id, name, target, type, pattern, action, message, priority, builtin, enabled
+		FROM intercept_rules ORDER BY priority, id`)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id int64
+		var name, target, typ, pattern, action, msg string
+		var prio int
+		var builtin, enabled bool
+		if err := rows.Scan(&id, &name, &target, &typ, &pattern, &action, &msg, &prio, &builtin, &enabled); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": id, "name": name, "target": target, "type": typ, "pattern": pattern,
+			"action": action, "message": msg, "priority": prio, "builtin": builtin, "enabled": enabled,
+		})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) toggleRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	// 厂商底线(priority=1 的 host deny)不可禁用 —— 平台底线不容租户配置突破
+	var prio int
+	var action, target string
+	if err := s.pool.QueryRow(r.Context(),
+		`SELECT priority, action, target FROM intercept_rules WHERE id=$1`, id).Scan(&prio, &action, &target); err != nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	if prio <= 1 && action == "deny" && target == "host" {
+		writeErr(w, 403, "vendor baseline rules cannot be disabled")
+		return
+	}
+	if _, err := s.pool.Exec(r.Context(),
+		`UPDATE intercept_rules SET enabled = NOT enabled WHERE id=$1`, id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ---------- traffic ----------
+
+func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
+	taskID := r.URL.Query().Get("task_id")
+	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at FROM traffic`
+	args := []any{}
+	if taskID != "" {
+		q += ` WHERE task_id=$1`
+		args = append(args, taskID)
+	}
+	q += ` ORDER BY id DESC LIMIT 300`
+	rows, err := s.pool.Query(r.Context(), q, args...)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id int64
+		var tid, host, method, url, denyReason string
+		var code int
+		var denied bool
+		var dur int64
+		var ts time.Time
+		if err := rows.Scan(&id, &tid, &host, &method, &url, &code, &denied, &denyReason, &dur, &ts); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": id, "task_id": tid, "host": host, "method": method, "url": url,
+			"status_code": code, "denied": denied, "deny_reason": denyReason,
+			"duration_ms": dur, "created_at": ts,
+		})
+	}
+	writeJSON(w, 200, out)
+}
+
+// ---------- stats ----------
+
+func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
+	ctx := context.Background()
+	var tasks, running, findings, open, traffic, denied int
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM tasks`).Scan(&tasks)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE status='running'`).Scan(&running)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings`).Scan(&findings)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE status='open'`).Scan(&open)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic`).Scan(&traffic)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic WHERE denied`).Scan(&denied)
+	var pt, ct int
+	_ = s.pool.QueryRow(ctx, `SELECT coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0) FROM llm_usage`).Scan(&pt, &ct)
+	writeJSON(w, 200, map[string]any{
+		"tasks": tasks, "running": running, "findings": findings, "open_findings": open,
+		"traffic": traffic, "denied_traffic": denied,
+		"prompt_tokens": pt, "completion_tokens": ct,
+		"llm_enabled": s.setting(ctx, "llm.api_key", "") != "",
+	})
+}

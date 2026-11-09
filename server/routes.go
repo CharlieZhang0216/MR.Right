@@ -1,0 +1,88 @@
+package server
+
+import (
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+)
+
+// Routes 组装全部路由。/api/internal/* 用内部 token(注入 runner/egress), 其余走 JWT。
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+
+	// auth (免鉴权)
+	mux.HandleFunc("GET /api/auth/status", s.authStatus)
+	mux.HandleFunc("POST /api/auth/init", s.authInit)
+	mux.HandleFunc("POST /api/auth/login", s.authLogin)
+
+	// 内部 API (runner/egress → server)
+	internal := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Internal-Token") != s.cfg.InternalToken {
+				writeErr(w, http.StatusForbidden, "bad internal token")
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("POST /api/internal/claim", internal(s.internalClaim))
+	mux.HandleFunc("POST /api/internal/precheck", internal(s.internalPrecheck))
+	mux.HandleFunc("POST /api/internal/approval", internal(s.internalApprovalWait))
+	mux.HandleFunc("POST /api/internal/step", internal(s.internalStep))
+	mux.HandleFunc("POST /api/internal/writeback", internal(s.internalWriteback))
+	mux.HandleFunc("POST /api/internal/finish", internal(s.internalFinish))
+	mux.HandleFunc("POST /api/internal/traffic", internal(s.internalTraffic))
+
+	// 业务 API (JWT)
+	mux.HandleFunc("GET /api/tasks", s.requireAuth(s.listTasks))
+	mux.HandleFunc("POST /api/tasks", s.requireAuth(s.createTask))
+	mux.HandleFunc("GET /api/tasks/{id}", s.requireAuth(s.getTask))
+	mux.HandleFunc("POST /api/tasks/{id}/control", s.requireAuth(s.controlTask))
+	mux.HandleFunc("DELETE /api/tasks/{id}", s.requireAuth(s.deleteTask))
+	mux.HandleFunc("GET /api/tasks/{id}/activity", s.requireAuth(s.taskActivity))
+	mux.HandleFunc("GET /api/tasks/{id}/assets", s.requireAuth(s.taskAssets))
+	mux.HandleFunc("GET /api/tasks/{id}/findings", s.requireAuth(s.taskFindings))
+	mux.HandleFunc("GET /api/findings", s.requireAuth(s.listFindings))
+	mux.HandleFunc("PATCH /api/findings/{id}", s.requireAuth(s.patchFinding))
+	mux.HandleFunc("GET /api/approvals", s.requireAuth(s.listApprovals))
+	mux.HandleFunc("POST /api/approvals/{id}/decision", s.requireAuth(s.decideApproval))
+	mux.HandleFunc("GET /api/rules", s.requireAuth(s.listRules))
+	mux.HandleFunc("POST /api/rules/{id}/toggle", s.requireAuth(s.toggleRule))
+	mux.HandleFunc("GET /api/traffic", s.requireAuth(s.listTraffic))
+	mux.HandleFunc("GET /api/llm", s.requireAuth(s.getLLM))
+	mux.HandleFunc("PUT /api/llm", s.requireAuth(s.putLLM))
+	mux.HandleFunc("GET /api/stream/{id}", s.requireAuth(s.streamTask))
+	mux.HandleFunc("GET /api/stats", s.requireAuth(s.stats))
+
+	// 静态前端
+	webDir := "web"
+	if _, err := os.Stat(filepath.Join(webDir, "index.html")); err == nil {
+		mux.Handle("/", http.FileServer(http.FS(dirFS(webDir))))
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Write([]byte("MR.Right control plane. web/index.html not found (run from repo root)."))
+		})
+	}
+	return logMiddleware(mux)
+}
+
+func dirFS(dir string) fs.FS { return os.DirFS(dir) }
+
+func logMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/stream" || len(r.URL.Path) > 10 && r.URL.Path[:11] == "/api/stream" {
+			next.ServeHTTP(w, r) // SSE 不记访问日志
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func decode[T any](r *http.Request) (T, error) {
+	var v T
+	err := json.NewDecoder(r.Body).Decode(&v)
+	return v, err
+}

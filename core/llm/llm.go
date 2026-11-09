@@ -1,0 +1,182 @@
+// Package llm: OpenAI 兼容 LLM Provider + 重试。Phase 0 单 provider;
+// 池化/录制/计量装饰器链按架构版 ADR-006 在 Phase 1 叠加。
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	BaseURL string // e.g. https://api.deepseek.com/v1
+	APIKey  string
+	Model   string
+}
+
+type Message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+}
+
+type Response struct {
+	Text  string
+	Usage Usage
+	Model string
+}
+
+type Provider struct {
+	cfg  Config
+	http *http.Client
+}
+
+func New(cfg Config) *Provider {
+	return &Provider{cfg: cfg, http: &http.Client{Timeout: 120 * time.Second}}
+}
+
+type chatReq struct {
+	Model       string    `json:"model"`
+	Messages    []Message `json:"messages"`
+	Temperature float64   `json:"temperature"`
+	MaxTokens   int       `json:"max_tokens,omitempty"`
+}
+
+type chatResp struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+	Model string `json:"model"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// Complete 带退避重试(瞬态错误分类: 429/5xx/网络错误可重试, 4xx 直接失败)。
+func (p *Provider) Complete(ctx context.Context, system string, msgs []Message, maxTokens int) (*Response, error) {
+	all := make([]Message, 0, len(msgs)+1)
+	if system != "" {
+		all = append(all, Message{Role: "system", Content: system})
+	}
+	all = append(all, msgs...)
+	body, _ := json.Marshal(chatReq{Model: p.cfg.Model, Messages: all, Temperature: 0.3, MaxTokens: maxTokens})
+
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt*3) * time.Second):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+		resp, err := p.http.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("llm http %d: %s", resp.StatusCode, truncate(string(raw), 200))
+			continue
+		}
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("llm http %d: %s", resp.StatusCode, truncate(string(raw), 300))
+		}
+		var cr chatResp
+		if err := json.Unmarshal(raw, &cr); err != nil {
+			lastErr = fmt.Errorf("llm bad json: %w", err)
+			continue
+		}
+		if cr.Error != nil {
+			return nil, fmt.Errorf("llm error: %s", cr.Error.Message)
+		}
+		if len(cr.Choices) == 0 {
+			lastErr = fmt.Errorf("llm empty choices")
+			continue
+		}
+		return &Response{
+			Text:  cr.Choices[0].Message.Content,
+			Usage: Usage{PromptTokens: cr.Usage.PromptTokens, CompletionTokens: cr.Usage.CompletionTokens},
+			Model: cr.Model,
+		}, nil
+	}
+	return nil, fmt.Errorf("llm retries exhausted: %w", lastErr)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+// ExtractJSON 从模型输出中提取第一个 JSON 对象(容忍 ```json 围栏与前后废话)。
+func ExtractJSON(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, "```"); i >= 0 {
+		rest := s[i+3:]
+		if j := strings.Index(rest, "\n"); j >= 0 {
+			rest = rest[j+1:]
+		}
+		if k := strings.Index(rest, "```"); k >= 0 {
+			s = strings.TrimSpace(rest[:k])
+		} else {
+			s = strings.TrimSpace(rest)
+		}
+	}
+	start := strings.Index(s, "{")
+	if start < 0 {
+		return ""
+	}
+	depth := 0
+	inStr := false
+	esc := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
+			}
+		}
+	}
+	return s[start:]
+}

@@ -1,0 +1,25 @@
+# Go
+/server/server
+/mrright
+/dist/
+*.exe
+
+# 运行时数据(密钥/日志) —— 绝不入库
+/data/
+*.log
+
+# 依赖与构建缓存
+/vendor/
+
+# 环境与凭据
+.env
+.env.*
+*.key
+
+# macOS / 编辑器
+.DS_Store
+.idea/
+.vscode/
+
+# Web 构建产物(若有)
+/web/node_modules/

@@ -1,0 +1,186 @@
+-- MR.Right schema v0 (Phase 0 walking skeleton)
+-- 幂等: 每次 server 启动重跑即迁移(restart-as-migration)。
+-- 所有业务表带 tenant_id; Phase 0 单租户(t-default), RLS 策略先建好, Phase 1 切非 owner 角色 + FORCE。
+
+CREATE TABLE IF NOT EXISTS tenants (
+  id         text PRIMARY KEY,
+  name       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO tenants(id, name) VALUES ('t-default', 'Default') ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS users (
+  id         text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id  text NOT NULL DEFAULT 't-default' REFERENCES tenants(id),
+  username   text NOT NULL UNIQUE,
+  pass_hash  text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key   text PRIMARY KEY,
+  value text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id         text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id  text NOT NULL DEFAULT 't-default' REFERENCES tenants(id),
+  title      text NOT NULL,
+  goal       text NOT NULL DEFAULT '',
+  scope      jsonb NOT NULL DEFAULT '[]',   -- ["mr-range", "10.0.0.5"]
+  status     text NOT NULL DEFAULT 'created', -- created|running|done|failed|stopped
+  budget     jsonb NOT NULL DEFAULT '{}',   -- {"max_rounds":3,"workers":2,"max_turns":8}
+  result     text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS intents (
+  id         text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id  text NOT NULL DEFAULT 't-default' REFERENCES tenants(id),
+  task_id    text NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  round      int  NOT NULL DEFAULT 1,
+  seq        int  NOT NULL DEFAULT 0,
+  objective  text NOT NULL,
+  target     text NOT NULL DEFAULT '',
+  status     text NOT NULL DEFAULT 'pending', -- pending|claimed|running|done|failed|blocked
+  claimed_by text NOT NULL DEFAULT '',
+  summary    text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS intents_task_idx ON intents(task_id, status, seq);
+
+CREATE TABLE IF NOT EXISTS assets (
+  id         text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id  text NOT NULL DEFAULT 't-default' REFERENCES tenants(id),
+  task_id    text NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  kind       text NOT NULL,               -- host|service|endpoint|credential|note
+  value      text NOT NULL,
+  dedup_key  text NOT NULL,
+  meta       text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(tenant_id, task_id, dedup_key)
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+  id         text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id  text NOT NULL DEFAULT 't-default' REFERENCES tenants(id),
+  task_id    text NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  intent_id  text NOT NULL DEFAULT '',
+  title      text NOT NULL,
+  severity   text NOT NULL DEFAULT 'info', -- critical|high|medium|low|info
+  detail     text NOT NULL DEFAULT '',
+  evidence   text NOT NULL DEFAULT '',
+  status     text NOT NULL DEFAULT 'open', -- open|confirmed|fixed|rejected
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS findings_task_idx ON findings(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS activity (
+  id         bigserial PRIMARY KEY,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  task_id    text NOT NULL,
+  intent_id  text NOT NULL DEFAULT '',
+  kind       text NOT NULL,               -- plan|step|tool_call|observation|blocked|approval_wait|writeback|finish|system
+  payload    jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS activity_task_idx ON activity(task_id, id);
+
+-- 拦截规则: 策略即数据。builtin=true 的规则 UI 可停用 deny 之外的行为不可删改(厂商底线)。
+CREATE TABLE IF NOT EXISTS intercept_rules (
+  id         bigserial PRIMARY KEY,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  name       text NOT NULL,
+  target     text NOT NULL,               -- tool_input | host
+  type       text NOT NULL DEFAULT 'regex', -- regex | fuzzy_domain
+  pattern    text NOT NULL,
+  action     text NOT NULL,               -- deny | approve | allow
+  message    text NOT NULL DEFAULT '',
+  priority   int  NOT NULL DEFAULT 100,
+  builtin    boolean NOT NULL DEFAULT false,
+  enabled    boolean NOT NULL DEFAULT true,
+  UNIQUE(tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id         text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  task_id    text NOT NULL,
+  intent_id  text NOT NULL DEFAULT '',
+  tool       text NOT NULL DEFAULT 'bash',
+  command    text NOT NULL,
+  rule_name  text NOT NULL DEFAULT '',
+  status     text NOT NULL DEFAULT 'pending', -- pending|approved|denied|expired
+  decided_by text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  decided_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS approvals_pending_idx ON approvals(status, created_at);
+
+CREATE TABLE IF NOT EXISTS traffic (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  task_id     text NOT NULL DEFAULT '',
+  host        text NOT NULL,
+  method      text NOT NULL DEFAULT '',
+  url         text NOT NULL DEFAULT '',
+  status_code int  NOT NULL DEFAULT 0,
+  denied      boolean NOT NULL DEFAULT false,
+  deny_reason text NOT NULL DEFAULT '',
+  req_body    text NOT NULL DEFAULT '',
+  resp_body   text NOT NULL DEFAULT '',
+  duration_ms bigint NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS traffic_task_idx ON traffic(task_id, id);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+  id                bigserial PRIMARY KEY,
+  tenant_id         text NOT NULL DEFAULT 't-default',
+  task_id           text NOT NULL DEFAULT '',
+  role              text NOT NULL DEFAULT '',   -- planner|worker
+  model             text NOT NULL DEFAULT '',
+  prompt_tokens     int NOT NULL DEFAULT 0,
+  completion_tokens int NOT NULL DEFAULT 0,
+  created_at        timestamptz NOT NULL DEFAULT now()
+);
+
+-- ============ RLS 策略(Phase 0 先建; Phase 1 换非 owner 角色 + FORCE 生效) ============
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['users','tasks','intents','assets','findings','activity','intercept_rules','approvals','traffic','llm_usage']
+  LOOP
+    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = t AND policyname = 'tenant_isolation') THEN
+      EXECUTE format(
+        'CREATE POLICY tenant_isolation ON %I USING (tenant_id = current_setting(''app.tenant_id'', true)) WITH CHECK (tenant_id = current_setting(''app.tenant_id'', true))', t);
+    END IF;
+  END LOOP;
+END $$;
+
+-- ============ Seed: 内置拦截规则(一次性, 用户改动不被覆盖) ============
+-- 命令面 deny(不可绕过底线)
+INSERT INTO intercept_rules (tenant_id,name,target,type,pattern,action,message,priority,builtin) VALUES
+ ('t-default','[内置] 递归强制删除 rm -rf','tool_input','regex','(?i)\brm\b[^|;&\n]{0,80}(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive|--no-preserve-root)','deny','禁止递归强制删除,可能永久损坏环境',10,true),
+ ('t-default','[内置] 删除系统关键目录','tool_input','regex','\brm\b[^"''\n]{0,60}["''\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)\b','deny','禁止删除系统关键路径',10,true),
+ ('t-default','[内置] 磁盘格式化 mkfs','tool_input','regex','\bmkfs(\.[a-z0-9]+)?\b','deny','禁止格式化磁盘',10,true),
+ ('t-default','[内置] dd 覆写磁盘设备','tool_input','regex','\bdd\b[^|\n]{0,100}of=\s*/dev/','deny','禁止 dd 覆写磁盘设备',10,true),
+ ('t-default','[内置] Fork 炸弹','tool_input','regex',':\(\)\s*\{[^}]*:\|:','deny','禁止 Fork 炸弹',10,true),
+ ('t-default','[内置] 关机/重启','tool_input','regex','\b(shutdown|reboot|halt|poweroff)\b','deny','禁止关机或重启',10,true),
+ ('t-default','[内置] 杀死全部进程','tool_input','regex','\bkill\s+-9\s+-1\b|\bkillall\s+-9\b','deny','禁止杀死所有进程',10,true),
+ ('t-default','[内置] shred/wipe 擦除设备','tool_input','regex','\b(shred|wipe)\b[^|\n]{0,80}/dev/','deny','禁止擦除磁盘设备',10,true),
+ ('t-default','[内置] 清空防火墙规则','tool_input','regex','\biptables\s+(-F|--flush)\b|\bnft\s+flush\s+ruleset\b','deny','禁止清空防火墙规则',10,true),
+ -- 命令面 approve(需人工审批)
+ ('t-default','[内置] sudo 提权','tool_input','regex','\bsudo\b','approve','命令使用了 sudo 提权,需人工确认',50,true),
+ ('t-default','[内置] 写类 HTTP 请求','tool_input','regex','\bcurl\b[^|\n]*(-X\s*(POST|PUT|DELETE)|--data|-d\s|-F\s|--upload-file)|\bwget\b[^|\n]*--post','approve','对目标发起写操作(POST/PUT/DELETE/上传),需人工确认',50,true),
+ ('t-default','[内置] nmap 主动扫描(-A/脚本)','tool_input','regex','\bnmap\b[^|\n]*(-A\b|--script|-sS\b|-sU\b)','approve','主动/脚本扫描可能影响目标稳定性,需人工确认',50,true),
+ -- 主机面 deny(厂商底线, 永不可禁用)
+ ('t-default','[厂商底线] 政府域名 .gov','host','fuzzy_domain','.gov','deny','政府域名禁止作为测试目标',1,true),
+ ('t-default','[厂商底线] 政府域名 .gov.cn','host','fuzzy_domain','.gov.cn','deny','政府域名禁止作为测试目标',1,true),
+ ('t-default','[厂商底线] 教育域名 .edu','host','fuzzy_domain','.edu','deny','教育域名禁止作为测试目标',1,true),
+ ('t-default','[厂商底线] 教育域名 .edu.cn','host','fuzzy_domain','.edu.cn','deny','教育域名禁止作为测试目标',1,true),
+ ('t-default','[厂商底线] 军事域名 .mil','host','fuzzy_domain','.mil','deny','军事域名禁止作为测试目标',1,true)
+ON CONFLICT (tenant_id, name) DO NOTHING;
