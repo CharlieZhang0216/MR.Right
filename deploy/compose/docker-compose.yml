@@ -33,6 +33,15 @@ services:
       mrright-range-net:
         aliases: [mr-range]
 
+  # demo-store: Node.js 零售业务靶机(8 个业务逻辑漏洞), 与 mr-range 同待遇——
+  # 只挂 internal 靶场网, 无宿主端口映射, 沙箱唯一通路 = egress 代理。
+  demo-store:
+    image: mrright-beauty:latest   # 由 demo-store/Dockerfile 预构建
+    container_name: mr-beauty
+    networks:
+      mrright-range-net:
+        aliases: [demo-store]
+
   egress:
     image: mrright-runner:latest  # 沙箱镜像内含 egress 二进制
     container_name: mr-egress
