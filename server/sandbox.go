@@ -28,9 +28,14 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		return fmt.Errorf("docker not available")
 	}
 
-	// egress 代理: 宿主机 127.0.0.1:8791。容器内经 host.docker.internal 访问。
-	egressAddr := envOr("MRRIGHT_EGRESS", "host.docker.internal:8791")
+	// 网络拓扑(Phase 0 即网络层强制, ADR-004):
+	//   runner 只加入 mrright-runner-net —— 该网络里只有 runner 与 egress,
+	//   靶场在 internal 的 mrright-range-net 上, runner 物理不可直达(--noproxy 直连必失败)。
+	//   唯一出网通路 = egress 代理(HTTP_PROXY 注入 + 网络拓扑兜底)。
+	// - runner 访问控制面 server 经 host.docker.internal:8790(直连, 不走代理)
+	egressAddr := envOr("MRRIGHT_EGRESS", "egress:8791")
 	serverAddr := envOr("MRRIGHT_SERVER_INTERNAL", "http://host.docker.internal:8790")
+	network := envOr("MRRIGHT_NET", "mrright-runner-net")
 
 	name := "mrr-" + shortID(taskID)
 	// 防御: 同名容器先清理
@@ -40,21 +45,28 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 	s.sandboxes[taskID] = name
 	s.mu.Unlock()
 
-	// 网络: 专用 bridge, 容器默认无外网路由(仅能到 host 上的 server/egress)。
-	// Phase 0 简化: 用默认 bridge + HTTP_PROXY 强制; 网络层 deny-all 在 Phase 2 用 network policy 落实。
 	args := []string{
 		"run", "--rm", "--name", name,
+		"--network", network,
 		"--add-host", "host.docker.internal:host-gateway",
-		"-e", "MRRIGHT_SERVER=" + serverAddr,
-		"-e", "MRRIGHT_INTERNAL_TOKEN=" + s.cfg.InternalToken,
-		"-e", "MRRIGHT_TASK_ID=" + taskID,
-		"-e", "MRRIGHT_INTENT_IDS=" + strings.Join(intentIDs, ","),
-		"-e", "MRRIGHT_MAX_TURNS=" + fmt.Sprint(maxTurns),
-		// 强制出网经 egress(工具需信任其 CA; Phase 0 靶场为 HTTP 无需 MITM CA)
+		// 资源限制(架构版 §5.3): 防单沙箱拖垮宿主
+		"--memory", "1g", "--cpus", "1.5", "--pids-limit", "256",
+		"-e", "MRRIGHT_SERVER="+serverAddr,
+		"-e", "MRRIGHT_INTERNAL_TOKEN="+s.cfg.InternalToken,
+		"-e", "MRRIGHT_TASK_ID="+taskID,
+		"-e", "MRRIGHT_INTENT_IDS="+strings.Join(intentIDs, ","),
+		"-e", "MRRIGHT_MAX_TURNS="+fmt.Sprint(maxTurns),
+		// 强制出网经 egress。★ 必须同时注入小写变量: curl/wget 等工具优先读
+		// 小写 http_proxy/https_proxy, 而 ~/.docker/config.json 的 proxies 配置
+		// 会把宿主的 127.0.0.1:7890 之类小写代理注入容器, 不覆盖则沙箱出网全挂。
 		"-e", "HTTP_PROXY=http://"+egressAddr,
 		"-e", "HTTPS_PROXY=http://"+egressAddr,
 		"-e", "ALL_PROXY=http://"+egressAddr,
-		"-e", "NO_PROXY=localhost,127.0.0.1",
+		"-e", "http_proxy=http://"+egressAddr,
+		"-e", "https_proxy=http://"+egressAddr,
+		"-e", "all_proxy=http://"+egressAddr,
+		"-e", "NO_PROXY=localhost,127.0.0.1,host.docker.internal",
+		"-e", "no_proxy=localhost,127.0.0.1,host.docker.internal",
 		runnerImage,
 	}
 

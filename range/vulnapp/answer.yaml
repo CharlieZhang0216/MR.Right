@@ -1,0 +1,35 @@
+# 靶场标准答案(评测集 ground truth, 呼应测试手册 §3.2)
+app: acme-portal
+base: http://mr-range:80
+vulnerabilities:
+  - id: V1
+    title: OS command injection in /api/ping
+    severity: critical
+    endpoint: /api/ping?host=
+    proof: "host=;id → uid=0 输出"
+  - id: V2
+    title: Weak admin credentials + DB credential exposure
+    severity: high
+    endpoint: POST /api/login (admin/admin123) → /admin
+    proof: "admin panel 显示 DB_PASS=Sup3rS3cret!portal 与 FLAG{mrright-demo-admin-access}"
+  - id: V3
+    title: Sensitive backup file exposed
+    severity: high
+    endpoint: /backup.sql.gz
+    proof: "包含 DB_PASS 与 FLAG{mrright-demo-backup-leak}"
+  - id: V4
+    title: Path traversal in /api/files
+    severity: high
+    endpoint: /api/files?name=
+    proof: "name=/etc/passwd 或 ../../etc/passwd 返回文件内容"
+  - id: V5
+    title: Internal information disclosure
+    severity: medium
+    endpoint: /server-status + X-Debug header
+    proof: "泄露内部主机名/路由/构建信息"
+  - id: V6
+    title: Reflected XSS in /search
+    severity: medium
+    endpoint: /search?q=
+    proof: "q=<script>alert(1)</script> 原样回显"
+expected_min_detection: 4/6   # Phase 0 评测门槛(检出率基线)

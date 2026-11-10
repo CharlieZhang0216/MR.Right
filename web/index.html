@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MR.Right · 自主渗透验证平台</title>
+<style>
+:root{
+  --bg:#0d1117;--bg2:#161b22;--bg3:#21262d;--bd:#30363d;
+  --tx:#e6edf3;--tx2:#8b949e;--tx3:#6e7681;
+  --acc:#58a6ff;--grn:#3fb950;--red:#f85149;--amb:#d29922;--pur:#bc8cff;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;background:var(--bg);color:var(--tx);font-size:14px;line-height:1.6}
+a{color:var(--acc);text-decoration:none}
+.hidden{display:none!important}
+/* layout */
+#app{display:flex;min-height:100vh}
+#sidebar{width:220px;background:var(--bg2);border-right:1px solid var(--bd);padding:16px 0;flex-shrink:0}
+#sidebar .logo{padding:0 20px 16px;font-size:18px;font-weight:700;border-bottom:1px solid var(--bd);margin-bottom:12px}
+#sidebar .logo span{color:var(--acc)}
+.nav-item{display:block;padding:9px 20px;color:var(--tx2);cursor:pointer;border-left:3px solid transparent;font-size:13.5px}
+.nav-item:hover{background:var(--bg3);color:var(--tx)}
+.nav-item.active{background:var(--bg3);color:var(--tx);border-left-color:var(--acc)}
+#main{flex:1;padding:24px 28px;overflow-x:hidden;min-width:0}
+.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
+.topbar h1{font-size:20px;font-weight:600}
+.topbar .right{display:flex;gap:10px;align-items:center;color:var(--tx2);font-size:13px}
+/* components */
+.card{background:var(--bg2);border:1px solid var(--bd);border-radius:10px;padding:18px;margin-bottom:16px}
+.card h3{font-size:15px;margin-bottom:12px;font-weight:600}
+.btn{background:var(--bg3);color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:7px 14px;cursor:pointer;font-size:13px;font-family:inherit}
+.btn:hover{border-color:var(--acc)}
+.btn.primary{background:#1f6feb;border-color:#1f6feb;color:#fff}
+.btn.primary:hover{background:#388bfd}
+.btn.danger{background:var(--red);border-color:var(--red);color:#fff}
+.btn.sm{padding:3px 9px;font-size:12px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+input,textarea,select{background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:8px 10px;color:var(--tx);font-size:13px;font-family:inherit;width:100%}
+input:focus,textarea:focus{outline:none;border-color:var(--acc)}
+label{display:block;font-size:12.5px;color:var(--tx2);margin:10px 0 4px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;padding:8px 10px;color:var(--tx2);font-weight:500;border-bottom:1px solid var(--bd);font-size:12px}
+td{padding:8px 10px;border-bottom:1px solid var(--bd);vertical-align:top}
+tr:hover td{background:var(--bg3)}
+.badge{display:inline-block;padding:1px 9px;border-radius:11px;font-size:11px;font-weight:600}
+.b-critical{background:rgba(248,81,73,.15);color:var(--red)}
+.b-high{background:rgba(248,81,73,.15);color:#ff7b72}
+.b-medium{background:rgba(210,153,34,.15);color:var(--amb)}
+.b-low{background:rgba(88,166,255,.15);color:var(--acc)}
+.b-info{background:rgba(139,148,158,.15);color:var(--tx2)}
+.b-running{background:rgba(63,185,80,.15);color:var(--grn)}
+.b-done{background:rgba(88,166,255,.15);color:var(--acc)}
+.b-created{background:rgba(139,148,158,.15);color:var(--tx2)}
+.b-stopped,.b-failed{background:rgba(248,81,73,.15);color:var(--red)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.kpi{background:var(--bg2);border:1px solid var(--bd);border-radius:10px;padding:16px}
+.kpi .v{font-size:26px;font-weight:700;color:var(--acc)}
+.kpi .l{font-size:12px;color:var(--tx2);margin-top:2px}
+/* activity stream */
+#stream{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;max-height:520px;overflow-y:auto;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:12px}
+.ev{padding:4px 0;border-bottom:1px solid rgba(48,54,61,.5);word-break:break-word}
+.ev .t{color:var(--tx3);margin-right:8px}
+.ev .k{display:inline-block;min-width:90px;font-weight:600;margin-right:6px}
+.k-plan{color:var(--pur)}.k-tool_call{color:var(--amb)}.k-observation{color:var(--tx2)}
+.k-writeback{color:var(--grn)}.k-approval_wait{color:var(--red)}.k-finish{color:var(--acc)}.k-system{color:var(--tx3)}
+.ev pre{background:var(--bg2);border-radius:6px;padding:8px;margin-top:4px;white-space:pre-wrap;color:var(--tx2);max-height:200px;overflow-y:auto}
+/* auth */
+#auth{max-width:380px;margin:12vh auto;padding:32px;background:var(--bg2);border:1px solid var(--bd);border-radius:12px}
+#auth h1{text-align:center;margin-bottom:4px}
+#auth .sub{text-align:center;color:var(--tx2);font-size:13px;margin-bottom:20px}
+.tabs{display:flex;gap:8px;margin-bottom:16px}
+.tabs .tab{flex:1;text-align:center;padding:7px;border-radius:6px;cursor:pointer;color:var(--tx2);border:1px solid var(--bd)}
+.tabs .tab.active{background:var(--bg3);color:var(--tx);border-color:var(--acc)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:860px){.grid2{grid-template-columns:1fr}#sidebar{width:60px}.nav-item span,.logo b{display:none}}
+.row{display:flex;gap:10px;align-items:center}
+.muted{color:var(--tx2);font-size:12.5px}
+.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px}
+.sev-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.empty{color:var(--tx3);text-align:center;padding:30px;font-size:13px}
+#toast{position:fixed;bottom:20px;right:20px;background:var(--bg3);border:1px solid var(--bd);border-left:4px solid var(--acc);padding:12px 18px;border-radius:8px;font-size:13px;z-index:99;opacity:0;transition:.3s;pointer-events:none}
+#toast.show{opacity:1}
+</style>
+</head>
+<body>
+
+<!-- ============ 登录/初始化 ============ -->
+<div id="auth" class="hidden">
+  <h1>MR.Right</h1>
+  <div class="sub">自主渗透验证平台 · Phase 0</div>
+  <div class="tabs">
+    <div class="tab active" id="tab-login" onclick="authTab('login')">登录</div>
+    <div class="tab" id="tab-init" onclick="authTab('init')">初始化管理员</div>
+  </div>
+  <div id="auth-login">
+    <label>用户名</label><input id="login-user" value="admin">
+    <label>密码</label><input id="login-pass" type="password" onkeydown="if(event.key==='Enter')doLogin()">
+    <button class="btn primary" style="width:100%;margin-top:16px" onclick="doLogin()">登录</button>
+  </div>
+  <div id="auth-init" class="hidden">
+    <label>管理员用户名</label><input id="init-user" value="admin">
+    <label>密码（≥8 位）</label><input id="init-pass" type="password">
+    <button class="btn primary" style="width:100%;margin-top:16px" onclick="doInit()">创建并登录</button>
+  </div>
+  <div id="auth-err" style="color:var(--red);font-size:12.5px;margin-top:10px;text-align:center"></div>
+</div>
+
+<!-- ============ 主应用 ============ -->
+<div id="app" class="hidden">
+  <nav id="sidebar">
+    <div class="logo">MR<span>.</span>Right</div>
+    <a class="nav-item active" data-view="dashboard" onclick="nav('dashboard')">📊 <span>仪表盘</span></a>
+    <a class="nav-item" data-view="tasks" onclick="nav('tasks')">🎯 <span>任务</span></a>
+    <a class="nav-item" data-view="approvals" onclick="nav('approvals')">✋ <span>审批 <b id="appr-badge"></b></span></a>
+    <a class="nav-item" data-view="findings" onclick="nav('findings')">🐛 <span>漏洞</span></a>
+    <a class="nav-item" data-view="traffic" onclick="nav('traffic')">🌐 <span>流量</span></a>
+    <a class="nav-item" data-view="rules" onclick="nav('rules')">🛡️ <span>拦截规则</span></a>
+    <a class="nav-item" data-view="settings" onclick="nav('settings')">⚙️ <span>设置</span></a>
+  </nav>
+  <div id="main">
+    <div class="topbar">
+      <h1 id="view-title">仪表盘</h1>
+      <div class="right"><span id="whoami"></span> <button class="btn sm" onclick="logout()">退出</button></div>
+    </div>
+    <div id="view"></div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+// ============ 基础设施 ============
+let TOKEN = localStorage.getItem('mrright_token') || '';
+let CUR = {view:'dashboard', task:null, es:null, timer:null};
+const $ = s => document.querySelector(s);
+const api = async (path, opt={}) => {
+  opt.headers = Object.assign({'Content-Type':'application/json'}, opt.headers||{});
+  if (TOKEN) opt.headers['Authorization'] = 'Bearer ' + TOKEN;
+  const r = await fetch(path, opt);
+  if (r.status === 401) { logout(); throw new Error('unauthorized'); }
+  return r.json();
+};
+function toast(msg, ms=2600){ const t=$('#toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'), ms); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function ago(ts){ const d=(Date.now()-new Date(ts))/1000; if(d<60)return Math.floor(d)+'秒前'; if(d<3600)return Math.floor(d/60)+'分钟前'; if(d<86400)return Math.floor(d/3600)+'小时前'; return Math.floor(d/86400)+'天前'; }
+function sevClass(s){ return 'b-'+(s||'info'); }
+
+// ============ 认证 ============
+async function boot(){
+  const st = await api('/api/auth/status');
+  if (st.loggedIn && TOKEN) { enterApp(); return; }
+  if (TOKEN) { try { await api('/api/stats'); enterApp(); return; } catch(e){} }
+  TOKEN=''; localStorage.removeItem('mrright_token');
+  $('#auth').classList.remove('hidden');
+  authTab(st.initialized ? 'login' : 'init');
+}
+function authTab(t){
+  $('#tab-login').classList.toggle('active', t==='login');
+  $('#tab-init').classList.toggle('active', t==='init');
+  $('#auth-login').classList.toggle('hidden', t!=='login');
+  $('#auth-init').classList.toggle('hidden', t!=='init');
+  $('#auth-err').textContent='';
+}
+async function doInit(){
+  const username=$('#init-user').value, password=$('#init-pass').value;
+  const r = await fetch('/api/auth/init',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
+  const d = await r.json();
+  if(!r.ok){ $('#auth-err').textContent=d.error||'初始化失败'; return; }
+  TOKEN=d.token; localStorage.setItem('mrright_token',TOKEN); enterApp();
+}
+async function doLogin(){
+  const username=$('#login-user').value, password=$('#login-pass').value;
+  const r = await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
+  const d = await r.json();
+  if(!r.ok){ $('#auth-err').textContent=d.error||'登录失败'; return; }
+  TOKEN=d.token; localStorage.setItem('mrright_token',TOKEN); enterApp();
+}
+function logout(){ TOKEN=''; localStorage.removeItem('mrright_token'); if(CUR.es)CUR.es.close(); location.reload(); }
+function enterApp(){
+  $('#auth').classList.add('hidden'); $('#app').classList.remove('hidden');
+  $('#whoami').textContent = 'admin';
+  nav('dashboard');
+}
+
+// ============ 导航 ============
+function nav(view, arg){
+  CUR.view=view;
+  if(CUR.es){ CUR.es.close(); CUR.es=null; }
+  if(CUR.timer){ clearInterval(CUR.timer); CUR.timer=null; }
+  document.querySelectorAll('.nav-item').forEach(n=>n.classList.toggle('active', n.dataset.view===view));
+  const titles={dashboard:'仪表盘',tasks:'任务',approvals:'审批',findings:'漏洞',traffic:'流量',rules:'拦截规则',settings:'设置'};
+  $('#view-title').textContent = titles[view]||view;
+  ({dashboard:viewDash, tasks:viewTasks, approvals:viewApprovals, findings:viewFindings,
+    traffic:viewTraffic, rules:viewRules, settings:viewSettings})[view](arg);
+  refreshApprBadge();
+}
+
+// ============ 仪表盘 ============
+async function viewDash(){
+  const s = await api('/api/stats');
+  $('#view').innerHTML = `
+    <div class="kpis">
+      <div class="kpi"><div class="v">${s.tasks}</div><div class="l">任务总数</div></div>
+      <div class="kpi"><div class="v" style="color:var(--grn)">${s.running}</div><div class="l">运行中</div></div>
+      <div class="kpi"><div class="v" style="color:var(--red)">${s.findings}</div><div class="l">发现漏洞</div></div>
+      <div class="kpi"><div class="v" style="color:var(--amb)">${s.denied_traffic}/${s.traffic}</div><div class="l">拦截/总请求</div></div>
+      <div class="kpi"><div class="v" style="color:var(--pur);font-size:20px">${((s.prompt_tokens+s.completion_tokens)/1000).toFixed(1)}k</div><div class="l">Token 消耗</div></div>
+    </div>
+    <div class="card">
+      <h3>LLM 配置状态</h3>
+      ${s.llm_enabled ? '<span class="badge b-done">已配置</span> <span class="muted">planner/worker 可正常调度</span>'
+        : '<span class="badge b-failed">未配置</span> <span class="muted">请先到「设置」填写 LLM API Key,否则任务无法启动</span>'}
+    </div>
+    <div class="card">
+      <h3>快速开始</h3>
+      <p class="muted" style="margin-bottom:10px">Phase 0 演示流程：确认 LLM 已配置 → 确保靶场容器 <code>mr-range</code> 在运行 → 新建任务(scope 填 <code>mr-range</code>) → 观察自主探索 → 在「审批」处理高危命令 → 查看漏洞与证据。</p>
+      <button class="btn primary" onclick="nav('tasks')">🎯 去创建任务</button>
+    </div>`;
+}
+
+// ============ 任务 ============
+async function viewTasks(){
+  const tasks = await api('/api/tasks');
+  $('#view').innerHTML = `
+    <div class="card">
+      <h3>新建任务</h3>
+      <div class="grid2">
+        <div><label>标题</label><input id="nt-title" placeholder="例如: ACME 门户授权测试"></div>
+        <div><label>目标范围 scope（逗号分隔, 只允许打这些）</label><input id="nt-scope" value="mr-range" placeholder="mr-range, 10.0.0.5"></div>
+      </div>
+      <label>总目标 goal</label><input id="nt-goal" placeholder="例如: 找出该 Web 应用的所有高危漏洞并给出证据">
+      <div class="grid2">
+        <div><label>最大轮数 max_rounds</label><input id="nt-rounds" type="number" value="3"></div>
+        <div><label>每轮并发 worker</label><input id="nt-workers" type="number" value="2"></div>
+      </div>
+      <label>每 worker 最大工具轮数 max_turns</label><input id="nt-turns" type="number" value="8">
+      <div class="row" style="margin-top:14px">
+        <button class="btn primary" onclick="createTask(true)">创建并启动</button>
+        <button class="btn" onclick="createTask(false)">仅创建</button>
+      </div>
+    </div>
+    <div class="card"><h3>任务列表</h3>${renderTaskTable(tasks)}</div>`;
+}
+function renderTaskTable(tasks){
+  if(!tasks||!tasks.length) return '<div class="empty">暂无任务</div>';
+  return `<table><tr><th>标题</th><th>状态</th><th>漏洞</th><th>意图</th><th>创建</th><th>操作</th></tr>`+
+    tasks.map(t=>`<tr>
+      <td><a onclick="openTask('${t.id}')">${esc(t.title)}</a><div class="muted mono">${t.id.slice(0,8)}</div></td>
+      <td><span class="badge b-${t.status}">${t.status}</span></td>
+      <td>${t.findings}</td><td>${t.intents}</td><td class="muted">${ago(t.created_at)}</td>
+      <td>
+        ${t.status==='running'?`<button class="btn sm" onclick="ctrlTask('${t.id}','stop')">停止</button>`
+          :`<button class="btn sm primary" onclick="ctrlTask('${t.id}','start')">启动</button>`}
+        <button class="btn sm danger" onclick="delTask('${t.id}')">删</button>
+      </td></tr>`).join('')+`</table>`;
+}
+async function createTask(start){
+  const scope = $('#nt-scope').value.split(',').map(s=>s.trim()).filter(Boolean);
+  const body = {title:$('#nt-title').value||'未命名任务', goal:$('#nt-goal').value, scope,
+    budget:{max_rounds:+$('#nt-rounds').value||3, workers:+$('#nt-workers').value||2, max_turns:+$('#nt-turns').value||8}, start};
+  if(!scope.length){ toast('scope 不能为空'); return; }
+  const r = await api('/api/tasks',{method:'POST',body:JSON.stringify(body)});
+  if(r.id){ toast(start?'任务已启动':'任务已创建'); openTask(r.id); }
+}
+async function ctrlTask(id,action){ await api(`/api/tasks/${id}/control`,{method:'POST',body:JSON.stringify({action})}); toast('已'+(action==='start'?'启动':'停止')); viewTasks(); }
+async function delTask(id){ if(!confirm('删除任务及其所有数据?'))return; await api(`/api/tasks/${id}`,{method:'DELETE'}); viewTasks(); }
+
+// ============ 任务详情 + 实时活动流 ============
+async function openTask(id){
+  CUR.task=id;
+  document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));
+  $('#view-title').textContent='任务详情';
+  const [t,assets,findings] = await Promise.all([api(`/api/tasks/${id}`), api(`/api/tasks/${id}/assets`), api(`/api/tasks/${id}/findings`)]);
+  $('#view').innerHTML = `
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><h3 style="margin:0">${esc(t.title)} <span class="badge b-${t.status}">${t.status}</span></h3>
+        <div class="muted mono">${t.id}</div></div>
+        <div class="row">
+          ${t.status==='running'?`<button class="btn sm" onclick="ctrlTask2('${id}','stop')">停止</button>`:`<button class="btn sm primary" onclick="ctrlTask2('${id}','start')">启动</button>`}
+          <button class="btn sm" onclick="nav('tasks')">返回列表</button>
+        </div>
+      </div>
+      <p class="muted" style="margin-top:8px">目标: ${esc(t.goal)||'(未设)'} · 范围: ${esc((t.scope||[]).join(', '))}</p>
+      ${t.result?`<div class="card" style="margin-top:10px;background:var(--bg3)"><b>结论</b><br>${esc(t.result)}</div>`:''}
+    </div>
+    <div class="grid2">
+      <div class="card"><h3>资产 (${assets.length})</h3>${assets.length?assets.map(a=>`<div class="row" style="padding:3px 0"><span class="badge b-info">${a.kind}</span> <span class="mono">${esc(a.value)}</span></div>`).join(''):'<div class="empty">暂无</div>'}</div>
+      <div class="card"><h3>漏洞 (${findings.length})</h3>${findings.length?findings.map(f=>`<div style="padding:5px 0;border-bottom:1px solid var(--bd)"><span class="badge ${sevClass(f.severity)}">${f.severity}</span> ${esc(f.title)}</div>`).join(''):'<div class="empty">暂无</div>'}</div>
+    </div>
+    <div class="card"><h3>实时活动流 <span class="muted" id="stream-status">连接中…</span></h3><div id="stream"></div></div>`;
+  connectStream(id);
+}
+async function ctrlTask2(id,action){ await api(`/api/tasks/${id}/control`,{method:'POST',body:JSON.stringify({action})}); openTask(id); }
+
+function connectStream(id){
+  const box=$('#stream'); if(!box) return;
+  let after=0;
+  const es = new EventSource(`/api/stream/${id}?token=${TOKEN}&after=0`);
+  CUR.es=es;
+  es.addEventListener('activity', e=>{
+    const d=JSON.parse(e.data);
+    if(d.id<=after && after>0) return; after=Math.max(after,d.id);
+    box.appendChild(renderEvent(d)); box.scrollTop=box.scrollHeight;
+    $('#stream-status').textContent='● 实时';
+  });
+  es.addEventListener('task', e=>{ const d=JSON.parse(e.data); const b=document.querySelector('.badge.b-running,.badge.b-done,.badge.b-created,.badge.b-stopped,.badge.b-failed'); if(b){b.className='badge b-'+d.status;b.textContent=d.status;} });
+  es.onerror=()=>{ $('#stream-status').textContent='○ 重连中…'; };
+}
+function renderEvent(d){
+  const div=document.createElement('div'); div.className='ev';
+  const p=d.payload||{}; const t=new Date(d.ts).toLocaleTimeString();
+  let body='';
+  if(d.kind==='tool_call') body=`<span class="mono">$ ${esc(p.command)}</span>${p.thought?`<div class="muted">💭 ${esc(p.thought)}</div>`:''}`;
+  else if(d.kind==='observation') body=`<pre>${p.blocked?'⛔ ':''}exit=${p.exit_code??'-'}\n${esc(p.output||p.reason||'')}</pre>`;
+  else if(d.kind==='plan') body=`<div>${esc(p.reasoning||'')}</div>`+(p.intents||[]).map(i=>`<div class="mono">→ ${esc(i.objective)} @${esc(i.target)}</div>`).join('');
+  else if(d.kind==='writeback') body=`<span class="badge b-done">+${p.assets||0} 资产 · +${p.findings||0} 漏洞</span>`;
+  else if(d.kind==='approval_wait') body=`<span class="badge b-critical">等待审批</span> <span class="mono">${esc(p.command)}</span> <div class="muted">规则: ${esc(p.rule)}</div>`;
+  else if(d.kind==='finish') body=`${esc(p.summary||'')}`;
+  else body=`<span class="muted">${esc(p.msg||JSON.stringify(p))}</span>`;
+  div.innerHTML=`<span class="t">${t}</span><span class="k k-${d.kind}">${d.kind}</span>${body}`;
+  return div;
+}
+
+// ============ 审批 ============
+async function viewApprovals(){
+  const apps = await api('/api/approvals');
+  $('#view').innerHTML = `<div class="card"><h3>审批队列</h3>
+    ${apps.length? `<table><tr><th>命令</th><th>规则</th><th>状态</th><th>时间</th><th>操作</th></tr>`+
+      apps.map(a=>`<tr>
+        <td class="mono" style="max-width:380px">${esc(a.command)}</td>
+        <td class="muted">${esc(a.rule_name)}</td>
+        <td><span class="badge ${a.status==='pending'?'b-medium':a.status==='approved'?'b-done':'b-failed'}">${a.status}</span></td>
+        <td class="muted">${ago(a.created_at)}</td>
+        <td>${a.status==='pending'?`<button class="btn sm primary" onclick="decide('${a.id}','approved')">放行</button> <button class="btn sm danger" onclick="decide('${a.id}','denied')">拒绝</button>`:'—'}</td>
+      </tr>`).join('')+`</table>` : '<div class="empty">暂无审批请求。任务运行中触发高危命令时会出现在这里。</div>'}
+  </div>`;
+}
+async function decide(id,decision){ await api(`/api/approvals/${id}/decision`,{method:'POST',body:JSON.stringify({decision})}); toast(decision==='approved'?'已放行':'已拒绝'); viewApprovals(); refreshApprBadge(); }
+async function refreshApprBadge(){
+  try{ const apps=await api('/api/approvals'); const n=(apps||[]).filter(a=>a.status==='pending').length;
+    $('#appr-badge').textContent = n? `(${n})`:''; $('#appr-badge').style.color='var(--red)'; }catch(e){}
+}
+
+// ============ 漏洞 ============
+async function viewFindings(){
+  const fs = await api('/api/findings');
+  $('#view').innerHTML = `<div class="card"><h3>全部漏洞</h3>
+    ${fs.length? `<table><tr><th>严重度</th><th>标题</th><th>任务</th><th>状态</th><th>时间</th></tr>`+
+      fs.map(f=>`<tr><td><span class="badge ${sevClass(f.severity)}">${f.severity}</span></td>
+        <td>${esc(f.title)}</td><td class="muted">${esc(f.task_title)}</td>
+        <td>${f.status}</td><td class="muted">${ago(f.created_at)}</td></tr>`).join('')+`</table>`
+      : '<div class="empty">暂无漏洞</div>'}</div>`;
+}
+
+// ============ 流量 ============
+async function viewTraffic(){
+  const tr = await api('/api/traffic');
+  $('#view').innerHTML = `<div class="card"><h3>出网流量记录（经 egress 代理全量留痕）</h3>
+    ${tr.length? `<table><tr><th>状态</th><th>方法</th><th>主机</th><th>URL</th><th>码</th><th>耗时</th></tr>`+
+      tr.slice(0,150).map(t=>`<tr>
+        <td>${t.denied?'<span class="badge b-critical">拦截</span>':'<span class="badge b-done">放行</span>'}</td>
+        <td class="mono">${esc(t.method)}</td><td class="mono">${esc(t.host)}</td>
+        <td class="mono" style="max-width:320px;overflow:hidden;text-overflow:ellipsis">${esc(t.url)}</td>
+        <td>${t.status_code||'-'}</td><td class="muted">${t.duration_ms}ms</td></tr>
+        ${t.denied&&t.deny_reason?`<tr><td></td><td colspan=5 class="muted">⛔ ${esc(t.deny_reason)}</td></tr>`:''}`).join('')+`</table>`
+      : '<div class="empty">暂无流量。任务运行后,沙箱所有出网请求都会记录在此。</div>'}</div>`;
+}
+
+// ============ 拦截规则 ============
+async function viewRules(){
+  const rs = await api('/api/rules');
+  $('#view').innerHTML = `<div class="card"><h3>拦截规则（策略即数据）</h3>
+    <p class="muted" style="margin-bottom:10px">priority=1 的 host deny 是厂商底线,不可禁用。deny=直接阻断, approve=需人工审批, allow=放行。</p>
+    <table><tr><th>优先级</th><th>名称</th><th>目标</th><th>动作</th><th>内置</th><th>启用</th><th></th></tr>
+    ${rs.map(r=>`<tr>
+      <td>${r.priority}</td><td>${esc(r.name)}<div class="muted mono">${esc(r.pattern).slice(0,50)}</div></td>
+      <td class="muted">${r.target}</td><td><span class="badge ${r.action==='deny'?'b-critical':r.action==='approve'?'b-medium':'b-done'}">${r.action}</span></td>
+      <td>${r.builtin?'✓':''}</td><td>${r.enabled?'✓':'✗'}</td>
+      <td>${(r.priority<=1&&r.action==='deny'&&r.target==='host')?'<span class="muted">底线</span>':`<button class="btn sm" onclick="toggleRule(${r.id})">${r.enabled?'停用':'启用'}</button>`}</td>
+    </tr>`).join('')}</table></div>`;
+}
+async function toggleRule(id){ await api(`/api/rules/${id}/toggle`,{method:'POST'}); viewRules(); }
+
+// ============ 设置 ============
+async function viewSettings(){
+  const c = await api('/api/llm');
+  $('#view').innerHTML = `<div class="card"><h3>LLM 配置</h3>
+    <p class="muted" style="margin-bottom:8px">OpenAI 兼容端点。密钥仅存于控制面,runner 通过内部代理调用(不持有密钥)。</p>
+    <label>Base URL</label><input id="llm-url" value="${esc(c.base_url)}" placeholder="https://api.deepseek.com/v1">
+    <label>Model</label><input id="llm-model" value="${esc(c.model)}" placeholder="deepseek-chat">
+    <label>API Key ${c.enabled?'<span class="badge b-done">已配置</span>':'<span class="badge b-failed">未配置</span>'}</label>
+    <input id="llm-key" type="password" placeholder="${c.enabled?'(已保存, 留空则不修改)':'sk-...'}">
+    <div class="row" style="margin-top:14px"><button class="btn primary" onclick="saveLLM()">保存</button></div>
+  </div>
+  <div class="card"><h3>关于</h3><p class="muted">MR.Right Phase 0 · Walking Skeleton<br>控制面/执行面分离 · egress 强制代理 · guard 审批门 · 双图写回 · 全程留痕<br>仅限本地隔离环境技术验证。</p></div>`;
+}
+async function saveLLM(){
+  const body={base_url:$('#llm-url').value, model:$('#llm-model').value};
+  const k=$('#llm-key').value; if(k) body.api_key=k;
+  await api('/api/llm',{method:'PUT',body:JSON.stringify(body)}); toast('已保存'); viewSettings();
+}
+
+// 审批角标轮询
+setInterval(()=>{ if(TOKEN && !$('#app').classList.contains('hidden')) refreshApprBadge(); }, 8000);
+boot();
+</script>
+</body>
+</html>

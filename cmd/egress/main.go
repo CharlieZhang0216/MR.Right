@@ -40,6 +40,7 @@ type rule struct {
 type Proxy struct {
 	cfg config
 	http.Client
+	reportClient *http.Client // 直连上报 server(不走代理)
 
 	mu        sync.RWMutex
 	hostRules []rule
@@ -56,11 +57,16 @@ func main() {
 	flag.Parse()
 
 	p := &Proxy{cfg: cfg}
+	// egress 自身转发到目标必须直连(它自己就是代理, 绝不能再走 HTTP_PROXY 环境变量,
+	// 否则 docker config.json 注入的宿主代理会让转发全部失败)。
 	p.Transport = &http.Transport{
+		Proxy:                 nil, // ★ 直连, 不读环境代理
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 		ResponseHeaderTimeout: 60 * time.Second,
 		MaxIdleConns:          64,
 	}
+	// 上报 server 的 client 同样直连(host.docker.internal 不走代理)。
+	p.reportClient = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 
 	srv := &http.Server{Addr: cfg.listen, Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("[egress] MR.Right egress proxy listening on %s (server=%s)", cfg.listen, cfg.server)
@@ -110,7 +116,7 @@ func (p *Proxy) rules() []rule {
 func (p *Proxy) fetchRules() ([]rule, error) {
 	req, _ := http.NewRequest("GET", p.cfg.server+"/api/internal/rules", nil)
 	req.Header.Set("X-Internal-Token", p.cfg.internalTok)
-	resp, err := p.Client.Do(req)
+	resp, err := p.reportClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +290,7 @@ func (p *Proxy) postReport(rep trafficReport) {
 	req, _ := http.NewRequest("POST", p.cfg.server+"/api/internal/traffic", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Internal-Token", p.cfg.internalTok)
-	resp, err := p.Client.Do(req)
+	resp, err := p.reportClient.Do(req)
 	if err != nil {
 		log.Printf("[egress] report failed: %v", err)
 		return

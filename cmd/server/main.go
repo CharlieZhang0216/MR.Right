@@ -26,12 +26,15 @@ func main() {
 		*dsn = "postgres://mrright:mrright-dev@127.0.0.1:5434/mrright?sslmode=disable"
 	}
 
-	// 内部 API token: 每次启动随机生成, 注入 runner/egress 容器环境。
-	itok := make([]byte, 24)
-	if _, err := rand.Read(itok); err != nil {
-		log.Fatal(err)
+	// 内部 API token: 优先用环境变量(dev.sh 统一生成, 与 egress 共享); 否则随机生成。
+	internalToken := os.Getenv("MRRIGHT_INTERNAL_TOKEN")
+	if internalToken == "" {
+		itok := make([]byte, 24)
+		if _, err := rand.Read(itok); err != nil {
+			log.Fatal(err)
+		}
+		internalToken = hex.EncodeToString(itok)
 	}
-	internalToken := hex.EncodeToString(itok)
 
 	srv, err := server.New(server.Config{
 		Addr:          *addr,

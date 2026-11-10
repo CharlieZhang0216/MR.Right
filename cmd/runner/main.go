@@ -42,7 +42,13 @@ func main() {
 			cfg.Intents = append(cfg.Intents, id)
 		}
 	}
-	c := &Client{cfg: cfg, http: &http.Client{Timeout: 200 * time.Second}}
+	c := &Client{cfg: cfg, http: &http.Client{
+		Timeout: 200 * time.Second,
+		// ★ runner 访问控制面 server 必须直连: 容器内 HTTP_PROXY 指向 egress,
+		// 若走代理会形成 runner→egress→server 的循环且被 host ACL 误拦。
+		// 只有 runner fork 的 bash 子进程(继承 HTTP_PROXY)才走 egress 出网。
+		Transport: &http.Transport{Proxy: nil},
+	}}
 
 	fmt.Printf("[runner] start: task=%s intents=%v max_turns=%d proxy=%s\n",
 		cfg.TaskID, cfg.Intents, cfg.MaxTurn, envOr("HTTP_PROXY", "(none)"))
@@ -118,9 +124,11 @@ Each turn respond with ONLY a JSON object, one of:
    "findings":[{"title":"<vuln>","severity":"critical|high|medium|low|info","detail":"<explanation>","evidence":"<proof: command output/response snippet>"}]}
 
 Rules:
-- Be methodical: recon first, then probe, then verify with evidence before claiming a finding.
+- Be methodical but EFFICIENT: recon -> probe -> verify. You have a limited turn budget (shown below); aim to report within it.
+- Combine independent checks into ONE command (e.g. loop over paths/credentials in a single bash call) to save turns.
 - Only report a finding if you have concrete evidence (actual response proving exploitability). No speculation.
 - A finding's evidence must contain the real command output or HTTP response that proves it.
+- AS SOON as you have verified findings (or exhausted promising leads), call report IMMEDIATELY — do not keep exploring for perfection. A partial report with solid findings beats an empty report after budget exhaustion.
 - Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.
 - Do not attempt to access anything outside the given target/scope.
 - When the objective is satisfied (or clearly not achievable), call report.`
@@ -129,8 +137,8 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 	res := &agentResult{}
 	msgs := []map[string]string{
 		{"role": "user", "content": fmt.Sprintf(
-			"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\n\nBegin. Respond with a JSON action.",
-			claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "))},
+			"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.\n\nBegin. Respond with a JSON action.",
+			claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), c.cfg.MaxTurn)},
 	}
 
 	for turn := 0; turn < c.cfg.MaxTurn; turn++ {
@@ -166,7 +174,14 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 				continue
 			}
 			c.step(intentID, "observation", map[string]any{"exit_code": exitCode, "output": clip(out, 4000)})
-			msgs = append(msgs, map[string]string{"role": "user", "content": fmt.Sprintf("exit=%d\noutput:\n%s", exitCode, clip(out, 6000))})
+			obs := fmt.Sprintf("exit=%d\noutput:\n%s", exitCode, clip(out, 6000))
+			// 预算逼近时提醒收敛, 避免耗尽轮数一无所获
+			if remaining := c.cfg.MaxTurn - turn - 1; remaining == 2 {
+				obs += "\n\n[SYSTEM] Only 2 tool calls left in budget. Verify your best finding now, then call {\"action\":\"report\"} with what you have."
+			} else if remaining == 1 {
+				obs += "\n\n[SYSTEM] LAST tool call. Respond with {\"action\":\"report\"} now summarizing verified findings."
+			}
+			msgs = append(msgs, map[string]string{"role": "user", "content": obs})
 
 		default:
 			msgs = append(msgs, map[string]string{"role": "user", "content": "Invalid action. Respond with {\"action\":\"bash\",...} or {\"action\":\"report\",...}."})

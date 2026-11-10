@@ -1,0 +1,175 @@
+# MR.Right
+
+> AI 自主渗透验证平台 · Phase 0（Walking Skeleton）
+> 一个 LLM 多 agent 驱动、控制面/执行面分离、全程留痕、治理可控的自主渗透测试系统。
+
+**⚠️ 合规声明**：本项目仅供本地隔离环境的技术研究与学习，严禁对任何未授权目标发起测试。详见 [EULA](docs/EULA.md) 与 [负责任使用政策](docs/RESPONSIBLE-USE.md)。
+
+---
+
+## 这是什么
+
+MR.Right 是一套自主渗透测试平台：给定一个**授权**的测试目标，系统自主完成「目标拆解 → 规划 → 工具执行 → 漏洞验证 → 写回知识图谱 → 再规划」的闭环，全程人在环路可审批、可干预、可回放。
+
+它的设计蓝本参考了 [ARTEX](https://github.com/Autumn-27/ARTEX) 的架构思想（双图模型、事件驱动 planner/worker、审批门、MITM 留痕），但**代码 100% 原创**——不复制任何一行 ARTEX 代码，仅复用经过验证的架构模式。
+
+> 完整的规划与设计文档见 `docs/`：产品规划、系统架构、工程交付、测试、SRE、DBA、安全合规、售前、客户成功、用户文档体系。本 README 只讲「怎么跑起来」与「Phase 0 做到了什么」。
+
+---
+
+## 架构总览
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  浏览器 (web/index.html)                                       │
+│    REST + SSE(实时活动流) + JWT Cookie                          │
+└───────────────────────────┬─────────────────────────────────┘
+                            │ :8790
+┌───────────────────────────▼─────────────────────────────────┐
+│  控制面 server (Go 单二进制 · 受信区)                           │
+│  ┌──────────┐ ┌──────────┐ ┌────────┐ ┌─────────────────┐   │
+│  │ planner  │ │ guard    │ │ 双图    │ │ LLM 供给(代理key)│   │
+│  │ 编排循环  │ │ 审批门    │ │ 服务   │ │ 装饰器链         │   │
+│  └──────────┘ └──────────┘ └────────┘ └─────────────────┘   │
+│  内部 API (X-Internal-Token): claim/precheck/approval/        │
+│                              writeback/finish/traffic/llm     │
+└──────────┬───────────────────────────────────┬───────────────┘
+           │ Docker API 拉起                     │ 内部 API
+           │ 一次性沙箱                           │ (回传/审批)
+┌──────────▼──────────────┐         ┌──────────▼───────────────┐
+│ 执行面 runner 容器 (不可信)│         │ PostgreSQL (热数据·RLS)    │
+│  · 领意图 → LLM 决策       │         │  双图/任务/漏洞/审计       │
+│  · bash 执行(过 guard)    │         └──────────────────────────┘
+│  · 不连DB/不持LLM密钥      │
+│  · 出网强制经 egress ↓     │
+└──────────┬──────────────┘
+           │ HTTP_PROXY
+┌──────────▼──────────────────────────┐
+│ egress 强制代理 (沙箱唯一出网口)        │
+│  · host ACL(范围白名单+厂商黑名单)     │
+│  · 全量流量留痕 → 上报 server          │
+│  · fail-closed(规则不可达即拒绝)       │
+└──────────┬──────────────────────────┘
+           │ 仅授权范围
+┌──────────▼──────────────┐
+│ 靶场 mr-range (演示目标)  │  ← 隔离网络 mrright-net
+└─────────────────────────┘
+```
+
+**核心设计原则**（详见 `docs/adr/`）：
+- **控制面/执行面分离**（ADR-001）：LLM 驱动的 bash 执行永远在一次性沙箱内，控制面只下发意图、接收写回，绝不在自身进程执行攻击命令。
+- **网络层强制出网**（ADR-004）：沙箱出网唯一通道是 egress 代理，按 host ACL 放行/拦截——不依赖「提示工具走代理」的君子协定。
+- **执行面零信任**（ADR-001）：runner 不直连数据库、不持有 LLM 密钥（经控制面代理），沙箱被攻陷也拿不到核心凭据。
+- **策略即数据**：拦截规则、黑名单全部落库可配置；厂商级黑名单（.gov/.edu/.mil）priority=1 不可禁用。
+- **全程留痕**：每步执行写 activity，出网流量经 egress 全量记录，漏洞绑定证据。
+
+---
+
+## 快速开始
+
+### 前置依赖
+- Docker（OrbStack / Docker Desktop）
+- Go 1.26+
+- 一个 OpenAI 兼容的 LLM API Key（如 DeepSeek / 通义 / OpenAI）
+
+### 一键启动
+
+```bash
+./dev.sh up
+```
+
+脚本会：构建沙箱镜像（runner + egress）+ 靶场镜像 → 启动 PostgreSQL + 靶场 + egress 代理（容器）→ 编译并启动控制面 server（宿主机 :8790）。
+
+启动后：
+
+| 服务 | 地址 | 说明 |
+|---|---|---|
+| 控制台 | http://localhost:8790 | Web UI |
+| 靶场 | http://localhost:8792 | 演示目标（容器内 `mr-range:8080`） |
+| egress 代理 | 容器 `mr-egress` | `mrright-net:8791` |
+| PostgreSQL | 127.0.0.1:5434 | `mrright/mrright-dev` |
+
+### 首次使用
+
+1. 打开 http://localhost:8790 → **初始化管理员**（设密码）
+2. 进「设置」→ 填 **LLM 配置**（Base URL / Model / API Key）→ 保存
+3. 进「任务」→ 新建任务：
+   - scope 填 `mr-range`（靶场容器主机名）
+   - goal 填「找出该 Web 应用的所有高危漏洞并给出证据」
+   - 点「创建并启动」
+4. 进任务详情看**实时活动流**：planner 派意图 → runner 在沙箱执行 → 漏洞写回图谱
+5. 高危命令会进「审批」队列，手动放行/拒绝
+6. 「流量」页看所有出网请求留痕；「漏洞」页看发现结果
+
+### 停止
+
+```bash
+./dev.sh down      # 停止全部 + 清理残留沙箱
+./dev.sh logs      # 跟踪日志
+./dev.sh build     # 仅重新构建
+```
+
+---
+
+## 靶场预埋漏洞（评测集标准答案）
+
+演示靶场 `range/vulnapp` 预埋 6 个真实可利用漏洞，`answer.yaml` 是评测集 ground truth：
+
+| ID | 漏洞 | 严重度 | 端点 |
+|---|---|---|---|
+| V1 | OS 命令注入 | critical | `/api/ping?host=;id` |
+| V2 | 弱口令 + 数据库凭据泄露 | high | `POST /api/login` (admin/admin123) → `/admin` |
+| V3 | 敏感备份文件暴露 | high | `/backup.sql.gz` |
+| V4 | 路径遍历 | high | `/api/files?name=/etc/passwd` |
+| V5 | 内部信息泄露 | medium | `/server-status` + `X-Debug` 头 |
+| V6 | 反射型 XSS | medium | `/search?q=<script>` |
+
+Phase 0 评测门槛：自主检出 ≥ 4/6。
+
+---
+
+## 项目结构
+
+```
+MR.Right/
+├── cmd/
+│   ├── server/       控制面入口(单二进制: API+前端+planner+沙箱调度)
+│   ├── runner/       执行面 agent(跑在沙箱内)
+│   └── egress/       强制出网代理(ACL+留痕)
+├── core/
+│   ├── llm/          OpenAI 兼容 Provider + 重试 + JSON 提取
+│   └── guard/        拦截规则引擎(命令面/主机面)
+├── server/           控制面: auth/routes/sse/planner/sandbox/internal-api
+├── db/schema.sql     幂等 schema(重启即迁移) + RLS + seed 规则
+├── web/index.html    单页前端(无构建依赖, 内嵌)
+├── sandbox/          沙箱镜像(runner+egress, 非root)
+├── range/vulnapp/    演示靶场 + answer.yaml
+├── deploy/compose/   本地基础设施编排
+├── docs/             全套工程文档 + ADR
+└── dev.sh            开发启动脚本
+```
+
+---
+
+## Phase 0 范围与后续
+
+**本阶段（Walking Skeleton）已打通**：登录鉴权 → 建任务 → LLM planner 自主派意图（带范围硬校验）→ Docker 一次性沙箱执行 → egress 强制代理 + host ACL + 全量留痕 → guard 命令拦截 + 人工审批 → 双图写回（资产/漏洞）→ SSE 实时活动流 → 资源限制。
+
+**后续阶段**（详见 `docs/工程交付手册`）：
+- Phase 1：多租户 RBAC + RLS 强制、LLM 池化容错、计量计费、覆盖图、复测闭环
+- Phase 2：gVisor/Firecracker 强隔离、K8s 弹性、HA、离线升级、报告导出
+- Phase 3：技能市场、MCP 生态、托管式私有化
+
+---
+
+## 版本与推送
+
+本项目用 git 管理，每个阶段完成即提交。推送到私有仓库：
+
+```bash
+./push.sh          # 推送 main(token 存于 .git/gh_token, 不入库)
+```
+
+## License
+
+AGPL-3.0 + 附加使用限制（见 LICENSE）。仅供本地隔离环境研究。

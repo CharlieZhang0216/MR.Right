@@ -1,0 +1,64 @@
+# MR.Right 本地基础设施: PostgreSQL + 演示靶场 + egress 强制代理。
+#
+# 网络拓扑(Phase 0 的网络层强制出网, ADR-004 落实):
+#   mrright-runner-net : runner沙箱 + egress   —— runner 只能到达 egress
+#   mrright-range-net  : egress + 靶场(internal) —— 靶场只有 egress 能到达
+#   ⇒ runner 物理不可直达靶场, --noproxy 直连必然失败, 唯一通路 = egress 代理。
+#   server(控制面)在宿主机 :8790, 容器经 host.docker.internal 访问(OrbStack 特殊路由,
+#   与 docker 网络无关, 不受 internal 限制)。
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mrright-pg
+    environment:
+      POSTGRES_USER: mrright
+      POSTGRES_PASSWORD: mrright-dev
+      POSTGRES_DB: mrright
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mrright -d mrright"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  range:
+    image: mrright-range:latest   # 由 dev.sh 预构建
+    container_name: mr-range
+    # 靶场只挂在 internal 网络: 无宿主 NAT, 唯一通路是双挂的 egress 代理。
+    # 这是 ADR-004「网络层强制出网」的物理保证——沙箱 --noproxy 直连靶场必失败。
+    networks:
+      mrright-range-net:
+        aliases: [mr-range]
+
+  egress:
+    image: mrright-runner:latest  # 沙箱镜像内含 egress 二进制
+    container_name: mr-egress
+    entrypoint: ["/usr/local/bin/egress"]
+    command: ["-listen", "0.0.0.0:8791"]
+    environment:
+      MRRIGHT_SERVER: "http://host.docker.internal:8790"
+      MRRIGHT_INTERNAL_TOKEN: "${MRRIGHT_INTERNAL_TOKEN}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      mrright-runner-net:
+        aliases: [egress]
+      mrright-range-net:
+        aliases: [egress]
+    depends_on:
+      - range
+
+networks:
+  mrright-runner-net:
+    name: mrright-runner-net
+    driver: bridge
+  mrright-range-net:
+    name: mrright-range-net
+    driver: bridge
+    internal: true    # ★ 靶场网段无外网出口, 只有 egress 双挂可达
+
+volumes:
+  pgdata:

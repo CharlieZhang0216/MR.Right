@@ -23,3 +23,10 @@
 
 # Web 构建产物(若有)
 /web/node_modules/
+
+# 二进制与临时产物
+/bin/
+/logs/*.tmp
+/logs/*.pid
+/logs/cookie.txt
+dev.sh
