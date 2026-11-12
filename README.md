@@ -151,14 +151,29 @@ MR.Right/
 
 ---
 
-## Phase 0 范围与后续
+## 阶段进展
 
-**本阶段（Walking Skeleton）已打通**：登录鉴权 → 建任务 → LLM planner 自主派意图（带范围硬校验）→ Docker 一次性沙箱执行 → egress 强制代理 + host ACL + 全量留痕 → guard 命令拦截 + 人工审批 → 双图写回（资产/漏洞）→ SSE 实时活动流 → 资源限制。
+**Phase 0（Walking Skeleton）✅**：登录鉴权 → 建任务 → LLM planner 自主派意图（范围硬校验）→ Docker 一次性沙箱 → egress 强制代理 + host ACL + 全量留痕 → guard 命令拦截 + 人工审批 → 双图写回 → SSE 实时活动流。E2E 实测检出 mr-range 3/6。
 
-**后续阶段**（详见 `docs/工程交付手册`）：
-- Phase 1：多租户 RBAC + RLS 强制、LLM 池化容错、计量计费、覆盖图、复测闭环
-- Phase 2：gVisor/Firecracker 强隔离、K8s 弹性、HA、离线升级、报告导出
-- Phase 3：技能市场、MCP 生态、托管式私有化
+**Phase 1（检出率工程）✅**：审批记忆（94 次人工干预→1 次）、资产图回喂（跨轮沙箱不失忆）、写回去重、证据自检（拦截 CRITICAL 误报）、frontier 覆盖驱动。demo-store 命中率 1/8→5/8。详见 `docs/PHASE1-REPORT.md` + ADR-008。
+
+**Phase 2（预算深度 + 双层证据校验 + 评测体系）✅**：deep 意图模式（turn 翻倍 + 多步方法论）、动态扩展轮、控制面流量佐证（corroborated 三态）、审批记忆粒度可配置、**Evals 一键回归框架**。实测 demo-store **6/8**、mr-range **6/6 满分**，高危发现 100% 流量佐证、0 幻觉入库。详见 `docs/PHASE2-REPORT.md` + ADR-009/010。
+
+**Phase 3（规划）**：端点字典爆破（收 V3/V5 类隐蔽端点）、沙箱快照重放校验、Evals CI 门禁、iptables 透明劫持、MITM TLS 留痕。
+
+**平台化基建（规模化前）**：多租户 RBAC + RLS 强制、NATS JetStream、LLM 池化、完整双图。
+
+---
+
+## Evals 评测（一键回归）
+
+```bash
+python3 scripts/eval.py all                  # 双靶场全量回归
+python3 scripts/eval.py demo-store         # 单靶场
+python3 scripts/eval.py --score-only <tid> demo-store   # 重评分已有任务
+```
+
+Ground truth 在 `evals/*.yaml`（漏洞清单 + 命中特征 + 期望门槛），结果 JSON 落 `evals/results/`。当前基线：**demo-store 6/8，mr-range 6/6**。改动检出链路后必须跑一遍，分数下降即回归。
 
 ---
 

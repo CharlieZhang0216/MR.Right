@@ -86,6 +86,7 @@ type claimResp struct {
 	Target    string   `json:"target"`
 	Goal      string   `json:"goal"`
 	Scope     []string `json:"scope"`
+	Mode      string   `json:"mode"` // normal|deep (★ Phase 2: deep 翻倍预算)
 	// ★ Phase 1 资产图回喂: 跨轮沙箱共享的已发现资产与已报漏洞标题
 	KnownAssets []struct {
 		Kind  string `json:"kind"`
@@ -293,15 +294,36 @@ Rules:
 - Do not attempt to access anything outside the given target/scope.
 - When the objective is satisfied (or clearly not achievable), call report.`
 
+// ★ Phase 2 deep 意图方法论: 多步业务逻辑漏洞的通用打法(不含任何靶场特定提示)。
+const deepMethodology = `
+
+== DEEP MODE methodology (multi-step business-logic testing) ==
+This objective needs a chain of steps in ONE session. Work the chain in order:
+1. AUTHENTICATE first with known credentials (cookie jar AND Bearer token; note which the app actually honors).
+2. MAP the real attack surface: fetch the frontend pages/HTML/JS bundles and extract every form action, fetch()/axios URL and route — this reveals endpoints that blind path-guessing misses (profile updates, schedule/shift management, transfers/orders, password reset flows, exports).
+3. For each discovered endpoint: note the HTTP method + parameters, then test authorization boundaries — act as user A on resources belonging to user B; try adding/altering sensitive fields (role, status, owner ids, amounts) in update/create calls.
+4. VERIFY with a second account or a follow-up GET proving the state actually changed server-side. Evidence must show before/after.
+Keep every step's output — your report's evidence is cross-checked against real outputs.`
+
 func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 	res := &agentResult{}
+	// ★ Phase 2: deep 意图 turn 预算翻倍(server 端已对 deep 轮同步放大沙箱环境变量,
+	// 此处按意图粒度再放大一次, 兼容一轮混合 normal+deep 的情况)
+	maxTurn := c.cfg.MaxTurn
+	if claim.Mode == "deep" {
+		maxTurn = c.cfg.MaxTurn * 2
+	}
+	extra := ""
+	if claim.Mode == "deep" {
+		extra = deepMethodology
+	}
 	msgs := []map[string]string{
 		{"role": "user", "content": fmt.Sprintf(
-			"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s\n\nBegin. Respond with a JSON action.",
-			claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), c.cfg.MaxTurn, claim.knownContext())},
+			"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s%s\n\nBegin. Respond with a JSON action.",
+			claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), maxTurn, claim.knownContext(), extra)},
 	}
 
-	for turn := 0; turn < c.cfg.MaxTurn; turn++ {
+	for turn := 0; turn < maxTurn; turn++ {
 		text, err := c.llm(intentID, msgs)
 		if err != nil {
 			c.step(intentID, "system", map[string]any{"msg": "llm error", "err": err.Error()})
@@ -337,7 +359,7 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 			c.step(intentID, "observation", map[string]any{"exit_code": exitCode, "output": clip(out, 4000)})
 			obs := fmt.Sprintf("exit=%d\noutput:\n%s", exitCode, clip(out, 6000))
 			// 预算逼近时提醒收敛, 避免耗尽轮数一无所获
-			if remaining := c.cfg.MaxTurn - turn - 1; remaining == 2 {
+			if remaining := maxTurn - turn - 1; remaining == 2 {
 				obs += "\n\n[SYSTEM] Only 2 tool calls left in budget. Verify your best finding now, then call {\"action\":\"report\"} with what you have."
 			} else if remaining == 1 {
 				obs += "\n\n[SYSTEM] LAST tool call. Respond with {\"action\":\"report\"} now summarizing verified findings."

@@ -191,8 +191,21 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedup_key text NOT NULL DEFAULT ''
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS verified  boolean NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX IF NOT EXISTS findings_dedup_idx ON findings(task_id, dedup_key) WHERE dedup_key <> '';
 
--- ============ Phase 1 迁移(幂等) ============
--- 写回去重: 同任务同归一化标题只留一条, 冲突时 severity 取高
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedup_key text NOT NULL DEFAULT '';
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS verified  boolean NOT NULL DEFAULT false;
-CREATE UNIQUE INDEX IF NOT EXISTS findings_dedup_idx ON findings(task_id, dedup_key) WHERE dedup_key <> '';
+-- severity 排序函数: 写回去重冲突时取更高严重度
+CREATE OR REPLACE FUNCTION finding_sev_rank(s text) RETURNS int AS $$
+  SELECT CASE lower(s)
+    WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3
+    WHEN 'low' THEN 2 ELSE 1 END
+$$ LANGUAGE sql IMMUTABLE;
+
+-- ============ Phase 2 迁移(幂等) ============
+-- A: deep 意图模式(planner 可为多步业务漏洞意图申请翻倍 turn 预算)
+ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
+-- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;
+
+-- ============ Phase 2 迁移(幂等) ============
+-- A: deep 意图模式(planner 可为多步业务漏洞意图申请翻倍 turn 预算)
+ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
+-- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;

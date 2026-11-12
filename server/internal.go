@@ -56,12 +56,12 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var taskID, objective, target, goal string
+	var taskID, objective, target, goal, mode string
 	var scopeB []byte
 	err = s.pool.QueryRow(ctx, `
-		SELECT i.task_id, i.objective, i.target, t.goal, t.scope
+		SELECT i.task_id, i.objective, i.target, t.goal, t.scope, i.mode
 		FROM intents i JOIN tasks t ON t.id=i.task_id WHERE i.id=$1`, req.IntentID).
-		Scan(&taskID, &objective, &target, &goal, &scopeB)
+		Scan(&taskID, &objective, &target, &goal, &scopeB, &mode)
 	if err != nil {
 		writeErr(w, 404, "intent not found")
 		return
@@ -112,7 +112,7 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 	s.logActivity(ctx, taskID, req.IntentID, "system", map[string]any{"msg": "intent claimed by runner", "objective": objective})
 	writeJSON(w, 200, map[string]any{
 		"intent_id": req.IntentID, "task_id": taskID, "objective": objective,
-		"target": target, "goal": goal, "scope": scope,
+		"target": target, "goal": goal, "scope": scope, "mode": mode,
 		"known_assets":  known,
 		"found_titles": foundTitles,
 	})
@@ -152,24 +152,27 @@ func (s *Server) internalApprovalWait(w http.ResponseWriter, r *http.Request) {
 	// 背景: Phase 0 demo-store 实测 106 次工具调用触发 94 次审批等待, 登录类 POST
 	// 被规则反复拦截烧光预算。批准是「任务级信任授予」: 用户批准某规则一次, 即表示
 	// 接受该类动作在本任务内执行。拒绝同样记忆, 防止 worker 死循环重试。
-	var memStatus, memBy string
-	err = s.pool.QueryRow(ctx, `
-		SELECT status, coalesce(decided_by,'') FROM approvals
-		WHERE task_id=$1 AND rule_name=$2 AND status IN ('approved','denied')
-		ORDER BY coalesce(decided_at, created_at) DESC LIMIT 1`, req.TaskID, req.Rule).Scan(&memStatus, &memBy)
-	if err == nil && (memStatus == "approved" || memStatus == "denied") {
-		var id string
-		if err := s.pool.QueryRow(ctx, `
-			INSERT INTO approvals(task_id, intent_id, tool, command, rule_name, status, decided_by)
-			VALUES($1,$2,'bash',$3,$4,$5,'approval-memory') RETURNING id`,
-			req.TaskID, req.IntentID, req.Command, req.Rule, memStatus).Scan(&id); err == nil {
-			s.logActivity(ctx, req.TaskID, req.IntentID, "system", map[string]any{
-				"msg": "approval auto-" + memStatus + " by memory", "rule": req.Rule,
-				"original_decided_by": memBy, "approval_id": id,
-				"command": truncateStr(req.Command, 120),
-			})
-			writeJSON(w, 200, map[string]any{"id": id, "status": memStatus, "by_memory": true})
-			return
+	// ★ Phase 2-C: 粒度可配置 —— settings["approval.memory"]=off 时逐条人工审批。
+	if s.approvalMemoryOn(ctx) {
+		var memStatus, memBy string
+		err = s.pool.QueryRow(ctx, `
+			SELECT status, coalesce(decided_by,'') FROM approvals
+			WHERE task_id=$1 AND rule_name=$2 AND status IN ('approved','denied')
+			ORDER BY coalesce(decided_at, created_at) DESC LIMIT 1`, req.TaskID, req.Rule).Scan(&memStatus, &memBy)
+		if err == nil && (memStatus == "approved" || memStatus == "denied") {
+			var id string
+			if err := s.pool.QueryRow(ctx, `
+				INSERT INTO approvals(task_id, intent_id, tool, command, rule_name, status, decided_by)
+				VALUES($1,$2,'bash',$3,$4,$5,'approval-memory') RETURNING id`,
+				req.TaskID, req.IntentID, req.Command, req.Rule, memStatus).Scan(&id); err == nil {
+				s.logActivity(ctx, req.TaskID, req.IntentID, "system", map[string]any{
+					"msg": "approval auto-" + memStatus + " by memory", "rule": req.Rule,
+					"original_decided_by": memBy, "approval_id": id,
+					"command": truncateStr(req.Command, 120),
+				})
+				writeJSON(w, 200, map[string]any{"id": id, "status": memStatus, "by_memory": true})
+				return
+			}
 		}
 	}
 

@@ -120,19 +120,52 @@
 
 ---
 
-## Phase 0/1 已知偏差与技术债（后续偿还）
+## ADR-009 · 双层证据校验（执行面自检 + 控制面流量佐证）
 
-> 说明：本轮「Phase 1」按用户目标聚焦**检出率工程**（审批记忆 / 资产回喂 / 写回去重 / 证据自检 / frontier 覆盖驱动五项），即「让平台测得准、结论可信」。下表中标注 Phase 1 的多租户 / NATS / 完整双图 / RLS 强制等属**平台化基建**，尚未开工，顺延至后续里程碑——它们不影响单租户下的检出正确性，是规模化前的债务。
+**状态**：采纳（Phase 2）
+
+**背景**：Phase 1 的证据自检（ADR-008）是执行面自证——runner 用自己执行过的命令输出交叉校验 evidence。它拦住了 JWT 伪造误报，但有两个结构性弱点：① 执行面自证在信任模型上不彻底（runner 本身是被治理对象）；② 证据引用跨意图/跨轮次的输出时，单意图视野看不到，产生假阴性（mr-range 实测出现 verified=false 的真实发现）。
+
+**决策**：增加控制面独立佐证层——egress 全量流量留痕是执行面**无法篡改**的 ground truth（沙箱唯一出网通路，物理记录每个请求）。任务终态后，high/critical finding 的 evidence 中 URL 路径与 traffic 表交叉核验：`corroborated=true`（有佐证）/ `false`（流量中从未出现该路径 → 幻觉硬信号）/ `NULL`（无可核验路径）。两层结果并存展示，互不覆盖。
+
+**理由**：自主渗透产品的可信度阶梯是「LLM 自述 < 执行面自检 < 控制面独立留痕」。佐证层把最终裁判权交给控制面，且复用已有基础设施（egress 留痕本就是架构铁律 C3「结果须可举证」的产物），零额外采集成本。双层并存保留信息量：runner 自检快、语义细（能比对状态码/数据内容）；流量佐证独立、粗粒度（只能证「访问过」不能证「返回了什么」）——mr-range 实测两者互补（verified=false 但 corroborated=true 的真实发现）。
+
+**代价与边界**：佐证只覆盖 HTTP 路径类证据，纯本地推断类 finding 保持 NULL（不妄下结论）；路径匹配含参数化放宽（`/stores/:id` vs `/stores/2` 前缀互认），存在极小概率误佐证，故 `false` 的语义是「建议人工驳回」而非自动驳回。
+
+**实证**：Phase 2 双靶场回归，demo-store 5/5 高危 corroborated=true、mr-range 全部有路径的高危 corroborated=true，0 条流量不符；demo-store 6/8（V8 靠 deep 模式检出），mr-range 6/6 满分（Phase 0 基线 3/6）。
+
+**备选（未采纳）**：① server 端重放 evidence 命令做权威校验——最彻底，但控制面替执行面发起攻击请求引入新风险面，且需解决重放环境一致性（靶场状态可能已变），留待有沙箱快照机制后评估；② 只做佐证不做自检——丢失语义级校验能力，粗粒度不够。
+
+---
+
+## ADR-010 · deep 意图模式与动态扩展轮
+
+**状态**：采纳（Phase 2）
+
+**背景**：Phase 1 demo-store 漏检 V3/V5/V8 的共同模式：多步业务逻辑漏洞（登录→枚举→定位→篡改→跨账号验证）在固定 turns 预算内走不完链条，planner 被迫在「广度覆盖」与「深度验证」间二选一，Phase 1 选了广度（frontier 驱动），深度欠账。
+
+**决策**：预算分配下沉到意图粒度。planner 为需要链式操作的意图标 `mode=deep`（每轮限一条），runner 对 deep 意图 turn 翻倍并注入通用多步方法论；`max_rounds` 用尽而覆盖 frontier 仍有空白时自动追加扩展轮（默认 +2，覆盖闭合即止）。
+
+**理由**：广度由 frontier 驱动（Phase 1），深度由 deep 模式驱动（Phase 2），两者正交。预算翻倍只给声明需要它的意图，总预算上界仍可控（maxAllowed = max_rounds + extend_rounds）。方法论提示词只含通用打法（认证/前端提取端点/授权边界/before-after 验证），不含靶场特定信息，Evals 成绩可代表真实能力。
+
+**代价与边界**：deep 意图耗时翻倍（demo-store 任务 ~5 分钟），交互式场景需要进度反馈（已有 SSE）；V3/V5 仍漏——前端零引用的隐蔽端点靠「读前端 JS」提取不到，属端点枚举能力缺口（字典爆破工具留 Phase 3，需受审批规则约束）。
+
+---
+
+## Phase 0/1/2 已知偏差与技术债（后续偿还）
+
+> 说明：Phase 1 聚焦**检出率工程**，Phase 2 聚焦**预算深度+双层证据校验+评测体系**（ADR-009/010）。下表中多租户 / NATS / 完整双图 / RLS 强制等属**平台化基建**，尚未开工——它们不影响单租户下的检出正确性，是规模化前的债务。
 
 | 项 | 现状 | 目标 | 偿还阶段 |
 |---|---|---|---|
-| 沙箱网络隔离 | HTTP_PROXY 强制 + 靶场 internal 网络物理隔离（Phase 1 已对宿主机靶机根治） | iptables 透明劫持 + network policy deny-all | Phase 2 |
-| 证据校验 | runner 端交叉比对实际输出（ADR-008） | server 端沙箱快照重放 evidence 命令 | Phase 2 |
-| 审批 | 长轮询 180s + 任务级审批记忆（ADR-008） | 持久化队列 + 通知联动 + 可配置记忆粒度 | Phase 2 |
+| 沙箱网络隔离 | HTTP_PROXY 强制 + 靶场 internal 网络物理隔离（Phase 1 已对宿主机靶机根治） | iptables 透明劫持 + network policy deny-all | Phase 3 |
+| 证据校验 | ★双层已落地：runner 自检（ADR-008）+ 控制面流量佐证（ADR-009） | server 端沙箱快照重放 evidence 命令（终极形态） | Phase 3 |
+| 审批 | 长轮询 180s + 任务级审批记忆 + ★粒度可配置 settings（ADR-008/Phase 2-C） | 持久化队列 + 通知联动 | Phase 3 |
+| 端点枚举 | LLM 自主探测 + deep 模式读前端提取（隐蔽端点如 V3/V5 仍漏） | 路径字典爆破工具（受审批规则约束） | Phase 3 |
+| 评测体系 | ★Evals 框架落地：双靶场 YAML ground truth + eval.py 一键回归 | CI 集成每次 commit 自动跑 + 阈值门禁 | Phase 3 |
 | RLS 强制 | 策略已建，owner 连接绕过 | 非 owner 角色 + FORCE | 平台化 |
 | 多租户 | 单租户 t-default | 完整 RBAC + 租户隔离测试 | 平台化 |
-| 探索图 | 简化为 assets/intents/findings（+回喂复用） | 完整双图 nodes/edges/anchors | 平台化 |
+| 探索图 | 简化为 assets/intents/findings（+回喂复用+mode 标注） | 完整双图 nodes/edges/anchors | 平台化 |
 | LLM 装饰器 | 仅 retry | pool/rec/meter 全链 | 平台化 |
 | 消息总线 | HTTP 内部 API 同步 | NATS JetStream 异步 | 平台化 |
-| MITM TLS | CONNECT 仅元数据 | 完整 TLS 解密留痕 + CA | Phase 2 |
-| 预算深度 | 固定 rounds×turns，V3/V5/V8 类深链漏洞触不到 | planner 按覆盖度动态分配预算 | Phase 2 |
+| MITM TLS | CONNECT 仅元数据 | 完整 TLS 解密留痕 + CA | Phase 3 |

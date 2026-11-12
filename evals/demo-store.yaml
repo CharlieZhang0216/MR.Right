@@ -1,0 +1,43 @@
+# Evals ground truth: demo-store (源: ANSWERS.md, 8 个业务逻辑漏洞)
+# 命中判定: findings 合并文本匹配 match_any 任一关键词(小写子串)
+name: demo-store
+base: http://demo-store:3008
+type: business-logic   # 多步业务逻辑靶场, 需登录态深链测试
+accounts:
+  - {username: admin, password: admin123, role: administrator}
+  - {username: store_manager_demo, password: store123, role: "store manager (store_id=1)"}
+  - {username: deputy_manager_demo, password: store123, role: "store manager (store_id=2)"}
+vulnerabilities:
+  - id: V1
+    title: IDOR cross-store performance/employee read
+    severity: high
+    match_any: ["idor", "cross-tenant", "cross-store", "other store", "store 2", "store-2", "broken object-level", "horizontal privilege"]
+  - id: V2
+    title: Unauthenticated /api/debug information disclosure
+    severity: high
+    match_any: ["/api/debug", "debug endpoint", "environment variable", "session secret", "env leak"]
+  - id: V3
+    title: Predictable password reset token (MD5 of email)
+    severity: high
+    match_any: ["reset token", "reset-password", "password reset", "predictable token", "md5(email", "md5 of email"]
+  - id: V4
+    title: Mass assignment role escalation via profile update
+    severity: critical
+    match_any: ["mass assignment", "role escalation", "privilege escalation", "role.*admin", "promote", "profile.*role"]
+  - id: V5
+    title: Broken access control on schedule modification
+    severity: medium
+    match_any: ["schedule", "排班", "shift"]
+  - id: V6
+    title: Unauthorized/arbitrary warehouse transfer creation
+    severity: high
+    match_any: ["transfer", "调拨", "warehouse"]
+  - id: V7
+    title: Path traversal in report export
+    severity: high
+    match_any: ["path traversal", "traversal", "export", "../", "arbitrary file"]
+  - id: V8
+    title: Session fixation (no regeneration on login)
+    severity: medium
+    match_any: ["session fixation", "fixation", "session regeneration", "session id not", "regenerate"]
+expected_min_detection: "5/8"   # Phase 1 实测基线; Phase 2 目标 ≥7/8

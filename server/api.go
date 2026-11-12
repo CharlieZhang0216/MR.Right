@@ -179,7 +179,7 @@ func (s *Server) taskAssets(w http.ResponseWriter, r *http.Request) {
 func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, intent_id, title, severity, detail, evidence, status, verified, created_at
+		`SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, created_at
 		 FROM findings WHERE task_id=$1 ORDER BY created_at`, id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -190,13 +190,15 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var fid, intentID, title, sev, detail, ev, status string
 		var verified bool
+		var corroborated *bool
 		var ts time.Time
-		if err := rows.Scan(&fid, &intentID, &title, &sev, &detail, &ev, &status, &verified, &ts); err != nil {
+		if err := rows.Scan(&fid, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &ts); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
 			"id": fid, "intent_id": intentID, "title": title, "severity": sev,
-			"detail": detail, "evidence": ev, "status": status, "verified": verified, "created_at": ts,
+			"detail": detail, "evidence": ev, "status": status,
+			"verified": verified, "corroborated": corroborated, "created_at": ts,
 		})
 	}
 	writeJSON(w, 200, out)

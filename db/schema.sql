@@ -197,3 +197,15 @@ CREATE OR REPLACE FUNCTION finding_sev_rank(s text) RETURNS int AS $$
     WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3
     WHEN 'low' THEN 2 ELSE 1 END
 $$ LANGUAGE sql IMMUTABLE;
+
+-- ============ Phase 2 迁移(幂等) ============
+-- A: deep 意图模式(planner 可为多步业务漏洞意图申请翻倍 turn 预算)
+ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
+-- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;
+
+-- ============ Phase 2 迁移(幂等) ============
+-- A: deep 意图模式(planner 可为多步业务漏洞意图申请翻倍 turn 预算)
+ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
+-- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;

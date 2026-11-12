@@ -55,6 +55,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/traffic", s.requireAuth(s.listTraffic))
 	mux.HandleFunc("GET /api/llm", s.requireAuth(s.getLLM))
 	mux.HandleFunc("PUT /api/llm", s.requireAuth(s.putLLM))
+	mux.HandleFunc("GET /api/settings", s.requireAuth(s.getSettings))
+	mux.HandleFunc("PUT /api/settings", s.requireAuth(s.putSettings))
 	mux.HandleFunc("GET /api/stream/{id}", s.requireAuth(s.streamTask))
 	mux.HandleFunc("GET /api/stats", s.requireAuth(s.stats))
 
