@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/charlie/mrright/core/guard"
@@ -74,10 +75,46 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	var scope []string
 	_ = json.Unmarshal(scopeB, &scope)
+
+	// ★ Phase 1 资产图回喂: 把本任务已积累的资产(凭据/端点/笔记)带给 worker。
+	// 背景: 一次性沙箱每轮丢失 JWT/cookie, Phase 0 实测 worker 每轮重复登录+重复侦察。
+	// 资产图是跨轮共享内存(架构版 §3.2 双图), claim 时回喂即实现"接力探索"。
+	type assetLine struct {
+		Kind, Value, Meta string
+	}
+	var known []assetLine
+	rows, err := s.pool.Query(ctx, `
+		SELECT kind, value, coalesce(meta,'') FROM assets
+		WHERE task_id=$1 ORDER BY created_at LIMIT 60`, taskID)
+	if err == nil {
+		for rows.Next() {
+			var a assetLine
+			if rows.Scan(&a.Kind, &a.Value, &a.Meta) == nil {
+				known = append(known, a)
+			}
+		}
+		rows.Close()
+	}
+	// 已报告漏洞标题: 提示 worker 不要重复劳动
+	var foundTitles []string
+	rows, err = s.pool.Query(ctx, `
+		SELECT DISTINCT title FROM findings WHERE task_id=$1 ORDER BY title LIMIT 20`, taskID)
+	if err == nil {
+		for rows.Next() {
+			var t string
+			if rows.Scan(&t) == nil {
+				foundTitles = append(foundTitles, t)
+			}
+		}
+		rows.Close()
+	}
+
 	s.logActivity(ctx, taskID, req.IntentID, "system", map[string]any{"msg": "intent claimed by runner", "objective": objective})
 	writeJSON(w, 200, map[string]any{
 		"intent_id": req.IntentID, "task_id": taskID, "objective": objective,
 		"target": target, "goal": goal, "scope": scope,
+		"known_assets":  known,
+		"found_titles": foundTitles,
 	})
 }
 
@@ -110,6 +147,32 @@ func (s *Server) internalApprovalWait(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+
+	// ★ Phase 1 审批记忆: 同任务同规则已有终局决定 → 直接复用, 不再打扰人工。
+	// 背景: Phase 0 demo-store 实测 106 次工具调用触发 94 次审批等待, 登录类 POST
+	// 被规则反复拦截烧光预算。批准是「任务级信任授予」: 用户批准某规则一次, 即表示
+	// 接受该类动作在本任务内执行。拒绝同样记忆, 防止 worker 死循环重试。
+	var memStatus, memBy string
+	err = s.pool.QueryRow(ctx, `
+		SELECT status, coalesce(decided_by,'') FROM approvals
+		WHERE task_id=$1 AND rule_name=$2 AND status IN ('approved','denied')
+		ORDER BY coalesce(decided_at, created_at) DESC LIMIT 1`, req.TaskID, req.Rule).Scan(&memStatus, &memBy)
+	if err == nil && (memStatus == "approved" || memStatus == "denied") {
+		var id string
+		if err := s.pool.QueryRow(ctx, `
+			INSERT INTO approvals(task_id, intent_id, tool, command, rule_name, status, decided_by)
+			VALUES($1,$2,'bash',$3,$4,$5,'approval-memory') RETURNING id`,
+			req.TaskID, req.IntentID, req.Command, req.Rule, memStatus).Scan(&id); err == nil {
+			s.logActivity(ctx, req.TaskID, req.IntentID, "system", map[string]any{
+				"msg": "approval auto-" + memStatus + " by memory", "rule": req.Rule,
+				"original_decided_by": memBy, "approval_id": id,
+				"command": truncateStr(req.Command, 120),
+			})
+			writeJSON(w, 200, map[string]any{"id": id, "status": memStatus, "by_memory": true})
+			return
+		}
+	}
+
 	var id string
 	if err := s.pool.QueryRow(ctx, `
 		INSERT INTO approvals(task_id, intent_id, tool, command, rule_name)
@@ -190,6 +253,7 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 			Severity string `json:"severity"`
 			Detail   string `json:"detail"`
 			Evidence string `json:"evidence"`
+			Verified bool   `json:"verified"` // ★ Phase 1: runner 证据自检结果
 		} `json:"findings"`
 	}](r)
 	if err != nil {
@@ -197,7 +261,7 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	addedAssets, addedFindings := 0, 0
+	addedAssets, addedFindings, dedupFindings := 0, 0, 0
 
 	for _, a := range req.Assets {
 		if a.Kind == "" || a.Value == "" {
@@ -220,18 +284,53 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 		if sev == "" {
 			sev = "info"
 		}
-		if _, err := s.pool.Exec(ctx, `
-			INSERT INTO findings(task_id, intent_id, title, severity, detail, evidence)
-			VALUES($1,$2,$3,$4,$5,$6)`,
-			req.TaskID, req.IntentID, f.Title, sev, f.Detail, f.Evidence); err == nil {
+		// ★ Phase 1 写回去重: 归一化标题作 dedup_key。
+		// 背景: Phase 0 同一 IDOR 被不同意图重复报 5-6 遍, 淹没结果。
+		// 冲突时不新增, 只在 severity 更高时升级已有记录。
+		key := findingDedupKey(f.Title)
+		tag, err := s.pool.Exec(ctx, `
+			INSERT INTO findings(task_id, intent_id, title, severity, detail, evidence, dedup_key, verified)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT(task_id, dedup_key) WHERE dedup_key <> '' DO UPDATE SET
+				severity = CASE WHEN finding_sev_rank(EXCLUDED.severity) > finding_sev_rank(findings.severity)
+				                THEN EXCLUDED.severity ELSE findings.severity END,
+				detail   = CASE WHEN length(EXCLUDED.detail) > length(findings.detail)
+				                THEN EXCLUDED.detail ELSE findings.detail END,
+				verified = findings.verified OR EXCLUDED.verified`,
+			req.TaskID, req.IntentID, f.Title, sev, f.Detail, f.Evidence, key, f.Verified)
+		if err != nil {
+			// 唯一索引可能因并发/旧数据冲突, 记录但不中断
+			dedupFindings++
+			continue
+		}
+		if tag.RowsAffected() > 0 {
 			addedFindings++
+		} else {
+			dedupFindings++
 		}
 	}
 	s.logActivity(ctx, req.TaskID, req.IntentID, "writeback", map[string]any{
-		"assets": addedAssets, "findings": addedFindings,
+		"assets": addedAssets, "findings": addedFindings, "findings_deduped": dedupFindings,
 	})
-	writeJSON(w, 200, map[string]any{"ok": true, "assets": addedAssets, "findings": addedFindings})
+	writeJSON(w, 200, map[string]any{"ok": true, "assets": addedAssets, "findings": addedFindings, "findings_deduped": dedupFindings})
 }
+
+// findingDedupKey: 标题归一化(小写/去标点空白)作为去重键, 让措辞略异的同一漏洞合并。
+func findingDedupKey(title string) string {
+	t := strings.ToLower(strings.TrimSpace(title))
+	var b strings.Builder
+	for _, r := range t {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else if r == ' ' || r == '_' || r == '-' || r == '/' || r == ':' {
+			b.WriteRune(' ')
+		}
+		// 其余标点丢弃
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// finding_sev_rank: SQL 辅助函数在 schema 中定义(severity 排序用于去重时取高)。
 
 // ---------- 意图完成 ----------
 

@@ -26,7 +26,5 @@
 
 # 二进制与临时产物
 /bin/
-/logs/*.tmp
-/logs/*.pid
-/logs/cookie.txt
+/logs/
 dev.sh

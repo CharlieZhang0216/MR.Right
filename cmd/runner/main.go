@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -85,6 +86,162 @@ type claimResp struct {
 	Target    string   `json:"target"`
 	Goal      string   `json:"goal"`
 	Scope     []string `json:"scope"`
+	// ★ Phase 1 资产图回喂: 跨轮沙箱共享的已发现资产与已报漏洞标题
+	KnownAssets []struct {
+		Kind  string `json:"kind"`
+		Value string `json:"value"`
+		Meta  string `json:"meta"`
+	} `json:"known_assets"`
+	FoundTitles []string `json:"found_titles"`
+}
+
+// knownContext: 把回喂的资产/已报漏洞渲染成 prompt 段落, 让 worker 接力而非从零开始。
+func (cr *claimResp) knownContext() string {
+	if len(cr.KnownAssets) == 0 && len(cr.FoundTitles) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n\n== Prior knowledge from earlier rounds (reuse this, do NOT rediscover) ==\n")
+	var creds, endpoints, notes []string
+	for _, a := range cr.KnownAssets {
+		line := a.Value
+		if a.Meta != "" {
+			line += " (" + clip(a.Meta, 80) + ")"
+		}
+		switch a.Kind {
+		case "credential":
+			creds = append(creds, line)
+		case "endpoint":
+			endpoints = append(endpoints, a.Value)
+		case "note":
+			notes = append(notes, line)
+		}
+	}
+	if len(creds) > 0 {
+		sb.WriteString("Known valid credentials (use these to authenticate; do NOT brute-force again):\n")
+		for _, c := range dedup(creds) {
+			sb.WriteString("  - " + c + "\n")
+		}
+	}
+	if len(endpoints) > 0 {
+		sb.WriteString("Known endpoints (build on these; explore NEW ones rather than re-listing):\n")
+		eps := dedup(endpoints)
+		if len(eps) > 15 {
+			eps = eps[:15]
+		}
+		for _, e := range eps {
+			sb.WriteString("  - " + e + "\n")
+		}
+	}
+	if len(notes) > 0 {
+		sb.WriteString("Notes:\n")
+		for _, n := range dedup(notes) {
+			sb.WriteString("  - " + n + "\n")
+		}
+	}
+	if len(cr.FoundTitles) > 0 {
+		sb.WriteString("ALREADY-REPORTED findings (do NOT report these again; find something NEW):\n")
+		for _, t := range cr.FoundTitles {
+			sb.WriteString("  - " + t + "\n")
+		}
+	}
+	return sb.String()
+}
+
+func dedup(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ★ Phase 1 证据自检: high/critical finding 的 evidence 关键断言必须能在
+// 本意图实际执行过的命令输出(ground truth)中找到支撑, 否则 verified=false。
+// 背景: Phase 0 出现过 CRITICAL 误报——worker 声称"无认证访问返回 200 全量数据",
+// 实测是 302 跳登录页。LLM 会把推测写成证据, 这里用真实输出做交叉校验。
+// 校验失败不丢弃 finding(可能是合理发现但证据格式特殊), 只降级标记, 由控制面/人工复核。
+func (r *agentResult) verifyFindings() {
+	// 汇总本意图所有真实执行输出(小写化, 合并连续空白)
+	var truth strings.Builder
+	for _, st := range r.steps {
+		truth.WriteString(normalizeForMatch(st.Output))
+		truth.WriteString("\n")
+	}
+	corpus := truth.String()
+
+	for i := range r.Findings {
+		f := &r.Findings[i]
+		// info/low 不强制校验(常是版本头之类, 噪声大收益低)
+		if f.Severity != "critical" && f.Severity != "high" {
+			f.Verified = true
+			continue
+		}
+		claims := extractEvidenceClaims(f.Evidence)
+		if len(claims) == 0 {
+			// 无可校验断言 → 不轻信, 标记未验证
+			f.Verified = false
+			continue
+		}
+		hits := 0
+		for _, cl := range claims {
+			if strings.Contains(corpus, cl) {
+				hits++
+			}
+		}
+		// 过半关键断言能在真实输出中找到 → 认为有据
+		f.Verified = hits*2 >= len(claims)
+	}
+}
+
+// normalizeForMatch: 小写 + 连续空白折叠为单空格, 消除换行/缩进差异导致的漏配。
+func normalizeForMatch(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// findAll: 返回 pattern 的所有完整匹配(非捕获组), 已归一化; 编译失败返回 nil。
+func findAll(s, pattern string) []string {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil
+	}
+	return re.FindAllString(s, -1)
+}
+
+// extractEvidenceClaims: 从 evidence 抽取可校验的"硬断言"片段。
+// 优先取最能证伪的具体信号: HTTP 状态码、URL 路径、以及较长的字面 token/JSON 键。
+// 返回归一化后的小写片段, 供在真实输出中做子串匹配。
+func extractEvidenceClaims(evidence string) []string {
+	e := normalizeForMatch(evidence)
+	if e == "" {
+		return nil
+	}
+	var claims []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if len(s) >= 6 && !seen[s] {
+			seen[s] = true
+			claims = append(claims, s)
+		}
+	}
+	// 1) HTTP 状态码断言: "200"、"http/1.1 200"、"-> 200"、"status 403"
+	for _, m := range findAll(e, `(?:http/\d\.\d\s+|->\s*|status\s+|code\s+)?\b([1-5]\d{2})\b`) {
+		add(m)
+	}
+	// 2) URL 路径: /api/xxx、/auth/login
+	for _, m := range findAll(e, `/[a-z0-9_][a-z0-9_./:{}-]{3,}`) {
+		add(m)
+	}
+	// 3) JSON 键值/报错关键词等较长字面量(≥8 词的连续片段), 作为语义锚点
+	for _, m := range findAll(e, `[a-z0-9_"]{4,}["']?\s*[:=]\s*["']?[a-z0-9_@.:/ -]{4,}`) {
+		add(m)
+	}
+	return claims
 }
 
 type agentResult struct {
@@ -105,6 +262,7 @@ type findingWB struct {
 	Severity string `json:"severity"`
 	Detail   string `json:"detail"`
 	Evidence string `json:"evidence"`
+	Verified bool   `json:"verified"` // ★ Phase 1: 证据自检结果(见 verifyFindings)
 }
 
 type stepRecord struct {
@@ -126,8 +284,10 @@ Each turn respond with ONLY a JSON object, one of:
 Rules:
 - Be methodical but EFFICIENT: recon -> probe -> verify. You have a limited turn budget (shown below); aim to report within it.
 - Combine independent checks into ONE command (e.g. loop over paths/credentials in a single bash call) to save turns.
+- REUSE prior knowledge: if credentials/endpoints are provided below, authenticate with them directly — do NOT re-enumerate or re-brute-force what is already known. Spend turns on NEW attack surface (write ops, privilege escalation, other endpoints) instead.
+- Do NOT report a finding that is already in the ALREADY-REPORTED list; find something new instead.
 - Only report a finding if you have concrete evidence (actual response proving exploitability). No speculation.
-- A finding's evidence must contain the real command output or HTTP response that proves it.
+- A finding's evidence must contain the real command output or HTTP response that proves it. IMPORTANT: your evidence is automatically cross-checked against the actual outputs of commands you ran — if you claim an HTTP status or data that never appeared in a real response, the finding is flagged UNVERIFIED and distrusted. Only state what you actually observed.
 - AS SOON as you have verified findings (or exhausted promising leads), call report IMMEDIATELY — do not keep exploring for perfection. A partial report with solid findings beats an empty report after budget exhaustion.
 - Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.
 - Do not attempt to access anything outside the given target/scope.
@@ -137,8 +297,8 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 	res := &agentResult{}
 	msgs := []map[string]string{
 		{"role": "user", "content": fmt.Sprintf(
-			"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.\n\nBegin. Respond with a JSON action.",
-			claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), c.cfg.MaxTurn)},
+			"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s\n\nBegin. Respond with a JSON action.",
+			claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), c.cfg.MaxTurn, claim.knownContext())},
 	}
 
 	for turn := 0; turn < c.cfg.MaxTurn; turn++ {
@@ -156,6 +316,7 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 			res.Summary = action.Summary
 			res.Assets = action.Assets
 			res.Findings = action.Findings
+			res.verifyFindings()
 			c.step(intentID, "observation", map[string]any{"msg": "worker reporting", "findings": len(res.Findings), "assets": len(res.Assets)})
 			return res
 
@@ -319,6 +480,8 @@ func (c *Client) writeback(intentID string, res *agentResult) {
 		"assets": res.Assets, "findings": res.Findings,
 	})
 }
+
+// stepRecord 已在 agentResult.steps 累积真实命令输出, verifyFindings 据此校验证据。
 
 func (c *Client) finish(intentID string, res *agentResult) {
 	status := "done"

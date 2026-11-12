@@ -194,9 +194,10 @@ Rules:
 - Only dispatch intents whose target is within the authorized scope list.
 - Prefer 1-2 focused intents per round over many vague ones.
 - Do not repeat intents that already ran with the same objective+target (check history).
+- ★ COVERAGE: the situation may include a "Coverage frontier" listing attack-surface dimensions NOT yet explored. Prioritize intents that cover these gaps (authentication, write/tamper ops, privilege escalation, file access, info disclosure, injection, session security, business-logic) over re-testing what is already confirmed. Do NOT declare done while significant unexplored dimensions remain and budget (rounds) is left.
 - Think in attack-chain order: reconnaissance -> service/app discovery -> vulnerability probing -> verification with evidence.
 - Each intent must be independently executable by a worker with shell access to standard tools (curl, nmap may require approval, python3, etc).
-- When the goal is proven or no new promising direction exists, respond done=true with a summary.
+- When the goal is proven AND coverage frontier is largely closed (or no rounds remain), respond done=true with a summary.
 
 Respond with ONLY a JSON object:
 {"done": false, "reasoning": "<short>", "intents": [{"objective": "<what to find out or verify>", "target": "<host or URL from scope>"}], "summary": ""}
@@ -306,14 +307,19 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 	}
 
 	// 漏洞
-	rows, err = s.pool.Query(ctx, `SELECT title, severity, status FROM findings WHERE task_id=$1 ORDER BY created_at LIMIT 20`, taskID)
+	rows, err = s.pool.Query(ctx, `SELECT title, severity, status, verified FROM findings WHERE task_id=$1 ORDER BY created_at LIMIT 20`, taskID)
 	if err == nil {
-		sb.WriteString("Findings:\n")
+		sb.WriteString("Findings (⚠UNVERIFIED = evidence failed auto cross-check, treat as unconfirmed):\n")
 		n := 0
 		for rows.Next() {
 			var title, sev, st string
-			if rows.Scan(&title, &sev, &st) == nil {
-				sb.WriteString(fmt.Sprintf("- [%s/%s] %s\n", sev, st, title))
+			var verified bool
+			if rows.Scan(&title, &sev, &st, &verified) == nil {
+				vmark := ""
+				if !verified {
+					vmark = " ⚠UNVERIFIED"
+				}
+				sb.WriteString(fmt.Sprintf("- [%s/%s]%s %s\n", sev, st, vmark, title))
 				n++
 			}
 		}
@@ -324,6 +330,97 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 	}
 
 	sb.WriteString(fmt.Sprintf("Scope: %s\n", strings.Join(scope, ", ")))
+
+	// ★ Phase 1 frontier 覆盖驱动: 对照标准 Web 攻击面清单, 标出"尚未被任何意图触及"的维度。
+	// 背景: Phase 0 planner 连测 3 轮同一 IDOR 后判定 converged, 写操作/文件/会话等维度全空白。
+	// 这里用意图历史+资产关键词做粗粒度覆盖判断, 把空白面显式推给 planner 收敛方向。
+	if cov := s.coverageFrontier(ctx, taskID); cov != "" {
+		sb.WriteString(cov)
+	}
+	return sb.String()
+}
+
+// attackSurface: 标准 Web 业务攻击面维度 → 命中关键词(出现在意图 objective / 资产 / 漏洞里即视为已覆盖)。
+var attackSurface = []struct {
+	Dim  string
+	Hint string
+	Kws  []string
+}{
+	{"authentication", "login/brute-force/default-cred/session-token issuance", []string{"login", "auth", "credential", "password", "token", "jwt", "session"}},
+	{"idor-read", "read other tenants' objects by id tampering", []string{"idor", "cross-tenant", "cross-store", "other store", "/stores/", "read other"}},
+	{"write-tamper", "PUT/POST/DELETE to modify data you shouldn't own", []string{"put", "post", "delete", "patch", "write", "modify", "tamper", "update", "create store"}},
+	{"privilege-escalation", "role/mass-assignment escalation to admin", []string{"privilege", "escalat", "mass assign", "role", "admin", "promote"}},
+	{"file-access", "path traversal / arbitrary file read / export", []string{"path travers", "traversal", "file read", "export", "download", "../", "lfi"}},
+	{"info-disclosure", "debug/env/backup endpoints leaking secrets", []string{"debug", "env", "disclos", "backup", ".git", "config leak", "server-status"}},
+	{"injection", "SQLi / command injection / XSS / template injection", []string{"inject", "sqli", "sql injection", "xss", "command inj", "rce", "template"}},
+	{"session-security", "session fixation / regeneration / cookie flags", []string{"session fixation", "regenerat", "fixation", "cookie flag", "httponly"}},
+	{"business-logic", "workflow abuse: transfers/orders/reset-token predictability", []string{"transfer", "reset", "reset-password", "predictable", "workflow", "schedule", "warehouse", "order"}},
+}
+
+// coverageFrontier: 返回未覆盖攻击面的提示文本(全覆盖则返回空)。
+func (s *Server) coverageFrontier(ctx context.Context, taskID string) string {
+	// 汇总该任务所有意图目标 + 资产 value + 漏洞标题为一段可搜索语料
+	var corpus strings.Builder
+	if rows, err := s.pool.Query(ctx,
+		`SELECT objective FROM intents WHERE task_id=$1`, taskID); err == nil {
+		for rows.Next() {
+			var o string
+			if rows.Scan(&o) == nil {
+				corpus.WriteString(strings.ToLower(o))
+				corpus.WriteString(" ")
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := s.pool.Query(ctx,
+		`SELECT value FROM assets WHERE task_id=$1`, taskID); err == nil {
+		for rows.Next() {
+			var v string
+			if rows.Scan(&v) == nil {
+				corpus.WriteString(strings.ToLower(v))
+				corpus.WriteString(" ")
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := s.pool.Query(ctx,
+		`SELECT title FROM findings WHERE task_id=$1`, taskID); err == nil {
+		for rows.Next() {
+			var t string
+			if rows.Scan(&t) == nil {
+				corpus.WriteString(strings.ToLower(t))
+				corpus.WriteString(" ")
+			}
+		}
+		rows.Close()
+	}
+	text := corpus.String()
+
+	var covered, gaps []string
+	for _, a := range attackSurface {
+		hit := false
+		for _, kw := range a.Kws {
+			if strings.Contains(text, kw) {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			covered = append(covered, a.Dim)
+		} else {
+			gaps = append(gaps, a.Dim+" ("+a.Hint+")")
+		}
+	}
+	if len(gaps) == 0 {
+		return "Coverage: all standard attack-surface dimensions have been touched. Consider depth (chaining findings) or declare done.\n"
+	}
+	var sb strings.Builder
+	sb.WriteString("== Coverage frontier ==\n")
+	sb.WriteString("Touched so far: " + strings.Join(covered, ", ") + "\n")
+	sb.WriteString("★ NOT YET EXPLORED (prioritize these in next intents before declaring done):\n")
+	for _, g := range gaps {
+		sb.WriteString("  - " + g + "\n")
+	}
 	return sb.String()
 }
 

@@ -184,3 +184,16 @@ INSERT INTO intercept_rules (tenant_id,name,target,type,pattern,action,message,p
  ('t-default','[厂商底线] 教育域名 .edu.cn','host','fuzzy_domain','.edu.cn','deny','教育域名禁止作为测试目标',1,true),
  ('t-default','[厂商底线] 军事域名 .mil','host','fuzzy_domain','.mil','deny','军事域名禁止作为测试目标',1,true)
 ON CONFLICT (tenant_id, name) DO NOTHING;
+
+-- ============ Phase 1 迁移(幂等) ============
+-- 写回去重: 同任务同归一化标题只留一条, 冲突时 severity 取高
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedup_key text NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verified  boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS findings_dedup_idx ON findings(task_id, dedup_key) WHERE dedup_key <> '';
+
+-- severity 排序函数: 写回去重冲突时取更高严重度
+CREATE OR REPLACE FUNCTION finding_sev_rank(s text) RETURNS int AS $$
+  SELECT CASE lower(s)
+    WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3
+    WHEN 'low' THEN 2 ELSE 1 END
+$$ LANGUAGE sql IMMUTABLE;
