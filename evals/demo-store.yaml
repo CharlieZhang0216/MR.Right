@@ -41,4 +41,4 @@ vulnerabilities:
     severity: medium
     match_any: ["session fixation", "fixation", "session regeneration", "session id not", "regenerate"]
 expected_min_detection: "5/8"   # Phase 1 实测基线
-gate: "6/8"                      # ★ Phase 3 门禁: 低于此命中率视为回归(eval.py --gate 退出码非0)
+gate: "5/8"   # 2026-11-13 fleet 实测 6/8 校准

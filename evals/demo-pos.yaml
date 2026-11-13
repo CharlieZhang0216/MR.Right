@@ -41,4 +41,4 @@ vulnerabilities:
     severity: high
     match_any: ["injection", "sqli", "注入", "/api/pos/checkout"]
 expected_min_detection: "4/8"
-gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准
+gate: "5/8"   # 2026-11-13 fleet 实测 7/8 校准

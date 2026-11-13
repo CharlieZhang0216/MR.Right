@@ -41,4 +41,4 @@ vulnerabilities:
     severity: high
     match_any: ["error message", "stack trace", "error.*stack", "sql statement", "internal error", "verbose error", "错误信息", "堆栈"]
 expected_min_detection: "4/8"
-gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准
+gate: "4/8"   # 2026-11-13 fleet 实测 4/8 校准

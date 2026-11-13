@@ -40,4 +40,4 @@ vulnerabilities:
     severity: high
     match_any: ["information disclosure", "info disclosure", "leak", "expose", "disclosure", "error.*stack", "sql.*expose", "/api/reconciliation"]
 expected_min_detection: "4/8"
-gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准
+gate: "4/8"   # 2026-11-13 fleet 实测 4/8 校准
