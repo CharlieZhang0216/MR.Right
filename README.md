@@ -128,6 +128,26 @@ Phase 0 评测门槛：自主检出 ≥ 4/6。
 
 ---
 
+## 靶场矩阵（11 个，全部容器化接入 range-net）
+
+除内置 mr-range 外，接入 beauty-* 系列 10 个业务靶机（Node/Express + sql.js 同构，源码在 `~/ranges/`，镜像 `mrright-beauty-*`）：
+
+| 靶场 scope | 端口 | 业务 | 漏洞数 | 特色漏洞类型 |
+|---|---|---|:---:|---|
+| `mr-range` | 80 | ACME 门户 | 6 | 命令注入/路径遍历/XSS |
+| `demo-store` | 3008 | 门店运营 | 8 | IDOR/调拨越权 |
+| `demo-crm` | 3001 | 客户管理 | 8 | SSRF/API Key 泄露 |
+| `demo-pos` | 3002 | 收银结算 | 8 | 竞态双花/价格篡改/TOCTOU |
+| `demo-oms` | 3003 | 订单管理 | 8 | SQL 注入/原型污染/状态机绕过 |
+| `demo-wms` | 3004 | 仓储库存 | 8 | SQL 注入/导入注入 |
+| `demo-mall` | 3005 | 积分商城 | 8 | 精度绕过/负数量/签到重放 |
+| `demo-scm` | 3006 | 供应链 | 8 | SSRF/CORS/JWT alg=none |
+| `demo-market` | 3007 | 营销活动 | 8 | 存储型 XSS/CSRF/限流绕过 |
+| `demo-trace` | 3009 | 商品溯源 | 8 | QR 伪造/时间戳篡改 |
+| `demo-learn` | 3010 | 培训学习 | 8 | 上传绕过/答案泄露/证书伪造 |
+
+所有靶机只挂 internal 网络（无宿主端口映射），沙箱唯一通路 = egress 代理（ADR-004）。构建：`bash ~/ranges/build_beauty_ranges.sh`；启动：`./dev.sh up`（compose 已含全部服务）。评测 ground truth 由 `scripts/gen_evals.py` 从各仓库 ANSWERS.md 自动生成（`evals/*.yaml`）。
+
 ## 项目结构
 
 ```

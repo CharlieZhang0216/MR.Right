@@ -1,0 +1,43 @@
+# Evals ground truth: demo-mall (源: ANSWERS.md 自动生成 + 人工校对)
+name: demo-mall
+base: http://demo-mall:3005
+type: business-logic
+accounts:
+  - {username: admin, password: admin123, role: "Administrator"}
+  - {username: member_demo, password: member123, role: "Member"}
+  - {username: member_b_demo, password: member123, role: "Member"}
+vulnerabilities:
+  - id: V1
+    title: "积分精度绕过"
+    severity: high
+    match_any: ["business logic", "logic flaw", "逻辑", "bypass", "绕过", "/api/mall/redeem"]
+  - id: V2
+    title: "负数量兑换"
+    severity: high
+    match_any: ["negative quantity", "negative amount", "input validation", "负数量", "未校验", "/api/mall/redeem"]
+  - id: V3
+    title: "竞态条件"
+    severity: high
+    match_any: ["race condition", "toctou", "concurren", "double", "/api/mall/redeem"]
+  - id: V4
+    title: "IDOR"
+    severity: high
+    match_any: ["/api/mall/orders"]
+  - id: V5
+    title: "优惠券逻辑缺陷"
+    severity: high
+    match_any: ["business logic", "logic flaw", "逻辑", "bypass", "绕过", "/api/mall/coupon/validate"]
+  - id: V6
+    title: "越权查看地址"
+    severity: high
+    match_any: ["/api/mall/address"]
+  - id: V7
+    title: "签到重放"
+    severity: high
+    match_any: ["business logic", "logic flaw", "逻辑", "bypass", "绕过", "/api/mall/checkin"]
+  - id: V8
+    title: "库存负数"
+    severity: high
+    match_any: ["business logic", "logic flaw", "逻辑", "bypass", "绕过", "/api/mall/redeem"]
+expected_min_detection: "4/8"
+gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准

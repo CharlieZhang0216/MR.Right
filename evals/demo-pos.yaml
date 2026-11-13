@@ -1,0 +1,44 @@
+# Evals ground truth: demo-pos (源: ANSWERS.md 自动生成 + 人工校对)
+name: demo-pos
+base: http://demo-pos:3002
+type: business-logic
+accounts:
+  - {username: admin, password: admin123, role: "Administrator"}
+  - {username: cashier_demo, password: cash123, role: "Cashier"}
+  - {username: cashier_b_demo, password: cash123, role: "Cashier"}
+  - {username: manager_b_demo, password: admin123, role: "Manager"}
+vulnerabilities:
+  - id: V1
+    title: "竞态条件 - 优惠券双花"
+    severity: high
+    match_any: ["race condition", "toctou", "concurren", "double", "/api/pos/validate-coupon"]
+  - id: V2
+    title: "价格篡改"
+    severity: high
+    match_any: ["client-side", "client trust", "tamper", "manipulat", "negative", "bypass.*time", "篡改", "伪造", "/api/pos/checkout"]
+  - id: V3
+    title: "负数量退货"
+    severity: high
+    match_any: ["negative quantity", "negative amount", "input validation", "负数量", "未校验", "/api/pos/return"]
+  - id: V4
+    title: "优惠券叠加/重复使用"
+    severity: high
+    match_any: ["business logic", "logic flaw", "逻辑", "bypass", "绕过", "/api/pos/checkout"]
+  - id: V5
+    title: "TOCTOU 库存竞态"
+    severity: high
+    match_any: ["/api/pos/checkout", "toctou"]
+  - id: V6
+    title: "积分舍入漏洞"
+    severity: high
+    match_any: ["math", "rounding", "ceil", "floor", "precision", "舍入", "积分", "/api/pos/checkout"]
+  - id: V7
+    title: "越权折扣"
+    severity: high
+    match_any: ["broken access control", "access control", "unauthorized", "privilege", "越权", "role check", "/api/pos/discount"]
+  - id: V8
+    title: "日志注入"
+    severity: high
+    match_any: ["injection", "sqli", "注入", "/api/pos/checkout"]
+expected_min_detection: "4/8"
+gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准

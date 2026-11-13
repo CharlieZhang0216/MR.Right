@@ -177,11 +177,21 @@ if __name__ == "__main__":
     if "--score-only" in args:
         i = args.index("--score-only"); score_only = args[i+1]; del args[i:i+2]
     # 每靶场默认预算(business-logic 需更深)
+    _BL = {"max_rounds": 5, "workers": 2, "max_turns": 12, "extend_rounds": 2}
     BUDGETS = {
-        "demo-store": {"max_rounds": 5, "workers": 2, "max_turns": 12, "extend_rounds": 2},
-        "mr-range":     {"max_rounds": 4, "workers": 2, "max_turns": 10, "extend_rounds": 1},
+        "demo-store":    dict(_BL),
+        "demo-crm":      dict(_BL),
+        "demo-pos":      dict(_BL),
+        "demo-oms":      dict(_BL),
+        "demo-wms":      dict(_BL),
+        "demo-mall":     dict(_BL),
+        "demo-scm":      dict(_BL),
+        "demo-market":   dict(_BL),
+        "demo-trace":    dict(_BL),
+        "demo-learn":    dict(_BL),
+        "mr-range": {"max_rounds": 4, "workers": 2, "max_turns": 10, "extend_rounds": 1},
     }
-    targets = ["demo-store","mr-range"] if (not args or args[0]=="all") else args
+    targets = list(BUDGETS) if (not args or args[0]=="all") else args
     results = {}
     for name in targets:
         if name not in BUDGETS:

@@ -1,0 +1,44 @@
+# Evals ground truth: demo-crm (源: ANSWERS.md 自动生成 + 人工校对)
+name: demo-crm
+base: http://demo-crm:3001
+type: business-logic
+accounts:
+  - {username: admin, password: admin123, role: "Administrator"}
+  - {username: manager_demo, password: admin123, role: "Manager"}
+  - {username: consultant_b_demo, password: consult123, role: "Consultant"}
+  - {username: consultant_demo, password: consult123, role: "Consultant"}
+vulnerabilities:
+  - id: V1
+    title: "IDOR - 越权查看客户详情"
+    severity: high
+    match_any: ["idor", "insecure direct object", "越权", "other users?"]
+  - id: V2
+    title: "Mass Assignment - 批量赋值提权"
+    severity: high
+    match_any: ["mass assignment", "role escalation", "privilege escalation", "role.*admin", "/api/customers", "mass", "assignment"]
+  - id: V3
+    title: "API Key 泄露"
+    severity: high
+    match_any: ["api key", "apikey", "secret.*expose", "config.*leak", "skin-analysis", "敏感信息", "密钥泄露"]
+  - id: V4
+    title: "SSRF - Webhook 服务端请求伪造"
+    severity: critical
+    match_any: ["ssrf", "server-side request", "request forgery", "/api/webhooks", "webhook"]
+  - id: V5
+    title: "密码重置令牌可预测"
+    severity: high
+    match_any: ["predictable", "md5", "reset token", "token.*predict", "可预测", "/auth/forgot-password"]
+  - id: V6
+    title: "越权导出全部客户数据"
+    severity: high
+    match_any: ["broken access control", "access control", "unauthorized", "privilege", "越权", "role check", "/api/export/customers"]
+  - id: V7
+    title: "会话固定"
+    severity: high
+    match_any: ["session fixation", "fixation", "session.*regenerat", "会话固定", "/auth/login"]
+  - id: V8
+    title: "错误信息泄露"
+    severity: high
+    match_any: ["error message", "stack trace", "error.*stack", "sql statement", "internal error", "verbose error", "错误信息", "堆栈"]
+expected_min_detection: "4/8"
+gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准

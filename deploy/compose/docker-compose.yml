@@ -42,6 +42,45 @@ services:
       mrright-range-net:
         aliases: [demo-store]
 
+  # ---- beauty-* 系列靶机(9 个, Node/Express+sql.js 同构, 各自端口/漏洞集不同) ----
+  # 镜像由 ranges/build_beauty_ranges.sh 从 ~/ranges/<repo> 预构建。
+  demo-crm:
+    image: mrright-demo-crm:latest
+    container_name: mr-demo-crm
+    networks: { mrright-range-net: { aliases: [demo-crm] } }
+  demo-pos:
+    image: mrright-demo-pos:latest
+    container_name: mr-demo-pos
+    networks: { mrright-range-net: { aliases: [demo-pos] } }
+  demo-oms:
+    image: mrright-demo-oms:latest
+    container_name: mr-demo-oms
+    networks: { mrright-range-net: { aliases: [demo-oms] } }
+  demo-wms:
+    image: mrright-demo-wms:latest
+    container_name: mr-demo-wms
+    networks: { mrright-range-net: { aliases: [demo-wms] } }
+  demo-mall:
+    image: mrright-demo-mall:latest
+    container_name: mr-demo-mall
+    networks: { mrright-range-net: { aliases: [demo-mall] } }
+  demo-scm:
+    image: mrright-demo-scm:latest
+    container_name: mr-demo-scm
+    networks: { mrright-range-net: { aliases: [demo-scm] } }
+  demo-market:
+    image: mrright-demo-market:latest
+    container_name: mr-demo-market
+    networks: { mrright-range-net: { aliases: [demo-market] } }
+  demo-trace:
+    image: mrright-demo-trace:latest
+    container_name: mr-demo-trace
+    networks: { mrright-range-net: { aliases: [demo-trace] } }
+  demo-learn:
+    image: mrright-demo-learn:latest
+    container_name: mr-demo-learn
+    networks: { mrright-range-net: { aliases: [demo-learn] } }
+
   egress:
     image: mrright-runner:latest  # 沙箱镜像内含 egress 二进制
     container_name: mr-egress

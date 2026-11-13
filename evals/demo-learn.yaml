@@ -1,0 +1,43 @@
+# Evals ground truth: demo-learn (源: ANSWERS.md 自动生成 + 人工校对)
+name: demo-learn
+base: http://demo-learn:3010
+type: business-logic
+accounts:
+  - {username: admin, password: admin123, role: "Administrator"}
+  - {username: trainer_demo, password: trainer123, role: "Trainer"}
+  - {username: employee_demo, password: emp123, role: "Employee"}
+vulnerabilities:
+  - id: V1
+    title: "文件上传绕过"
+    severity: high
+    match_any: ["file upload", "upload.*bypass", "unrestricted upload", "上传", "content-type.*valid", "/api/learn/upload/avatar"]
+  - id: V2
+    title: "角色提权"
+    severity: high
+    match_any: ["mass assignment", "role escalation", "privilege escalation", "role.*admin", "/api/learn/register"]
+  - id: V3
+    title: "答案泄露"
+    severity: high
+    match_any: ["information disclosure", "info disclosure", "leak", "expose", "disclosure", "泄露", "/api/learn/exams"]
+  - id: V4
+    title: "证书伪造"
+    severity: high
+    match_any: ["predictable", "md5", "reset token", "token.*predict", "可预测", "/api/learn/certificates"]
+  - id: V5
+    title: "越权查看成绩"
+    severity: high
+    match_any: ["idor", "insecure direct object", "越权", "other users?", "/api/learn/results"]
+  - id: V6
+    title: "考试超时绕过"
+    severity: high
+    match_any: ["client-side", "client trust", "tamper", "manipulat", "negative", "bypass.*time", "篡改", "伪造", "/api/learn/exams/:id/submit"]
+  - id: V7
+    title: "课程进度篡改"
+    severity: high
+    match_any: ["client-side", "client trust", "tamper", "manipulat", "negative", "bypass.*time", "篡改", "伪造", "/api/learn/progress"]
+  - id: V8
+    title: "越权删除"
+    severity: high
+    match_any: ["broken access control", "access control", "unauthorized", "privilege", "越权", "role check", "/api/learn/records"]
+expected_min_detection: "4/8"
+gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准

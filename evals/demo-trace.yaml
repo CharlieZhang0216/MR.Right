@@ -1,0 +1,43 @@
+# Evals ground truth: demo-trace (源: ANSWERS.md 自动生成 + 人工校对)
+name: demo-trace
+base: http://demo-trace:3009
+type: business-logic
+accounts:
+  - {username: admin, password: admin123, role: "Administrator"}
+  - {username: brand_a, password: brand123, role: "Brand A"}
+  - {username: distributor_demo, password: dist123, role: "Distributor"}
+vulnerabilities:
+  - id: V1
+    title: "批量数据泄露"
+    severity: high
+    match_any: ["information disclosure", "info disclosure", "leak", "expose", "disclosure", "泄露", "/api/trace/batches"]
+  - id: V2
+    title: "API 枚举"
+    severity: high
+    match_any: ["idor", "insecure direct object", "越权", "other users?", "/api/trace/batches"]
+  - id: V3
+    title: "QR 码伪造"
+    severity: high
+    match_any: ["predictable", "md5", "reset token", "token.*predict", "可预测", "/api/trace/qr"]
+  - id: V4
+    title: "越权编辑"
+    severity: high
+    match_any: ["broken access control", "access control", "unauthorized", "privilege", "越权", "role check", "/api/trace/nodes"]
+  - id: V5
+    title: "时间戳篡改"
+    severity: high
+    match_any: ["client-side", "client trust", "tamper", "manipulat", "negative", "bypass.*time", "篡改", "伪造", "/api/trace/nodes"]
+  - id: V6
+    title: "越权删除"
+    severity: high
+    match_any: ["broken access control", "access control", "unauthorized", "privilege", "越权", "role check", "/api/trace/batches"]
+  - id: V7
+    title: "信息泄露"
+    severity: high
+    match_any: ["information disclosure", "info disclosure", "leak", "expose", "disclosure", "泄露", "api key", "secret", "/api/trace/verify"]
+  - id: V8
+    title: "SQL 注入"
+    severity: high
+    match_any: ["injection", "sqli", "注入", "/api/trace/search"]
+expected_min_detection: "4/8"
+gate: "4/8"   # 门禁下限: 半数; 首次实跑后按分布校准
