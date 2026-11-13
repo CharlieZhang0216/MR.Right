@@ -159,7 +159,9 @@ MR.Right/
 
 **Phase 2（预算深度 + 双层证据校验 + 评测体系）✅**：deep 意图模式（turn 翻倍 + 多步方法论）、动态扩展轮、控制面流量佐证（corroborated 三态）、审批记忆粒度可配置、**Evals 一键回归框架**。实测 demo-store **6/8**、mr-range **6/6 满分**，高危发现 100% 流量佐证、0 幻觉入库。详见 `docs/PHASE2-REPORT.md` + ADR-009/010。
 
-**Phase 3（规划）**：端点字典爆破（收 V3/V5 类隐蔽端点）、沙箱快照重放校验、Evals CI 门禁、iptables 透明劫持、MITM TLS 留痕。
+**Phase 3（端点枚举 + Evals 门禁 + CI）✅**：内置 `enum-endpoints` 工具（通用字典 × 前缀交叉、POST 补扫捕获 POST-only 路由、带凭据枚举破鉴权遮蔽），收复 V3/V5 隐蔽端点漏洞；`eval.py --gate` 门禁（低于阈值退出码非 0）；GitHub Actions 五重静态门禁。实测 **demo-store 7/8、mr-range 5/6，门禁全 PASS**。详见 `docs/PHASE3-REPORT.md` + ADR-011。
+
+**Phase 4（规划）**：多次运行取分布的评测精细化、字典限速/退避、沙箱快照重放校验、iptables 透明劫持、MITM TLS 留痕。
 
 **平台化基建（规模化前）**：多租户 RBAC + RLS 强制、NATS JetStream、LLM 池化、完整双图。
 
@@ -169,11 +171,13 @@ MR.Right/
 
 ```bash
 python3 scripts/eval.py all                  # 双靶场全量回归
+python3 scripts/eval.py all --gate           # ★ 门禁模式: 低于阈值退出码非0(回归即失败)
 python3 scripts/eval.py demo-store         # 单靶场
 python3 scripts/eval.py --score-only <tid> demo-store   # 重评分已有任务
+bash scripts/test_enum_tool.sh               # 单独验证端点枚举工具
 ```
 
-Ground truth 在 `evals/*.yaml`（漏洞清单 + 命中特征 + 期望门槛），结果 JSON 落 `evals/results/`。当前基线：**demo-store 6/8，mr-range 6/6**。改动检出链路后必须跑一遍，分数下降即回归。
+Ground truth 在 `evals/*.yaml`（漏洞清单 + 命中特征 + `gate` 门禁阈值），结果 JSON 落 `evals/results/`。当前门禁：**demo-store ≥6/8（实测 7/8），mr-range ≥5/6**。改动检出链路后必须跑 `--gate`，退出码非 0 即回归。
 
 ---
 

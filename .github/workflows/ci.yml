@@ -1,0 +1,48 @@
+name: CI
+
+# 静态门禁: 每次 push / PR 编译 + vet 全部 Go 包。
+# ★ Evals 回归(scripts/eval.py --gate)需要 Docker + 靶场容器 + LLM API key,
+#   属有状态/有外部依赖的集成测试, 不在公共 CI runner 上跑 —— 本地或专用 runner 执行:
+#     python3 scripts/eval.py all --gate     # 退出码非0 = 检出率回归
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: go build ./...
+        run: go build ./...
+
+      - name: go vet ./...
+        run: go vet ./...
+
+      - name: schema 一致性(db/schema.sql == server/schema.sql, embed 双轨校验)
+        run: |
+          if ! diff -q db/schema.sql server/schema.sql; then
+            echo "::error::db/schema.sql 与 server/schema.sql 不一致 —— go:embed 用的是 server/ 副本"
+            echo "运行: cp db/schema.sql server/schema.sql 后重新提交"
+            exit 1
+          fi
+          echo "schema 双轨一致 ✓"
+
+      - name: Python 工具语法检查(sandbox enum-endpoints + eval harness)
+        run: |
+          python3 -m py_compile sandbox/tools/enum-endpoints.py && echo "enum-endpoints 语法 OK"
+          python3 -m py_compile scripts/eval.py && echo "eval.py 语法 OK"
+
+      - name: 敏感文件防泄露核查(暂存区不应含 cookie/token/key/二进制)
+        run: |
+          BAD=$(git ls-files | grep -iE 'cookie|gh_token|\.pem$|\.key$|(^|/)bin/|\.log$|(^|/)logs/' || true)
+          if [ -n "$BAD" ]; then echo "::error::追踪文件含敏感项:"; echo "$BAD"; exit 1; fi
+          echo "无敏感文件入库 ✓"

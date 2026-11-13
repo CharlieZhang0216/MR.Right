@@ -18,6 +18,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -m -u 1000 runner
 COPY --from=build /out/runner /usr/local/bin/runner
 COPY --from=build /out/egress /usr/local/bin/egress
+# ★ Phase 3-A: 内置端点枚举工具 + 通用字典(发现前端零引用的隐蔽端点)
+COPY sandbox/tools/enum-endpoints.py /usr/local/bin/enum-endpoints
+COPY sandbox/tools/endpoints.txt /usr/local/share/mrright/endpoints.txt
+RUN chmod +x /usr/local/bin/enum-endpoints && head -1 /usr/local/bin/enum-endpoints | grep -q python3
 USER runner
 WORKDIR /home/runner
 EXPOSE 8791

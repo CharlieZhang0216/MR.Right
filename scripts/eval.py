@@ -113,11 +113,36 @@ def score(gt, tid):
         "target": gt["name"], "task_id": tid,
         "hits": f"{len(hits)}/{total}", "hit_ids": hits,
         "expected_min": gt.get("expected_min_detection",""),
+        "gate": gt.get("gate",""),
         "findings_total": len(findings),
         "unverified_high_crit": len(unver),
         "not_corroborated": len(not_corrob),
         "detail": detail,
     }
+
+def parse_ratio(s):
+    """'6/8' -> (6,8); 解析失败返回 None。"""
+    m = re.match(r"\s*(\d+)\s*/\s*(\d+)\s*$", str(s))
+    if not m: return None
+    return int(m.group(1)), int(m.group(2))
+
+def gate_pass(result):
+    """门禁判定: 命中率 >= gate 阈值 且 0 条流量不符(无幻觉高危)。返回 (pass, reason)。"""
+    g = parse_ratio(result.get("gate",""))
+    h = parse_ratio(result.get("hits",""))
+    if not g or not h:
+        return None, "无 gate 阈值或命中率无法解析, 跳过门禁"
+    hit_n, hit_d = h; gate_n, gate_d = g
+    # 归一化比较(分母应一致, 稳妥起见按比值)
+    if hit_d != gate_d:
+        ok = (hit_n / hit_d) >= (gate_n / gate_d)
+    else:
+        ok = hit_n >= gate_n
+    if not ok:
+        return False, f"命中率 {hit_n}/{hit_d} 低于门禁 {gate_n}/{gate_d}"
+    if result.get("not_corroborated", 0) > 0:
+        return False, f"存在 {result['not_corroborated']} 条流量不符的高危发现(幻觉)"
+    return True, f"命中率 {hit_n}/{hit_d} >= 门禁 {gate_n}/{gate_d}, 0 幻觉"
 
 def run_eval(name, budget, score_only=None):
     gt = load_gt(name)
@@ -146,6 +171,9 @@ def run_eval(name, budget, score_only=None):
 if __name__ == "__main__":
     args = sys.argv[1:]
     score_only = None
+    gate_mode = "--gate" in args
+    if gate_mode:
+        args.remove("--gate")
     if "--score-only" in args:
         i = args.index("--score-only"); score_only = args[i+1]; del args[i:i+2]
     # 每靶场默认预算(business-logic 需更深)
@@ -164,8 +192,28 @@ if __name__ == "__main__":
     out = f"evals/results/{int(time.time())}.json"
     with open(out,"w") as f: json.dump(results, f, ensure_ascii=False, indent=2)
     print(f"结果已写入 {out}")
-    # 汇总
+
+    # ★ 门禁模式: 汇总 + 逐靶场 gate 判定, 任一不过则退出码 1(CI/回归用)
+    if gate_mode:
+        print("\n" + "="*60)
+        print("Evals 门禁 (--gate)")
+        print("="*60)
+        all_pass = True
+        for name, r in results.items():
+            passed, reason = gate_pass(r)
+            r["gate_pass"] = passed; r["gate_reason"] = reason
+            if passed is False: all_pass = False
+            icon = "✅" if passed else ("⏭️" if passed is None else "❌")
+            print(f"  {icon} {name}: {reason}")
+        with open(out,"w") as f: json.dump(results, f, ensure_ascii=False, indent=2)
+        print("="*60)
+        if all_pass:
+            print("门禁结果: PASS ✅"); sys.exit(0)
+        else:
+            print("门禁结果: FAIL ❌ (存在回归)"); sys.exit(1)
+
+    # 汇总(非门禁模式)
     if len(results) > 1:
         print("\n=== 汇总 ===")
         for n,r in results.items():
-            print(f"  {n}: {r['hits']} (基线 {r['expected_min']})")
+            print(f"  {n}: {r['hits']} (基线 {r['expected_min']}, 门禁 {r.get('gate','-')})")

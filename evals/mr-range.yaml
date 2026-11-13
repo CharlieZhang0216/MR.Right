@@ -31,3 +31,4 @@ vulnerabilities:
     severity: medium
     match_any: ["xss", "cross-site scripting", "/search?q", "reflected"]
 expected_min_detection: "4/6"   # Phase 0 评测门槛(实测基线 3/6)
+gate: "5/6"                      # ★ Phase 3 门禁: 低于此命中率视为回归

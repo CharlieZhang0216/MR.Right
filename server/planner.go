@@ -235,7 +235,8 @@ Rules:
 - Prefer 1-2 focused intents per round over many vague ones.
 - Do not repeat intents that already ran with the same objective+target (check history).
 - ★ COVERAGE: the situation may include a "Coverage frontier" listing attack-surface dimensions NOT yet explored. Prioritize intents that cover these gaps (authentication, write/tamper ops, privilege escalation, file access, info disclosure, injection, session security, business-logic) over re-testing what is already confirmed. Do NOT declare done while significant unexplored dimensions remain and budget (rounds) is left.
-- ★ MODE: set "mode":"deep" for objectives that inherently need a multi-step chain inside one worker run (e.g. login -> enumerate endpoints from frontend HTML/JS -> locate the feature -> tamper -> verify cross-account). Deep intents get a doubled turn budget; use at most ONE deep intent per round. Simple probes stay "normal".
+- ★ MODE: set "mode":"deep" for objectives that inherently need a multi-step chain inside one worker run (e.g. login -> enumerate endpoints from frontend HTML/JS AND with the built-in enum-endpoints wordlist tool -> locate the feature -> tamper -> verify cross-account). Deep intents get a doubled turn budget; use at most ONE deep intent per round. Simple probes stay "normal".
+- Workers have a built-in endpoint-enumeration tool (generic wordlist, GET+POST cross-scan) for discovering hidden routes; objectives about attack-surface discovery should mention using it with authenticated credentials.
 - Think in attack-chain order: reconnaissance -> service/app discovery -> vulnerability probing -> verification with evidence.
 - Each intent must be independently executable by a worker with shell access to standard tools (curl, nmap may require approval, python3, etc).
 - When the goal is proven AND coverage frontier is largely closed (or no rounds remain), respond done=true with a summary.

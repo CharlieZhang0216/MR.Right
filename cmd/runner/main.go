@@ -276,6 +276,14 @@ const workerSystem = `You are a penetration-testing worker agent inside MR.Right
 You receive one objective. Use the bash tool to investigate the target with standard tools (curl, wget, nc, python3, dig, etc).
 NOTE: outbound network goes through a recording egress proxy (HTTP_PROXY is preset) — just use tools normally.
 
+BUILT-IN TOOL — endpoint enumeration (use it during recon of web targets):
+  enum-endpoints --base http://target:port [--prefix /api --prefix /auth ...] [--token <jwt>] [--cookie <c>]
+  Cross-probes a generic web-endpoint wordlist (GET, then POST for 404s) to discover HIDDEN routes that
+  frontend pages/JS never reference (e.g. POST-only password-reset, schedule/management endpoints).
+  KEY: if a prefix returns 401/302 for nearly every word, it has auth middleware in front — re-run WITH
+  --token/--cookie (obtain by logging in with known credentials) to get true existence signals.
+  404=absent, 401/403=exists but needs auth, 302=likely auth redirect, 200=open, 405=wrong method (exists!).
+
 Each turn respond with ONLY a JSON object, one of:
 1) Run a command:  {"action":"bash","command":"<shell command>","thought":"<why>"}
 2) Report & finish: {"action":"report","summary":"<what you found>",
@@ -300,7 +308,12 @@ const deepMethodology = `
 == DEEP MODE methodology (multi-step business-logic testing) ==
 This objective needs a chain of steps in ONE session. Work the chain in order:
 1. AUTHENTICATE first with known credentials (cookie jar AND Bearer token; note which the app actually honors).
-2. MAP the real attack surface: fetch the frontend pages/HTML/JS bundles and extract every form action, fetch()/axios URL and route — this reveals endpoints that blind path-guessing misses (profile updates, schedule/shift management, transfers/orders, password reset flows, exports).
+2. MAP the real attack surface with BOTH methods:
+   a. fetch frontend pages/HTML/JS bundles and extract every form action, fetch()/axios URL and route;
+   b. run the built-in enum-endpoints tool WITH your token/cookie against known prefixes to discover
+      HIDDEN endpoints the frontend never references (POST-only reset/schedule/management routes):
+      enum-endpoints --base http://target --prefix /api --prefix /auth --token <jwt>
+   Merge both lists — hidden endpoints are where business-logic vulns live.
 3. For each discovered endpoint: note the HTTP method + parameters, then test authorization boundaries — act as user A on resources belonging to user B; try adding/altering sensitive fields (role, status, owner ids, amounts) in update/create calls.
 4. VERIFY with a second account or a follow-up GET proving the state actually changed server-side. Evidence must show before/after.
 Keep every step's output — your report's evidence is cross-checked against real outputs.`

@@ -152,20 +152,38 @@
 
 ---
 
+## ADR-011 · 主动端点枚举（工具化 vs 纯 LLM 自主探测）
+
+**状态**：采纳（Phase 3）
+
+**背景**：Phase 2 复盘确认 demo-store V3（`POST /auth/reset-password`）与 V5（`/api/employees/schedule`）漏检的根因不是预算也不是方法论，而是**端点不可见**：两个路由在前端 HTML/JS 中零引用，「读前端提取端点」对其无效，LLM 的路径猜测也没覆盖。自主 agent 的攻击面发现存在系统性盲区——隐蔽端点。
+
+**决策**：在沙箱镜像内置确定性枚举工具 `enum-endpoints`（通用字典 155 词 × 已知前缀交叉；GET 先扫 + 对 404 词 POST 补扫捕获 POST-only 路由；支持 `--token/--cookie` 带凭据枚举破解前置鉴权中间件的 401 遮蔽），worker 提示词注入使用指引。字典为通用业务词根，**不含任何靶场特定信息**。
+
+**理由**：这是「确定性工具 + LLM 决策」的标准分工——枚举是机械劳动（几百个请求的交叉探测），LLM 做不擅长且烧预算；发现端点后的语义判断（哪些值得深测、怎么构造越权）才是 LLM 的强项。传统扫描器（nuclei/dirsearch）证明字典枚举对隐蔽路由有效；本工具与其差异在于：① 走 egress 强制留痕（每个枚举请求可审计）；② 输出面向 LLM 消费（状态码语义标注 + 鉴权中间件检测提示）；③ 受 guard/审批体系管辖而非法外工具。
+
+**代价与边界**：字典枚举有请求量成本（数百请求/前缀），对生产目标的噪声不可忽略——因此仅对 in-scope 目标可用（egress host ACL 兜底），且未来应支持限速参数；通用字典对非常规命名（拼音/缩写路由）仍会漏，属字典演进问题；枚举可能触发目标侧 WAF/限流，Phase 3+ 可加退避。
+
+**实证**：Phase 3 门禁回归中 worker 自主调用该工具 5 次，POST 补扫发现 `/auth/reset-password`（V3）并跟进证明 token=MD5(email)（还升级出未授权重置 admin 密码的账户接管链）；GET 扫描发现 `/api/employees/schedule`（V5）并完成双账号越权验证。demo-store 6/8→7/8，门禁 PASS。
+
+**备选（未采纳）**：① 纯提示词引导 LLM 手写枚举循环——Phase 1/2 已证伪（烧轮次且覆盖不全）；② 集成 nuclei/ffuf 全家桶——引入大量二进制与模板维护成本，且绕过「工具输出面向 LLM 设计」的适配层，先用自研最小工具验证价值，未来可按需以 MCP/技能形式扩展。
+
+---
+
 ## Phase 0/1/2 已知偏差与技术债（后续偿还）
 
 > 说明：Phase 1 聚焦**检出率工程**，Phase 2 聚焦**预算深度+双层证据校验+评测体系**（ADR-009/010）。下表中多租户 / NATS / 完整双图 / RLS 强制等属**平台化基建**，尚未开工——它们不影响单租户下的检出正确性，是规模化前的债务。
 
 | 项 | 现状 | 目标 | 偿还阶段 |
 |---|---|---|---|
-| 沙箱网络隔离 | HTTP_PROXY 强制 + 靶场 internal 网络物理隔离（Phase 1 已对宿主机靶机根治） | iptables 透明劫持 + network policy deny-all | Phase 3 |
-| 证据校验 | ★双层已落地：runner 自检（ADR-008）+ 控制面流量佐证（ADR-009） | server 端沙箱快照重放 evidence 命令（终极形态） | Phase 3 |
-| 审批 | 长轮询 180s + 任务级审批记忆 + ★粒度可配置 settings（ADR-008/Phase 2-C） | 持久化队列 + 通知联动 | Phase 3 |
-| 端点枚举 | LLM 自主探测 + deep 模式读前端提取（隐蔽端点如 V3/V5 仍漏） | 路径字典爆破工具（受审批规则约束） | Phase 3 |
-| 评测体系 | ★Evals 框架落地：双靶场 YAML ground truth + eval.py 一键回归 | CI 集成每次 commit 自动跑 + 阈值门禁 | Phase 3 |
+| 沙箱网络隔离 | HTTP_PROXY 强制 + 靶场 internal 网络物理隔离（Phase 1 已对宿主机靶机根治） | iptables 透明劫持 + network policy deny-all | Phase 4 |
+| 证据校验 | ★双层已落地：runner 自检（ADR-008）+ 控制面流量佐证（ADR-009） | server 端沙箱快照重放 evidence 命令（终极形态） | Phase 4 |
+| 审批 | 长轮询 180s + 任务级审批记忆 + ★粒度可配置 settings（ADR-008/Phase 2-C） | 持久化队列 + 通知联动 | Phase 4 |
+| 端点枚举 | ★已落地：enum-endpoints 字典交叉 + POST 补扫 + 带凭据枚举（ADR-011），V3/V5 收复 | 字典演进 + 限速/退避 + MCP 扫描器生态 | Phase 4+ |
+| 评测体系 | ★Evals 框架 + --gate 门禁 + CI 静态检查（Phase 3） | 多次运行取分布 + CI 集成 Evals(专用 runner) | Phase 4 |
 | RLS 强制 | 策略已建，owner 连接绕过 | 非 owner 角色 + FORCE | 平台化 |
 | 多租户 | 单租户 t-default | 完整 RBAC + 租户隔离测试 | 平台化 |
 | 探索图 | 简化为 assets/intents/findings（+回喂复用+mode 标注） | 完整双图 nodes/edges/anchors | 平台化 |
 | LLM 装饰器 | 仅 retry | pool/rec/meter 全链 | 平台化 |
 | 消息总线 | HTTP 内部 API 同步 | NATS JetStream 异步 | 平台化 |
-| MITM TLS | CONNECT 仅元数据 | 完整 TLS 解密留痕 + CA | Phase 3 |
+| MITM TLS | CONNECT 仅元数据 | 完整 TLS 解密留痕 + CA | Phase 4 |

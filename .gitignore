@@ -31,3 +31,7 @@ dev.sh
 
 # 评测运行时产物(ground truth YAML 入库, 结果 JSON 不入库)
 /evals/results/
+
+# Python 缓存
+__pycache__/
+*.pyc
