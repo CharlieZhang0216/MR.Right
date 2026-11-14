@@ -35,3 +35,9 @@ dev.sh
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 编辑器/工具临时残留(macOS sed -i / 备份文件)
+*.orig
+*.bak
+*.rej
+*~

@@ -159,7 +159,7 @@ MR.Right/
 ├── core/
 │   ├── llm/          OpenAI 兼容 Provider + 重试 + JSON 提取
 │   └── guard/        拦截规则引擎(命令面/主机面)
-├── server/           控制面: auth/routes/sse/planner/sandbox/internal-api
+├── server/           控制面: auth/routes/sse/planner/sandbox/internal-api/report(三格式导出)
 ├── db/schema.sql     幂等 schema(重启即迁移) + RLS + seed 规则
 ├── web/index.html    单页前端(无构建依赖, 内嵌)
 ├── sandbox/          沙箱镜像(runner+egress, 非root)
@@ -181,6 +181,8 @@ MR.Right/
 
 **Phase 3（端点枚举 + Evals 门禁 + CI）✅**：内置 `enum-endpoints` 工具（通用字典 × 前缀交叉、POST 补扫捕获 POST-only 路由、带凭据枚举破鉴权遮蔽），收复 V3/V5 隐蔽端点漏洞；`eval.py --gate` 门禁（低于阈值退出码非 0）；GitHub Actions 五重静态门禁。实测 **demo-store 7/8、mr-range 5/6，门禁全 PASS**。详见 `docs/PHASE3-REPORT.md` + ADR-011。
 
+**产品化（控制台重做 + 报告导出）✅**：生产级 Web 控制台（设计令牌/双主题/响应式/7-Tab 任务详情/漏洞抽屉）+ 服务端三格式报告导出（HTML 可打印 PDF / Markdown / JSON），浏览器实测 29/29 通过。详见下方「控制台与报告导出」。
+
 **Phase 4（规划）**：多次运行取分布的评测精细化、字典限速/退避、沙箱快照重放校验、iptables 透明劫持、MITM TLS 留痕。
 
 **平台化基建（规模化前）**：多租户 RBAC + RLS 强制、NATS JetStream、LLM 池化、完整双图。
@@ -198,6 +200,26 @@ bash scripts/test_enum_tool.sh               # 单独验证端点枚举工具
 ```
 
 Ground truth 在 `evals/*.yaml`（漏洞清单 + 命中特征 + `gate` 门禁阈值），结果 JSON 落 `evals/results/`。当前门禁：**demo-store ≥6/8（实测 7/8），mr-range ≥5/6**。改动检出链路后必须跑 `--gate`，退出码非 0 即回归。
+
+---
+
+## 控制台（Web UI）与报告导出
+
+控制台为**零构建依赖的单页应用**（`web/index.html`，设计令牌 + 内联 SVG 图标 + 明暗双主题 + 响应式），浏览器实测 29/29 项断言通过（`scripts/test_ui.py`）。
+
+- **仪表盘**：KPI 卡片（任务/发现/高危/留痕/Token）、严重度环形图、最近任务、治理指标
+- **任务详情**：7 个 Tab（概览/活动流/漏洞/资产/流量/审批/意图），SSE 实时活动流、漏洞详情抽屉（证据 + 双层校验可信度标记）
+- **报告导出**（服务端生成，`GET /api/tasks/{id}/report?format=md|html|json`）：
+  - **HTML**：自包含样式、A4 打印友好，浏览器「打印为 PDF」即得交付版；含执行摘要、严重度分布、逐漏洞详情（证据 + 修复建议）、资产清单、方法论、流量与审批审计、免责声明
+  - **Markdown**：同结构纯文本版，便于入库/二次加工
+  - **JSON**：原始结构化数据，供下游系统消费
+  - 证据可信度如实呈现：`已佐证`（egress 流量留痕交叉确认）/ `执行器验证` / `未验证`（存疑标注，绝不包装成已确认）
+
+```bash
+# 手动导出示例（token 走 header，不进 URL）
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:8790/api/tasks/<id>/report?format=html" -o report.html
+```
 
 ---
 

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""MR.Right 生产级 UI 浏览器实测: 页面渲染 / 交互 / 主题 / 无 console 错误。"""
+import os, sys, json
+from playwright.sync_api import sync_playwright
+
+EXE = os.path.expanduser("~/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell")
+BASE = "http://localhost:8790"
+SHOT_DIR = "/Users/charlie/MR.Right/docs/screenshots"
+os.makedirs(SHOT_DIR, exist_ok=True)
+
+results = []
+def check(name, ok, detail=""):
+    results.append((name, ok, detail))
+    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail}]" if detail else ""))
+
+def main():
+    errors = []
+    with sync_playwright() as p:
+        b = p.chromium.launch(executable_path=EXE)
+        pg = b.new_page(viewport={"width":1440,"height":900})
+        pg.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+        pg.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type=="error" else None)
+
+        # --- 登录页 ---
+        pg.goto(BASE, wait_until="networkidle")
+        pg.wait_for_timeout(500)
+        check("登录页渲染", pg.locator("#auth-wrap").is_visible() or pg.locator("#app").is_visible())
+
+        # 若已登录会直接进 app; 否则填表单登录
+        if pg.locator("#auth-wrap").is_visible():
+            pg.fill("#login-user", "admin")
+            pg.fill("#login-pass", "mrright-demo-2026")
+            pg.click("#login-btn")
+            pg.wait_for_timeout(1200)
+        check("登录后进入主应用", pg.locator("#app").is_visible())
+
+        # --- 仪表盘 ---
+        pg.wait_for_selector(".kpis .kpi", timeout=8000)
+        kpi_n = pg.locator(".kpis .kpi").count()
+        check("仪表盘 KPI 卡片", kpi_n >= 5, f"{kpi_n} 张")
+        check("侧边栏导航渲染", pg.locator(".nav-i").count() >= 7)
+        check("SVG 图标注入", pg.locator("svg.ic").count() > 10)
+        pg.screenshot(path=f"{SHOT_DIR}/ui-01-dashboard.png")
+
+        # --- 主题切换 ---
+        theme_before = pg.evaluate("document.documentElement.dataset.theme")
+        pg.click(".sb-user")
+        pg.wait_for_timeout(400)
+        theme_after = pg.evaluate("document.documentElement.dataset.theme")
+        check("明暗主题切换", theme_before != theme_after, f"{theme_before}->{theme_after}")
+        pg.screenshot(path=f"{SHOT_DIR}/ui-02-light-theme.png")
+        pg.click(".sb-user"); pg.wait_for_timeout(300)  # 切回
+
+        # --- 任务页 ---
+        pg.click(".nav-i[data-view='tasks']")
+        pg.wait_for_selector("#task-rows", timeout=8000)
+        pg.wait_for_timeout(600)
+        rows = pg.locator("#task-rows tbody tr").count()
+        check("任务列表渲染", rows > 0, f"{rows} 行")
+
+        # 新建任务模态
+        pg.click("text=新建任务")
+        pg.wait_for_timeout(500)
+        check("新建任务模态打开", pg.locator(".modal").is_visible())
+        check("scope 预设芯片", pg.locator("#nt-presets .chip").count() >= 10)
+        # 表单校验
+        pg.fill("#nt-title", "")
+        pg.click("#nt-submit")
+        pg.wait_for_timeout(400)
+        check("表单校验提示", pg.locator(".err-msg").count() > 0)
+        pg.screenshot(path=f"{SHOT_DIR}/ui-03-new-task-modal.png")
+        pg.keyboard.press("Escape")
+        pg.wait_for_timeout(300)
+        if pg.locator(".modal").count():
+            pg.click(".modal-h .btn-ghost")
+        pg.wait_for_timeout(300)
+
+        # --- 任务详情 ---
+        pg.locator("#task-rows tbody tr td .strong").first.click()
+        pg.wait_for_selector("#task-tabs", timeout=8000)
+        pg.wait_for_timeout(800)
+        tabs = pg.locator("#task-tabs .tab").count()
+        check("任务详情 Tab 栏", tabs == 7, f"{tabs} 个 tab")
+        check("导出报告菜单存在", pg.locator(".tb-actions .menu").count() > 0)
+        pg.screenshot(path=f"{SHOT_DIR}/ui-04-task-overview.png")
+
+        # 概览页有 KPI + severity bar 或空态
+        pane_txt = pg.locator("#task-pane").inner_text()
+        check("概览 Tab 有内容", len(pane_txt) > 50, f"{len(pane_txt)} 字符")
+
+        # 切到漏洞 Tab
+        pg.click("#task-tabs .tab[data-tab='findings']")
+        pg.wait_for_timeout(600)
+        if pg.locator("#task-pane tbody tr").count() > 0:
+            check("漏洞 Tab 表格渲染", True, f"{pg.locator('#task-pane tbody tr').count()} 行")
+            # 打开抽屉
+            pg.locator("#task-pane tbody tr").first.click()
+            pg.wait_for_timeout(600)
+            check("漏洞详情抽屉", pg.locator(".drawer").is_visible())
+            drawer_txt = pg.locator(".drawer-b").inner_text()
+            check("抽屉含证据/可信度", ("证据" in drawer_txt) or ("可信度" in drawer_txt))
+            pg.screenshot(path=f"{SHOT_DIR}/ui-05-finding-drawer.png")
+            pg.keyboard.press("Escape")
+            pg.wait_for_timeout(400)
+        else:
+            check("漏洞 Tab 空态", "暂无" in pg.locator("#task-pane").inner_text())
+
+        # 活动流 Tab
+        pg.click("#task-tabs .tab[data-tab='activity']")
+        pg.wait_for_timeout(500)
+        pg.click("#task-pane .btn:has-text('重载')")
+        pg.wait_for_timeout(1200)
+        evs = pg.locator("#stream .ev").count()
+        check("活动流事件渲染", evs > 0, f"{evs} 条事件")
+        pg.screenshot(path=f"{SHOT_DIR}/ui-06-activity-stream.png")
+
+        # 流量 Tab
+        pg.click("#task-tabs .tab[data-tab='traffic']")
+        pg.wait_for_timeout(700)
+        check("流量 Tab 渲染", len(pg.locator("#task-pane").inner_text()) > 50)
+
+        # 审批 Tab
+        pg.click("#task-tabs .tab[data-tab='approvals']")
+        pg.wait_for_timeout(500)
+        check("审批 Tab 渲染", len(pg.locator("#task-pane").inner_text()) > 30)
+
+        # 意图 Tab
+        pg.click("#task-tabs .tab[data-tab='intents']")
+        pg.wait_for_timeout(500)
+        check("意图 Tab 渲染", len(pg.locator("#task-pane").inner_text()) > 30)
+
+        # --- 全局审批页 ---
+        pg.click(".nav-i[data-view='approvals']")
+        pg.wait_for_timeout(700)
+        check("全局审批页", pg.locator("#appr-rows").count() > 0)
+        pg.screenshot(path=f"{SHOT_DIR}/ui-07-approvals.png")
+
+        # --- 漏洞库 ---
+        pg.click(".nav-i[data-view='findings']")
+        pg.wait_for_timeout(700)
+        check("漏洞库页", pg.locator("#find-rows").count() > 0)
+        pg.screenshot(path=f"{SHOT_DIR}/ui-08-findings-library.png")
+
+        # --- 流量留痕 ---
+        pg.click(".nav-i[data-view='traffic']")
+        pg.wait_for_timeout(700)
+        check("流量留痕页", pg.locator("#tr-rows").count() > 0)
+
+        # --- 规则 ---
+        pg.click(".nav-i[data-view='rules']")
+        pg.wait_for_timeout(700)
+        rules_rows = pg.locator(".card tbody tr").count()
+        check("拦截规则页", rules_rows > 0, f"{rules_rows} 条规则")
+        pg.screenshot(path=f"{SHOT_DIR}/ui-09-rules.png")
+
+        # --- 设置 ---
+        pg.click(".nav-i[data-view='settings']")
+        pg.wait_for_timeout(700)
+        check("设置页 LLM 表单", pg.locator("#s-url").count() > 0)
+        check("设置页审批策略", pg.locator("#s-appr").count() > 0)
+        pg.screenshot(path=f"{SHOT_DIR}/ui-10-settings.png")
+
+        # --- 移动端响应式 ---
+        pg.set_viewport_size({"width":390,"height":844})
+        pg.wait_for_timeout(500)
+        check("移动端汉堡菜单可见", pg.locator("#sb-toggle").is_visible())
+        pg.click("#sb-toggle")
+        pg.wait_for_timeout(400)
+        check("移动端侧边栏打开", pg.locator("#sidebar").evaluate("el=>el.classList.contains('open')"))
+        pg.screenshot(path=f"{SHOT_DIR}/ui-11-mobile.png")
+        pg.set_viewport_size({"width":1440,"height":900})
+
+        # --- console 错误 ---
+        # 过滤无害告警(EventSource 重连等)
+        real_err = [e for e in errors if "401" not in e and "net::ERR" not in e]
+        check("无 JS 运行时错误", len(real_err) == 0, "; ".join(real_err[:3]))
+
+        b.close()
+
+    print()
+    passed = sum(1 for _,ok,_ in results if ok)
+    print(f"===== {passed}/{len(results)} PASS =====")
+    return 0 if passed == len(results) else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

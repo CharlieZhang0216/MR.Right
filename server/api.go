@@ -247,8 +247,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT id, task_id, intent_id, tool, command, rule_name, status, created_at, decided_at
-		FROM approvals ORDER BY created_at DESC LIMIT 100`)
+		SELECT id, task_id, intent_id, tool, command, rule_name, status, coalesce(decided_by,''), created_at, decided_at
+		FROM approvals ORDER BY created_at DESC LIMIT 200`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -256,15 +256,16 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var id, tid, iid, tool, cmd, rule, status string
+		var id, tid, iid, tool, cmd, rule, status, decidedBy string
 		var created time.Time
 		var decided *time.Time
-		if err := rows.Scan(&id, &tid, &iid, &tool, &cmd, &rule, &status, &created, &decided); err != nil {
+		if err := rows.Scan(&id, &tid, &iid, &tool, &cmd, &rule, &status, &decidedBy, &created, &decided); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
 			"id": id, "task_id": tid, "intent_id": iid, "tool": tool, "command": cmd,
-			"rule_name": rule, "status": status, "created_at": created, "decided_at": decided,
+			"rule_name": rule, "status": status, "decided_by": decidedBy,
+			"created_at": created, "decided_at": decided,
 		})
 	}
 	writeJSON(w, 200, out)
