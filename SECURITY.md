@@ -47,8 +47,8 @@ In scope (examples — not exhaustive):
 
 Out of scope:
 
-- Attacks against the intentionally vulnerable demo ranges (`range/vulnapp`,
-  `beauty-*`) — they are *supposed* to be exploitable
+- Attacks against the intentionally vulnerable demo range (`range/vulnapp`) —
+  it is *supposed* to be exploitable
 - Social engineering of maintainers
 - Findings in third-party dependencies without a demonstrated impact on this project
 - Destructive testing against our infrastructure (there is none — this is a

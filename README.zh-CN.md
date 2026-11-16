@@ -38,20 +38,6 @@ LLM 多 agent 驱动：对**授权目标**自主完成规划 → 沙箱执行 �
 | 📄 **交付级报告** | HTML（可打印 PDF）/ Markdown / JSON 三格式，中英双语；含执行摘要、风险评级、逐漏洞证据与修复建议、审计链 |
 | 📊 **可回归评测** | ground truth YAML + 一键回归 + 门禁（低于阈值即失败），检出率是工程指标 |
 
-## 实测成绩
-
-对照预埋漏洞的 ground truth（[`evals/`](evals/)）：
-
-| 靶场 | 漏洞类型 | 检出 | 门禁 |
-|---|---|:---:|:---:|
-| `mr-range`（内置） | 命令注入/路径遍历/XSS/信息泄露 | **6/6** | ✅ |
-| `demo-store` | IDOR/批量赋值提权/会话固定/重置令牌伪造 | **7/8** | ✅ |
-| 另外 9 个业务靶场* | 竞态/SSRF/原型污染/JWT 攻击/上传绕过… | **全舰队 60/86（70%）** | ✅ |
-
-\* `beauty-*` 系列是外部演示应用，**不随本仓库分发**，见[靶场矩阵（可选）](#靶场矩阵可选)。
-
-120+ 条舰队发现中**高危幻觉为零**——全部 high/critical 均有流量佐证。
-
 ## 架构
 
 ```
@@ -124,22 +110,9 @@ cd Mr.Right
 OS 命令注入、弱口令+数据库凭据泄露、备份文件暴露、路径遍历、内部信息泄露、反射型 XSS。
 仅供本地评测使用。
 
-### 靶场矩阵（可选）
-
-compose 内置可选 profile `ranges`：10 个真实业务靶场（`beauty-*` 系列：零售/CRM/收银/
-订单/仓储/积分商城/供应链/营销/溯源/培训，共 86 个预埋漏洞）。这些是独立的演示应用，
-**不随本仓库分发**；自备镜像（命名为 `mrright-beauty-<name>:latest`，每个约 10 行
-`node:22-alpine` Dockerfile）后：
-
-```bash
-./dev.sh up ranges
-```
-
-对应 ground truth 在 [`evals/*.yaml`](evals/)。
-
 ## Evals 评测
 
-检出率是可回归的工程指标：
+检出质量是可回归的工程指标，而非演示话术。评测框架随仓库提供：
 
 ```bash
 export MRRIGHT_PASS=<管理员密码>
@@ -148,13 +121,13 @@ python3 scripts/eval.py mr-range      # 单靶场
 python3 scripts/eval.py --score-only <task-id> mr-range   # 重评分已有任务
 ```
 
-门禁：`mr-range ≥5/6`（实测 6/6）、`demo-store ≥6/8`（实测 7/8）。
-舰队全量报告：[`docs/FLEET-EVAL-REPORT.md`](docs/FLEET-EVAL-REPORT.md)。
+`evals/<range>.yaml` 定义预埋漏洞、匹配特征与门禁阈值。你可以为任何自己掌控的目标
+编写 ground truth 文件，并把 `--gate` 接入 CI 做回归。
 
 ## 控制台与报告
 
 控制台为零构建单页应用（设计令牌/内联 SVG 图标/明暗主题/**一键中英切换**/响应式，
-`scripts/test_ui.py` 浏览器实测 39/39 项断言通过）。
+`scripts/test_ui.py` 浏览器自动化测试覆盖）。
 
 任务详情 7 个 Tab：概览 · 实时活动流（SSE）· 漏洞（抽屉含证据+可信度徽章+确认/误报工作流）·
 资产 · 流量 · 审批 · 意图。
@@ -178,7 +151,7 @@ sandbox/        沙箱镜像(runner+egress+工具, 非root)
 range/vulnapp/  内置演示靶场 + answer.yaml
 evals/          ground truth + 评测框架
 deploy/compose/ 本地基础设施编排
-docs/           ADR/评测报告/品牌资产/合规政策
+docs/           ADR/品牌资产/合规政策
 ```
 
 ## 安全模型
@@ -197,8 +170,6 @@ docs/           ADR/评测报告/品牌资产/合规政策
 ## 文档
 
 - [架构决策记录 ADR](docs/adr/README.md)（ADR-001…011）
-- [舰队评测报告](docs/FLEET-EVAL-REPORT.md)（11 靶场 86 漏洞能力矩阵）
-- [阶段报告](docs/)（PHASE0-E2E / PHASE1 / PHASE2 / PHASE3）
 - [负责任使用政策](docs/RESPONSIBLE-USE.md) · [使用条款](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [品牌规范](docs/brand/BRAND.html)
 

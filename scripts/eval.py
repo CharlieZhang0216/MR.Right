@@ -2,10 +2,9 @@
 """Mr.Right Evals harness —— 一键回归评测。
 
 用法:
-  python3 scripts/eval.py demo-store            # 跑 demo-store 评测
   python3 scripts/eval.py mr-range                # 跑 mr-range 评测
-  python3 scripts/eval.py all                     # 全部靶场
-  python3 scripts/eval.py --score-only <task_id> demo-store   # 只评分已有任务
+  python3 scripts/eval.py all                     # 全部靶场(evals/*.yaml 自动发现)
+  python3 scripts/eval.py --score-only <task_id> mr-range   # 只评分已有任务
 
 流程: 读 evals/<name>.yaml → 建任务(灰盒 goal 带账号) → 自动批准审批(审批记忆生效,
 仅首条需人工/自动) → 轮询到终态 → findings 对照 ground truth 命中判定 → 输出 JSON。
@@ -151,6 +150,9 @@ def gate_pass(result):
 
 def run_eval(name, budget, score_only=None):
     gt = load_gt(name)
+    # yaml 内 budget: 字段可覆盖默认预算(按 key 合并)
+    if isinstance(gt.get("budget"), dict):
+        budget = {**budget, **gt["budget"]}
     login()
     if score_only:
         tid = score_only
@@ -181,21 +183,14 @@ if __name__ == "__main__":
         args.remove("--gate")
     if "--score-only" in args:
         i = args.index("--score-only"); score_only = args[i+1]; del args[i:i+2]
-    # 每靶场默认预算(business-logic 需更深)
-    _BL = {"max_rounds": 5, "workers": 2, "max_turns": 12, "extend_rounds": 2}
-    BUDGETS = {
-        "demo-store":    dict(_BL),
-        "demo-crm":      dict(_BL),
-        "demo-pos":      dict(_BL),
-        "demo-oms":      dict(_BL),
-        "demo-wms":      dict(_BL),
-        "demo-mall":     dict(_BL),
-        "demo-scm":      dict(_BL),
-        "demo-market":   dict(_BL),
-        "demo-trace":    dict(_BL),
-        "demo-learn":    dict(_BL),
-        "mr-range": {"max_rounds": 4, "workers": 2, "max_turns": 10, "extend_rounds": 1},
-    }
+    # 默认预算(每靶场可在 evals/<name>.yaml 的 budget: 字段覆盖)
+    DEFAULT_BUDGET = {"max_rounds": 4, "workers": 2, "max_turns": 10, "extend_rounds": 1}
+    # 靶场自动发现: evals/*.yaml(排除 results/)
+    import glob
+    BUDGETS = {}
+    for p in glob.glob(os.path.join("evals", "*.yaml")):
+        name = os.path.splitext(os.path.basename(p))[0]
+        BUDGETS[name] = dict(DEFAULT_BUDGET)
     targets = list(BUDGETS) if (not args or args[0]=="all") else args
     results = {}
     for name in targets:

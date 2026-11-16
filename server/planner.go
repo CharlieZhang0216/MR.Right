@@ -21,7 +21,7 @@ type budget struct {
 	MaxTurns  int `json:"max_turns"`
 	// ★ Phase 2 动态预算: 基础轮次用完时, 若覆盖 frontier 仍有空白维度,
 	// 自动追加最多 ExtendRounds 轮(未设置默认 2, 传负数禁用)。
-	// 背景: Phase 1 demo-store V3/V5/V8 漏检均为"预算深度"问题——planner 已
+	// 背景: 早期实测中多步业务逻辑漏洞漏检多为"预算深度"问题——planner 已
 	// 派了 session/business-logic 意图但轮次耗尽, 深链验证没机会执行。
 	ExtendRounds int `json:"extend_rounds"`
 }

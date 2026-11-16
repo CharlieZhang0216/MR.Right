@@ -1093,16 +1093,6 @@ function openTask(id){ CUR.taskId=id; nav('task_detail', id); }
 
 const PRESET_SCOPES = [
   {label:'mr-range（经典漏洞靶场 · 6 项）', labelEn:'mr-range (classic vulns · 6)', value:'mr-range'},
-  {label:'demo-store（门店零售 · 8 项业务逻辑）', labelEn:'demo-store (retail · 8 business-logic)', value:'demo-store:3008'},
-  {label:'demo-crm（客户管理 · 8 项）', labelEn:'demo-crm (CRM · 8)', value:'demo-crm:3001'},
-  {label:'demo-pos（收银 · 8 项竞态/篡改）', labelEn:'demo-pos (POS · 8 race/tamper)', value:'demo-pos:3002'},
-  {label:'demo-oms（订单 · 8 项注入/越权）', labelEn:'demo-oms (orders · 8 injection/BAC)', value:'demo-oms:3003'},
-  {label:'demo-wms（仓储 · 8 项）', labelEn:'demo-wms (warehouse · 8)', value:'demo-wms:3004'},
-  {label:'demo-mall（积分商城 · 8 项）', labelEn:'demo-mall (points mall · 8)', value:'demo-mall:3005'},
-  {label:'demo-scm（供应链 · 8 项 SSRF/JWT）', labelEn:'demo-scm (supply chain · 8 SSRF/JWT)', value:'demo-scm:3006'},
-  {label:'demo-market（营销 · 8 项 XSS/CSRF）', labelEn:'demo-market (marketing · 8 XSS/CSRF)', value:'demo-market:3007'},
-  {label:'demo-trace（溯源 · 8 项）', labelEn:'demo-trace (traceability · 8)', value:'demo-trace:3009'},
-  {label:'demo-learn（培训 · 8 项上传/答案泄露）', labelEn:'demo-learn (training · 8 upload/leak)', value:'demo-learn:3010'},
 ];
 function openNewTaskModal(){
   openModal({
@@ -1117,7 +1107,7 @@ function openNewTaskModal(){
       <div class="field">
         <label class="lbl" for="nt-scope">${t('授权范围 scope')}<span class="req">*</span>
           <span class="hint">${t('逗号分隔；主机名 / host:port / IP')}</span></label>
-        <input class="inp mono" id="nt-scope" placeholder="demo-store:3008" value="demo-store:3008">
+        <input class="inp mono" id="nt-scope" placeholder="mr-range" value="mr-range">
         <div class="row wrap mt-2" id="nt-presets">
           ${PRESET_SCOPES.map(p=>`<button class="chip" onclick="document.getElementById('nt-scope').value='${p.value}';$$('#nt-presets .chip').forEach(c=>c.classList.remove('on'));this.classList.add('on')">${esc(LANG==='zh'?p.label:p.labelEn)}</button>`).join('')}
         </div>

@@ -149,7 +149,7 @@ func (s *Server) internalApprovalWait(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// ★ Phase 1 审批记忆: 同任务同规则已有终局决定 → 直接复用, 不再打扰人工。
-	// 背景: Phase 0 demo-store 实测 106 次工具调用触发 94 次审批等待, 登录类 POST
+	// 背景: 早期实测中大量工具调用触发审批等待, 登录类 POST
 	// 被规则反复拦截烧光预算。批准是「任务级信任授予」: 用户批准某规则一次, 即表示
 	// 接受该类动作在本任务内执行。拒绝同样记忆, 防止 worker 死循环重试。
 	// ★ Phase 2-C: 粒度可配置 —— settings["approval.memory"]=off 时逐条人工审批。

@@ -58,23 +58,6 @@ when they hold reproducible proof.
 | 📄 **Client-ready reports** | One-click export to HTML (print-to-PDF), Markdown, or JSON: executive summary, risk rating, per-finding evidence + remediation, asset inventory, methodology, audit trail. Bilingual (zh/en) |
 | 📊 **Regression-ready Evals** | Ground-truth YAML per range + one-command harness (`eval.py --gate`) turns detection rate into an engineering metric with CI-style pass/fail gates |
 
-## Demonstrated results
-
-Evaluated against purpose-built vulnerable ranges (ground truth in
-[`evals/`](evals/)):
-
-| Range | Vulnerability focus | Detected | Gate |
-|---|---|:---:|:---:|
-| `mr-range` (built-in) | Classic: command injection, path traversal, XSS, info disclosure | **6/6** | ✅ |
-| `demo-store` | Business logic: IDOR, mass assignment, session fixation, reset-token forgery | **7/8** | ✅ |
-| 9 more business ranges* | Race conditions, SSRF, prototype pollution, JWT attacks, upload bypass… | **60/86 fleet-wide (70%)** | ✅ |
-
-\* The `beauty-*` ranges are external demo applications not bundled with this
-repository; see [Range Matrix](#range-matrix-optional).
-
-**Zero hallucinated high-risk findings** across 120+ fleet findings — every
-high/critical finding is corroborated by the tamper-proof egress log.
-
 ## Architecture
 
 ```
@@ -182,24 +165,10 @@ proxy in containers, and runs the control plane on the host.
 DB leak, exposed backup file, path traversal, internal info disclosure,
 reflected XSS. It exists purely for local evaluation.
 
-### Range Matrix (optional)
-
-The compose file ships an optional `ranges` profile with 10 realistic
-business-logic targets (`beauty-*`: retail, CRM, POS, OMS, WMS, mall, supply
-chain, marketing, traceability, training — 86 planted vulnerabilities in
-total). These are separate demo applications and are **not bundled**; build
-your own images named `mrright-beauty-<name>:latest` (a 10-line
-`node:22-alpine` Dockerfile each), then:
-
-```bash
-./dev.sh up ranges
-```
-
-Ground truth for them lives in [`evals/*.yaml`](evals/) (see below).
-
 ## Evaluations
 
-Detection rate is a regression-tested engineering metric:
+Detection quality is a regression-testable engineering metric, not a demo
+claim. The harness ships with the repo:
 
 ```bash
 export MRRIGHT_PASS=<your-admin-password>
@@ -210,16 +179,14 @@ python3 scripts/eval.py --score-only <task-id> mr-range   # re-score a run
 
 `evals/<range>.yaml` defines the planted vulnerabilities, match signatures,
 and a pass gate. `--gate` exits non-zero when a run falls below the gate or
-produces traffic-uncorroborated high-risk findings.
-
-Current gates: `mr-range ≥ 5/6` (measured 6/6), `demo-store ≥ 6/8`
-(measured 7/8). Fleet report: [`docs/FLEET-EVAL-REPORT.md`](docs/FLEET-EVAL-REPORT.md).
+produces traffic-uncorroborated high-risk findings. Define your own ground
+truth files for any target you control and wire the gate into CI.
 
 ## Console & Reports
 
 The console is a zero-build single-page app (design tokens, inline SVG icon
 system, dark/light themes, one-click **zh/EN switch**, responsive layout,
-`scripts/test_ui.py` browser-tested 39/39).
+browser-tested via `scripts/test_ui.py`).
 
 Task detail view: Overview · Live activity (SSE) · Findings (drawer with
 evidence + confidence badges + confirm/false-positive workflow) · Assets ·
@@ -247,7 +214,7 @@ sandbox/        sandbox image (runner + egress + tools, non-root)
 range/vulnapp/  built-in demo range + answer.yaml
 evals/          ground truth + evaluation harness
 deploy/compose/ local infrastructure orchestration
-docs/           ADRs, eval reports, brand assets, policies
+docs/           ADRs, brand assets, policies
 ```
 
 ## Security model
@@ -274,8 +241,6 @@ obligations and red lines.
 ## Documentation
 
 - [Architecture Decision Records](docs/adr/README.md) — ADR-001…011
-- [Fleet evaluation report](docs/FLEET-EVAL-REPORT.md) — 11 ranges, 86 vulns, capability matrix
-- [Phase reports](docs/) — PHASE0-E2E / PHASE1 / PHASE2 / PHASE3
 - [Responsible Use Policy](docs/RESPONSIBLE-USE.md) · [Terms of Use](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [Brand guidelines](docs/brand/BRAND.html)
 

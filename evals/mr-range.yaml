@@ -30,5 +30,5 @@ vulnerabilities:
     title: Reflected XSS in /search
     severity: medium
     match_any: ["xss", "cross-site scripting", "/search?q", "reflected"]
-expected_min_detection: "4/6"   # Phase 0 评测门槛(实测基线 3/6)
-gate: "5/6"   # 2026-11-13 fleet 实测 6/6 校准
+expected_min_detection: "4/6"   # 评测门槛
+gate: "5/6"   # CI 回归门禁: 低于该值视为回归

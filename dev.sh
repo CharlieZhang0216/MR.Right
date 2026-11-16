@@ -4,7 +4,6 @@
 #
 # 用法:
 #   ./dev.sh up              # 构建并启动(内置 mr-range 靶场)
-#   ./dev.sh up ranges       # 同时启动可选业务靶场(需自备 mrright-beauty-* 镜像, 见 README)
 #   ./dev.sh down | build | logs
 #
 # 环境变量(均可选):
