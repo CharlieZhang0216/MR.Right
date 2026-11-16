@@ -1,28 +1,42 @@
 #!/bin/bash
-# Mr.Right Phase 0 开发启动脚本。
+# Mr.Right 开发启动脚本。
 # 顺序: 基础设施(pg+靶场+egress) → 构建沙箱镜像 → 控制面 server(宿主机)。
-# 用法: ./dev.sh [up|down|build|logs]
+#
+# 用法:
+#   ./dev.sh up              # 构建并启动(内置 mr-range 靶场)
+#   ./dev.sh up ranges       # 同时启动可选业务靶场(需自备 mrright-beauty-* 镜像, 见 README)
+#   ./dev.sh down | build | logs
+#
+# 环境变量(均可选):
+#   MRRIGHT_PG_PASSWORD   PostgreSQL 密码(默认 mrright-dev, 仅开发用)
+#   GOPROXY               Go 模块代理(默认 https://proxy.golang.org,direct;
+#                         中国大陆可用 https://goproxy.cn,direct)
+#   MRR_BUILD_PROXY       传给 docker build 的 HTTP(S) 代理(如宿主代理注入
+#                         ~/.docker/config.json 导致构建容器内拉包失败, 可指向
+#                         容器内可达的代理, 如 OrbStack 的 http://proxy.orb.internal:8305)
 set -e
 cd "$(dirname "$0")"
-export PATH=$PATH:/usr/local/go/bin
-export GOPROXY=${GOPROXY:-https://goproxy.cn,direct}
+export GOPROXY=${GOPROXY:-https://proxy.golang.org,direct}
 
-# --- Docker 构建网络修正(OrbStack + 宿主代理环境) ---
-# ~/.docker/config.json 若硬编码 127.0.0.1:7890 会导致构建容器内 apt 拉不到包
-# (容器内 127.0.0.1 ≠ 宿主)。构建时统一走 OrbStack 智能代理(仅容器内可解析),
-# 以 build-arg 数组传入, 不污染宿主环境(宿主 go build 仍用 GOPROXY)。
 export BUILDX_CONFIG=${BUILDX_CONFIG:-/tmp/mrr-buildx}; mkdir -p "$BUILDX_CONFIG"
-ORB_PROXY="http://proxy.orb.internal:8305"
-# bash 数组: 避免字符串展开在 buildx 下参数错乱
-BUILD_ARGS=(
-  --build-arg "http_proxy=$ORB_PROXY"  --build-arg "https_proxy=$ORB_PROXY"
-  --build-arg "HTTP_PROXY=$ORB_PROXY"  --build-arg "HTTPS_PROXY=$ORB_PROXY"
-)
+BUILD_ARGS=()
+if [ -n "$MRR_BUILD_PROXY" ]; then
+  # bash 数组: 避免字符串展开在 buildx 下参数错乱
+  BUILD_ARGS=(
+    --build-arg "http_proxy=$MRR_BUILD_PROXY"  --build-arg "https_proxy=$MRR_BUILD_PROXY"
+    --build-arg "HTTP_PROXY=$MRR_BUILD_PROXY"  --build-arg "HTTPS_PROXY=$MRR_BUILD_PROXY"
+  )
+fi
 export COMPOSE_HTTP_TIMEOUT=120
 
-COMPOSE="docker compose -f deploy/compose/docker-compose.yml"
+PROFILES=""
+if [ "$2" = "ranges" ] || [ "$1" = "ranges" ]; then PROFILES="--profile ranges"; fi
+COMPOSE="docker compose -f deploy/compose/docker-compose.yml $PROFILES"
 BIN=./bin
 mkdir -p $BIN data logs
+
+PG_PASSWORD="${MRRIGHT_PG_PASSWORD:-mrright-dev}"
+export MRRIGHT_PG_PASSWORD="$PG_PASSWORD"
 
 # 内部 API token: server 与 egress 共享, 持久化到 data/.internal_token(不入库)
 if [ ! -f data/.internal_token ]; then
@@ -52,17 +66,17 @@ up() {
     sleep 1
   done
   echo "==> 启动控制面 server (:8790, 宿主机)..."
-  MRRIGHT_PG_DSN="postgres://mrright:mrright-dev@127.0.0.1:5434/mrright?sslmode=disable" \
+  MRRIGHT_PG_DSN="postgres://mrright:${PG_PASSWORD}@127.0.0.1:5434/mrright?sslmode=disable" \
   MRRIGHT_INTERNAL_TOKEN="$INTERNAL_TOKEN" \
   MRRIGHT_NET=mrright-runner-net \
     nohup $BIN/server -addr :8790 -data data > logs/server.log 2>&1 &
   echo $! > logs/server.pid
   sleep 2
   echo ""
-  echo "✅ Mr.Right Phase 0 已启动:"
+  echo "✅ Mr.Right 已启动:"
   echo "   控制台   http://localhost:8790"
-  echo "   靶场     http://localhost:8792  (容器内 mr-range:8080)"
-  echo "   egress   容器 mr-egress (mrright-net:8791)"
+  echo "   靶场     容器 mr-range (仅 internal 网络可达, 沙箱经 egress 代理访问)"
+  echo "   egress   容器 mr-egress (mrright-runner-net:8791)"
   echo "   日志     logs/server.log · docker logs mr-egress"
   echo ""
   echo "下一步: 打开控制台 → 初始化管理员 → 设置 LLM Key → 新建任务(scope=mr-range)"
@@ -73,7 +87,7 @@ down() {
   [ -f logs/server.pid ] && kill $(cat logs/server.pid) 2>/dev/null || true
   # 清理可能残留的沙箱
   docker ps -q --filter "name=mrr-" | xargs -r docker rm -f 2>/dev/null || true
-  $COMPOSE down
+  docker compose -f deploy/compose/docker-compose.yml --profile ranges down
   echo "已停止"
 }
 
@@ -82,5 +96,5 @@ case "${1:-up}" in
   down) down ;;
   build) build_images ;;
   logs) tail -f logs/server.log ;;
-  *) echo "usage: ./dev.sh [up|down|build|logs]"; exit 1 ;;
+  *) echo "usage: ./dev.sh [up [ranges]|down|build|logs]"; exit 1 ;;
 esac

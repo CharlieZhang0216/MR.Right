@@ -12,7 +12,7 @@ services:
     container_name: mrright-pg
     environment:
       POSTGRES_USER: mrright
-      POSTGRES_PASSWORD: mrright-dev
+      POSTGRES_PASSWORD: ${MRRIGHT_PG_PASSWORD:-mrright-dev}
       POSTGRES_DB: mrright
     ports:
       - "127.0.0.1:5434:5432"
@@ -33,52 +33,61 @@ services:
       mrright-range-net:
         aliases: [mr-range]
 
-  # demo-store: Node.js 零售业务靶机(8 个业务逻辑漏洞), 与 mr-range 同待遇——
-  # 只挂 internal 靶场网, 无宿主端口映射, 沙箱唯一通路 = egress 代理。
+  # ============ 可选业务靶场 (profile: ranges) ============
+  # 默认不启动 —— 开箱即用只需内置的 mr-range。
+  # 这些是更真实的业务逻辑靶场(Node/Express), 镜像需自备:
+  #   启用: ./dev.sh up ranges   或   docker compose --profile ranges up -d
+  #   镜像名约定见下, 构建方式参考 range/Dockerfile(同理 10 行 node:22-alpine)。
+  # 每个靶场只挂 internal 靶场网(无宿主端口映射), 沙箱唯一通路 = egress 代理(ADR-004)。
   demo-store:
-    image: mrright-beauty:latest   # 由 demo-store/Dockerfile 预构建
+    image: mrright-beauty:latest
     container_name: mr-beauty
-    networks:
-      mrright-range-net:
-        aliases: [demo-store]
-
-  # ---- beauty-* 系列靶机(9 个, Node/Express+sql.js 同构, 各自端口/漏洞集不同) ----
-  # 镜像由 ranges/build_beauty_ranges.sh 从 ~/ranges/<repo> 预构建。
+    profiles: ["ranges"]
+    networks: { mrright-range-net: { aliases: [demo-store] } }
   demo-crm:
     image: mrright-demo-crm:latest
     container_name: mr-demo-crm
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-crm] } }
   demo-pos:
     image: mrright-demo-pos:latest
     container_name: mr-demo-pos
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-pos] } }
   demo-oms:
     image: mrright-demo-oms:latest
     container_name: mr-demo-oms
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-oms] } }
   demo-wms:
     image: mrright-demo-wms:latest
     container_name: mr-demo-wms
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-wms] } }
   demo-mall:
     image: mrright-demo-mall:latest
     container_name: mr-demo-mall
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-mall] } }
   demo-scm:
     image: mrright-demo-scm:latest
     container_name: mr-demo-scm
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-scm] } }
   demo-market:
     image: mrright-demo-market:latest
     container_name: mr-demo-market
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-market] } }
   demo-trace:
     image: mrright-demo-trace:latest
     container_name: mr-demo-trace
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-trace] } }
   demo-learn:
     image: mrright-demo-learn:latest
     container_name: mr-demo-learn
+    profiles: ["ranges"]
     networks: { mrright-range-net: { aliases: [demo-learn] } }
 
   egress:

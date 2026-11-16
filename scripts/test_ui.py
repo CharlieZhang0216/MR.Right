@@ -1,12 +1,25 @@
 #!/usr/bin/env python3
-"""Mr.Right 生产级 UI 浏览器实测: 页面渲染 / 交互 / 主题 / 无 console 错误。"""
+"""Mr.Right 控制台 UI 浏览器实测: 页面渲染 / 交互 / i18n / 无 console 错误。
+
+用法:
+  MRRIGHT_PASS=<管理员密码> python3 scripts/test_ui.py
+环境变量:
+  MRRIGHT_API   控制台地址(默认 http://localhost:8790)
+  MRRIGHT_USER  管理员用户名(默认 admin)
+  MRRIGHT_PASS  管理员密码(必填)
+依赖: pip install playwright && playwright install chromium
+"""
 import os, sys, json
 from playwright.sync_api import sync_playwright
 
-EXE = os.path.expanduser("~/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell")
-BASE = "http://localhost:8790"
-SHOT_DIR = "/Users/charlie/Mr.Right/docs/screenshots"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = os.environ.get("MRRIGHT_API", "http://localhost:8790")
+USERNAME = os.environ.get("MRRIGHT_USER", "admin")
+PASSWORD = os.environ.get("MRRIGHT_PASS", "")
+SHOT_DIR = os.path.join(ROOT, "docs", "screenshots")
 os.makedirs(SHOT_DIR, exist_ok=True)
+if not PASSWORD:
+    print("错误: 请设置环境变量 MRRIGHT_PASS"); sys.exit(1)
 
 results = []
 def check(name, ok, detail=""):
@@ -16,7 +29,7 @@ def check(name, ok, detail=""):
 def main():
     errors = []
     with sync_playwright() as p:
-        b = p.chromium.launch(executable_path=EXE)
+        b = p.chromium.launch()
         pg = b.new_page(viewport={"width":1440,"height":900})
         pg.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
         pg.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type=="error" else None)
@@ -28,8 +41,8 @@ def main():
 
         # 若已登录会直接进 app; 否则填表单登录
         if pg.locator("#auth-wrap").is_visible():
-            pg.fill("#login-user", "admin")
-            pg.fill("#login-pass", "mrright-demo-2026")
+            pg.fill("#login-user", USERNAME)
+            pg.fill("#login-pass", PASSWORD)
             pg.click("#login-btn")
             pg.wait_for_timeout(1200)
         check("登录后进入主应用", pg.locator("#app").is_visible())

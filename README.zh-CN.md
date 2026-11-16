@@ -1,0 +1,221 @@
+<div align="center">
+
+<img src="docs/brand/logo-mark.svg" width="96" alt="Mr.Right logo"/>
+
+# Mr.Right
+
+**AI 自主渗透验证平台**
+
+LLM 多 agent 驱动：对**授权目标**自主完成规划 → 沙箱执行 → 证据验证 →
+知识图谱写回的渗透测试闭环。每个动作受审批门约束、全量留痕、结论带可复现证据。
+
+[![CI](https://github.com/CharlieZhang0216/Mr.Right/actions/workflows/ci.yml/badge.svg)](https://github.com/CharlieZhang0216/Mr.Right/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+[English](README.md) · [快速开始](#快速开始) · [架构](#架构) · [评测](#evals-评测) · [安全模型](#安全模型)
+
+</div>
+
+---
+
+> ⚠️ **合规声明**：Mr.Right 会真实地发起探测与利用行为，**仅限对你拥有书面授权的目标使用**。
+> 授权范围（scope）是硬边界，越界流量在网络层被拦截并留痕。
+> 详见[负责任使用政策](docs/RESPONSIBLE-USE.md)与 [SECURITY.md](SECURITY.md)。
+
+## 这是什么
+
+与模式匹配的漏洞扫描器不同，Mr.Right 的 agent 会**理解应用**：登录、枚举真实攻击面、
+构造多步业务逻辑攻击链，并且只在拿到可复现证据时才报告漏洞。
+
+核心能力：
+
+| | |
+|---|---|
+| 🧠 **覆盖度驱动规划** | planner 按攻击面空白（认证/授权/注入/信息泄露/会话/文件/业务逻辑）派发意图，而非固定清单 |
+| 🔬 **证据优先** | 双层校验：执行器自检（证据须与实际命令输出交叉命中）+ 控制面流量佐证（egress 留痕不可篡改）；幻觉发现被标记而非包装 |
+| 🛡️ **硬安全边界** | 控制面/执行面分离、一次性沙箱、网络拓扑强制 egress、高危命令人工审批 |
+| 🕵️ **全程留痕** | 工具调用/观察输出/出网请求/审批决策全量入库，可回放可导出 |
+| 📄 **交付级报告** | HTML（可打印 PDF）/ Markdown / JSON 三格式，中英双语；含执行摘要、风险评级、逐漏洞证据与修复建议、审计链 |
+| 📊 **可回归评测** | ground truth YAML + 一键回归 + 门禁（低于阈值即失败），检出率是工程指标 |
+
+## 实测成绩
+
+对照预埋漏洞的 ground truth（[`evals/`](evals/)）：
+
+| 靶场 | 漏洞类型 | 检出 | 门禁 |
+|---|---|:---:|:---:|
+| `mr-range`（内置） | 命令注入/路径遍历/XSS/信息泄露 | **6/6** | ✅ |
+| `demo-store` | IDOR/批量赋值提权/会话固定/重置令牌伪造 | **7/8** | ✅ |
+| 另外 9 个业务靶场* | 竞态/SSRF/原型污染/JWT 攻击/上传绕过… | **全舰队 60/86（70%）** | ✅ |
+
+\* `beauty-*` 系列是外部演示应用，**不随本仓库分发**，见[靶场矩阵（可选）](#靶场矩阵可选)。
+
+120+ 条舰队发现中**高危幻觉为零**——全部 high/critical 均有流量佐证。
+
+## 架构
+
+```
+浏览器控制台(零构建 SPA · 中英切换 · 明暗主题)
+        │ REST + SSE + JWT
+        ▼ :8790
+┌─ 控制面 server (Go 单二进制 · 受信区) ─────────────┐
+│  planner(覆盖度驱动) · guard(审批门) · 双图 ·       │
+│  LLM 代理(密钥不出控制面)                          │
+└──────────┬─────────────────────┬─────────────────┘
+   Docker API│一次性沙箱           │内部 API(X-Internal-Token)
+┌──────────▼──────────┐  ┌───────▼──────────────────┐
+│ 执行面 runner (不可信) │  │ PostgreSQL (RLS 就绪)     │
+│ · 领意图→LLM 工具循环  │  │ tasks/intents/findings/  │
+│ · bash 过 guard 预检  │  │ assets/traffic/approvals │
+│ · 不连DB · 不持密钥   │  └──────────────────────────┘
+│ · 出网唯一通道 ↓      │
+└──────────┬───────────┘
+┌──────────▼─────────────────────┐
+│ egress 强制代理                  │
+│ · host ACL(白名单+不可禁用黑名单) │
+│ · 全量留痕 · fail-closed         │
+└──────────┬─────────────────────┘
+           ▼ 仅授权范围
+      靶场(internal 网络, 无宿主端口映射)
+```
+
+设计不变量（详见 [ADR](docs/adr/README.md)）：
+
+1. **控制面永不执行攻击命令**——LLM 驱动的 bash 只在一次性沙箱内运行（ADR-001）
+2. **出网强制靠网络拓扑而非君子协定**——runner 网与靶场网物理隔离，egress 是唯一桥梁，`--noproxy` 直连必然失败（ADR-004）
+3. **执行面零信任**——沙箱不连数据库、不持 LLM 密钥，被攻陷也无核心凭据可泄（ADR-001）
+4. **发现须过两道独立校验**——执行器自检（ADR-008）+ 控制面流量佐证（ADR-009）
+5. **策略即数据**——拦截规则落库可配置，但厂商底线（.gov/.mil/破坏性命令 deny）任何配置都不可禁用
+
+## 快速开始
+
+### 前置依赖
+
+- Docker（OrbStack / Docker Desktop / Engine）+ compose v2
+- Go 1.26+
+- 任一 OpenAI 兼容的 LLM API Key
+
+### 启动
+
+```bash
+git clone https://github.com/CharlieZhang0216/Mr.Right.git
+cd Mr.Right
+./dev.sh up
+```
+
+| 服务 | 地址 |
+|---|---|
+| 控制台 | http://localhost:8790 |
+| PostgreSQL | 127.0.0.1:5434（开发默认凭据，可用 `MRRIGHT_PG_PASSWORD` 覆盖） |
+| egress 代理 | 容器 `mr-egress`（仅 internal 网络） |
+
+### 首次使用
+
+1. 打开控制台 → **初始化管理员**（自设密码）
+2. **设置** → 配置 LLM（Base URL / Model / API Key——密钥仅存控制面，沙箱 runner 经内部代理调用、不持密钥）
+3. **任务 → 新建**：scope 填 `mr-range`（内置演示靶场），目标如「找出高危漏洞并给出可复现证据」
+4. 任务详情看**实时活动流**：planner 派意图 → 沙箱执行 → 发现写回图谱
+5. 高危命令进**审批**队列，放行/拒绝（同任务同规则批一次后自动放行，可在设置中关闭）
+6. 任务完成后**导出报告**（HTML 可打印为 PDF / Markdown / JSON）
+
+### 内置演示靶场
+
+`range/vulnapp` 预埋 6 个真实可利用漏洞（`answer.yaml` 为 ground truth）：
+OS 命令注入、弱口令+数据库凭据泄露、备份文件暴露、路径遍历、内部信息泄露、反射型 XSS。
+仅供本地评测使用。
+
+### 靶场矩阵（可选）
+
+compose 内置可选 profile `ranges`：10 个真实业务靶场（`beauty-*` 系列：零售/CRM/收银/
+订单/仓储/积分商城/供应链/营销/溯源/培训，共 86 个预埋漏洞）。这些是独立的演示应用，
+**不随本仓库分发**；自备镜像（命名为 `mrright-beauty-<name>:latest`，每个约 10 行
+`node:22-alpine` Dockerfile）后：
+
+```bash
+./dev.sh up ranges
+```
+
+对应 ground truth 在 [`evals/*.yaml`](evals/)。
+
+## Evals 评测
+
+检出率是可回归的工程指标：
+
+```bash
+export MRRIGHT_PASS=<管理员密码>
+python3 scripts/eval.py all --gate    # 全部靶场回归, 低于门禁退出码非0
+python3 scripts/eval.py mr-range      # 单靶场
+python3 scripts/eval.py --score-only <task-id> mr-range   # 重评分已有任务
+```
+
+门禁：`mr-range ≥5/6`（实测 6/6）、`demo-store ≥6/8`（实测 7/8）。
+舰队全量报告：[`docs/FLEET-EVAL-REPORT.md`](docs/FLEET-EVAL-REPORT.md)。
+
+## 控制台与报告
+
+控制台为零构建单页应用（设计令牌/内联 SVG 图标/明暗主题/**一键中英切换**/响应式，
+`scripts/test_ui.py` 浏览器实测 39/39 项断言通过）。
+
+任务详情 7 个 Tab：概览 · 实时活动流（SSE）· 漏洞（抽屉含证据+可信度徽章+确认/误报工作流）·
+资产 · 流量 · 审批 · 意图。
+
+报告服务端生成（`GET /api/tasks/{id}/report?format=html|md|json&lang=zh|en`），
+结构对标专业渗透测试交付物：封面元信息、执行摘要（风险评级+严重度分布）、发现汇总、
+逐漏洞详情（证据+修复建议）、资产清单、方法论、流量与审批审计、免责声明。
+
+## 项目结构
+
+```
+cmd/server/     控制面入口(API+控制台+planner+沙箱调度)
+cmd/runner/     执行面 agent(沙箱内运行)
+cmd/egress/     强制出网代理(ACL+留痕)
+core/llm/       OpenAI 兼容 Provider(重试+JSON提取)
+core/guard/     拦截规则引擎(命令面/主机面)
+server/         控制面: auth/routes/sse/planner/sandbox/internal-api/report
+db/schema.sql   幂等 schema(重启即迁移) + RLS + seed 规则
+web/            控制台 SPA(index.html + i18n.js + favicon)
+sandbox/        沙箱镜像(runner+egress+工具, 非root)
+range/vulnapp/  内置演示靶场 + answer.yaml
+evals/          ground truth + 评测框架
+deploy/compose/ 本地基础设施编排
+docs/           ADR/评测报告/品牌资产/合规政策
+```
+
+## 安全模型
+
+一句话威胁模型：**LLM 是一个不可信的雇员——关在一次性房间里、没有手机、门有人把守。**
+
+- 沙箱：一次性（`--rm`）、非 root、资源受限（CPU/RAM/PIDs）
+- 网络：runner 网与靶场网物理隔离，egress 代理是唯一通路（internal 网络，无对外 NAT）
+- ACL：范围白名单 + 不可禁用的厂商黑名单；fail-closed
+- 审批门：破坏性/写操作/爆破类命令挂起等人工决策；审批记忆按任务+规则粒度、全审计、可关闭
+- 证据：发现必须携带真实命令输出；high/critical 声称经执行器与控制面双层交叉校验
+- 密钥：LLM key 不出控制面；内部 API token 每次部署生成、不入库
+
+用户侧义务与红线见 [`docs/RESPONSIBLE-USE.md`](docs/RESPONSIBLE-USE.md)。
+
+## 文档
+
+- [架构决策记录 ADR](docs/adr/README.md)（ADR-001…011）
+- [舰队评测报告](docs/FLEET-EVAL-REPORT.md)（11 靶场 86 漏洞能力矩阵）
+- [阶段报告](docs/)（PHASE0-E2E / PHASE1 / PHASE2 / PHASE3）
+- [负责任使用政策](docs/RESPONSIBLE-USE.md) · [使用条款](docs/EULA.md) · [SECURITY.md](SECURITY.md)
+- [品牌规范](docs/brand/BRAND.html)
+
+## 贡献
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。开发环境 `./dev.sh up`；
+提 PR 前请跑 `go vet ./...`、`python3 scripts/check_i18n.py` 与评测门禁。
+
+## License
+
+Apache License 2.0，见 [LICENSE](LICENSE)。
+**商标说明**：本许可不授予 "Mr.Right" 名称与 logo 的使用权（Apache-2.0 §6）。
+
+---
+
+<div align="center">
+
+**自主性是能力，可控性才是产品。**
+
+</div>

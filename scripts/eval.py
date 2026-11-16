@@ -17,8 +17,10 @@ import json, subprocess, sys, time, os, re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
-API = "http://localhost:8790"
-TOKEN = None  # ★ 改用 Bearer token(内存), 不用 cookie jar 文件 —— 避免沙箱拦截临时文件
+API = os.environ.get("MRRIGHT_API", "http://localhost:8790")
+USERNAME = os.environ.get("MRRIGHT_USER", "admin")
+PASSWORD = os.environ.get("MRRIGHT_PASS", "")  # 必填: 环境变量注入, 不落盘
+TOKEN = None  # ★ Bearer token(内存), 不用 cookie jar 文件
 
 def curl(method, path, data=None):
     args = ["curl", "-s", "--max-time", "30"]
@@ -39,9 +41,12 @@ def load_gt(name):
 
 def login():
     global TOKEN
+    if not PASSWORD:
+        print("错误: 请设置环境变量 MRRIGHT_PASS(控制台管理员密码), 可选 MRRIGHT_USER/MRRIGHT_API")
+        sys.exit(1)
     out = subprocess.run(["curl","-s","-X","POST",API+"/api/auth/login",
                           "-H","Content-Type: application/json",
-                          "-d",json.dumps({"username":"admin","password":"mrright-demo-2026"})],
+                          "-d",json.dumps({"username":USERNAME,"password":PASSWORD})],
                          capture_output=True, text=True).stdout
     try:
         TOKEN = json.loads(out)["token"]
