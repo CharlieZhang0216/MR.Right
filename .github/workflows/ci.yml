@@ -41,6 +41,9 @@ jobs:
           python3 -m py_compile sandbox/tools/enum-endpoints.py && echo "enum-endpoints 语法 OK"
           python3 -m py_compile scripts/eval.py && echo "eval.py 语法 OK"
 
+      - name: i18n 覆盖率(控制台 EN 词典须覆盖全部 UI 文案键)
+        run: python3 scripts/check_i18n.py
+
       - name: 敏感文件防泄露核查(暂存区不应含 cookie/token/key/二进制)
         run: |
           BAD=$(git ls-files | grep -iE 'cookie|gh_token|\.pem$|\.key$|(^|/)bin/|\.log$|(^|/)logs/' || true)

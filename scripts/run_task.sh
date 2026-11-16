@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /Users/charlie/MR.Right
+cd /Users/charlie/Mr.Right
 JAR=logs/cookie.txt; API=http://localhost:8790
 RESP=$(curl -s -b $JAR -X POST $API/api/tasks -H 'Content-Type: application/json' -d '{
   "title":"ACME 门户授权测试 v2(网络隔离修复后)",

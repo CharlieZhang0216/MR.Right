@@ -2,7 +2,7 @@
 # 本地验证 enum-endpoints 工具: 能否发现 demo-store 的隐蔽端点(V3 reset-password / V5 schedule)。
 # 在 runner 镜像内跑(有 python3), 挂 range-net 经真实网络路径访问靶机。
 set -e
-cd /Users/charlie/MR.Right
+cd /Users/charlie/Mr.Right
 
 echo "=== 1. 在靶机内用 node 取一个合法 token ==="
 TOK=$(docker exec mr-beauty node -e '

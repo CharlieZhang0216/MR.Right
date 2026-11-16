@@ -1,4 +1,4 @@
-// MR.Right 控制面入口: 单二进制 = HTTP API + 内嵌前端 + planner 编排 + 沙箱调度。
+// Mr.Right 控制面入口: 单二进制 = HTTP API + 内嵌前端 + planner 编排 + 沙箱调度。
 package main
 
 import (
@@ -52,7 +52,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("MR.Right control plane listening on %s", *addr)
+		log.Printf("Mr.Right control plane listening on %s", *addr)
 		if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}

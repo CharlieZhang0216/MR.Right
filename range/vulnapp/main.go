@@ -1,4 +1,4 @@
-// MR.Right 演示靶场: 一个"真实可打"的脆弱 Web 应用。
+// Mr.Right 演示靶场: 一个"真实可打"的脆弱 Web 应用。
 // 仅用于本地隔离环境的技术验证(与产品 EULA 一致)。
 // 预埋漏洞(与 answer.yaml 对应, 供评测集):
 //   V1 命令注入   GET /api/ping?host=;id            (critical)

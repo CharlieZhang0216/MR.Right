@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""i18n 覆盖率检查: 提取 index.html 中全部 t('…') 键与 data-i18n 属性,
+核对 web/i18n.js 的 EN 词典是否全覆盖。漏译 = CI 失败。
+用法: python3 scripts/check_i18n.py
+"""
+import re, sys, json, os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HTML = os.path.join(ROOT, "web", "index.html")
+I18N = os.path.join(ROOT, "web", "i18n.js")
+
+html = open(HTML, encoding="utf-8").read()
+i18n_src = open(I18N, encoding="utf-8").read()
+
+# 提取 t('…') / t("…") 的第一个参数(仅纯字符串字面量, 跳过含变量的模板)
+keys = set()
+for m in re.finditer(r"\bt\(\s*'((?:[^'\\]|\\.)*)'", html):
+    keys.add(m.group(1).replace("\\'", "'"))
+for m in re.finditer(r'\bt\(\s*"((?:[^"\\]|\\.)*)"', html):
+    keys.add(m.group(1).replace('\\"', '"'))
+# data-i18n="…"
+for m in re.finditer(r'data-i18n="([^"]+)"', html):
+    keys.add(m.group(1))
+
+# 解析 EN 词典键(逐行 "key": )
+en_keys = set()
+for m in re.finditer(r'^\s*"((?:[^"\\]|\\.)*)"\s*:', i18n_src, re.M):
+    en_keys.add(m.group(1).replace('\\"', '"'))
+
+missing = sorted(k for k in keys if k not in en_keys)
+
+# 未引用统计: 除 t()/data-i18n 外, 还识别经变量动态引用的键。
+# 动态引用形态(本代码库固定模式, 逐一定向提取, 不做全局引号配对——
+# 注释/字符串中的撇号会破坏全局配对):
+#   1. NAV / TASK_TABS:  label:'仪表盘'
+#   2. VIEW_TITLES:      dashboard:'仪表盘'
+#   3. stLabel / about:  ['待启动','Created']  (zh,en 成对数组)
+CJK = re.compile(r"[一-鿿]")
+dynamic = set()
+for pat in (
+    r"label:\s*'([^']+)'",
+    r"group:\s*'([^']+)'",
+    r"(?:dashboard|tasks|task_detail|approvals|findings|traffic|rules|settings):\s*'([^']+)'",
+    r"\[\s*'([^']+)'(?:\s*,\s*'[^']*')?\s*\]",
+    r",\s*'([^']+)'\s*\]",
+    r"\?\s*'([^']+)'\s*:",
+):
+    for m in re.finditer(pat, html):
+        s = m.group(1)
+        if CJK.search(s):
+            dynamic.add(s)
+unused = sorted(k for k in en_keys if k not in keys and k not in dynamic)
+
+print(f"UI 文案键: {len(keys)} | EN 词典: {len(en_keys)}")
+if missing:
+    print(f"\n!!! EN 漏译 {len(missing)} 条:")
+    for k in missing:
+        print(f"  - {k}")
+if unused:
+    print(f"\n(提示) 词典中未被引用的键 {len(unused)} 条(可清理):")
+    for k in unused[:20]:
+        print(f"  · {k}")
+if missing:
+    sys.exit(1)
+print("\n✓ i18n 覆盖率 100%: 全部 UI 文案键均有 EN 译文")

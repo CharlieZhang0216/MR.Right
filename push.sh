@@ -7,5 +7,5 @@ REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 TOKEN=$(cat "$REPO_DIR/.git/gh_token" 2>/dev/null)
 if [ -z "$TOKEN" ]; then echo "no token in .git/gh_token"; exit 1; fi
 USER="CharlieZhang0216"
-URL="https://${USER}:${TOKEN}@github.com/${USER}/MR.Right.git"
+URL="https://${USER}:${TOKEN}@github.com/${USER}/Mr.Right.git"
 git -C "$REPO_DIR" push "$URL" "${@:-main}"

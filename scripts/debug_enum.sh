@@ -1,6 +1,6 @@
 #!/bin/bash
 # 调试: 单个已知路由为何返回 404。打印完整响应。
-cd /Users/charlie/MR.Right
+cd /Users/charlie/Mr.Right
 TOK=$(docker exec mr-beauty node -e '
 const http=require("http");
 const d=JSON.stringify({username:"store_manager_demo",password:"store123"});

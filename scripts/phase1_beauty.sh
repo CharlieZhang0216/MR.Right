@@ -2,7 +2,7 @@
 # Phase 1 对照实验: 重跑 demo-store(容器化靶场), 验证五项修复效果。
 # 灰盒 goal(带账号) + max_rounds=5(给 planner 填覆盖空白的空间) + max_turns=12。
 set -e
-cd /Users/charlie/MR.Right
+cd /Users/charlie/Mr.Right
 JAR=logs/cookie.txt; API=http://localhost:8790
 
 echo "==> 登录"

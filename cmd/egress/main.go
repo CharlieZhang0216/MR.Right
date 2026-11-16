@@ -1,4 +1,4 @@
-// MR.Right egress 强制代理: 沙箱唯一出网口。
+// Mr.Right egress 强制代理: 沙箱唯一出网口。
 // 职责: ① 范围 ACL(host 规则来自 server, 30s 刷新缓存) ② 全量留痕(请求/响应上报 server)
 // Phase 0: HTTP 代理 + CONNECT 直通(仅 TCP 隧道留痕元数据, MITM TLS 解密 Phase 2 补)。
 // 设计立场: fail-closed —— server 不可达时拒绝放行而非静默直通。
@@ -69,7 +69,7 @@ func main() {
 	p.reportClient = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 
 	srv := &http.Server{Addr: cfg.listen, Handler: p, ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("[egress] MR.Right egress proxy listening on %s (server=%s)", cfg.listen, cfg.server)
+	log.Printf("[egress] Mr.Right egress proxy listening on %s (server=%s)", cfg.listen, cfg.server)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}

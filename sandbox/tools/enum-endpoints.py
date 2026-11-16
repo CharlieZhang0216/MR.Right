@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""enum-endpoints —— MR.Right 沙箱内置端点枚举工具 (Phase 3-A)
+"""enum-endpoints —— Mr.Right 沙箱内置端点枚举工具 (Phase 3-A)
 
 用途: 发现「前端零引用的隐蔽端点」(如 POST-only 的密码重置、排班管理接口)。
 策略: 已知前缀 × 通用字典 交叉探测; GET 先扫, 404 的词再试 POST(捕获 POST-only 路由)。

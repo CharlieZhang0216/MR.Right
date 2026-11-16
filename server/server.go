@@ -1,4 +1,4 @@
-// Package server: MR.Right 控制面 —— store/认证/REST/内部API/planner/沙箱调度/SSE。
+// Package server: Mr.Right 控制面 —— store/认证/REST/内部API/planner/沙箱调度/SSE。
 package server
 
 import (

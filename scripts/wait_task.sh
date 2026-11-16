@@ -2,7 +2,7 @@
 # 等待任务完成, 期间自动批准所有 pending 审批(演示/对照用)。
 # 审批记忆生效后每条规则只需批第一次, 此循环确保在 180s TTL 内及时批准。
 # 用法: wait_task.sh <task_id> [max_loops]
-cd /Users/charlie/MR.Right
+cd /Users/charlie/Mr.Right
 JAR=logs/cookie.txt; API=http://localhost:8790
 TASK=$1
 LOOPS=${2:-90}

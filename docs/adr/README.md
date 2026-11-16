@@ -1,6 +1,6 @@
-# MR.Right 架构决策记录（ADR）
+# Mr.Right 架构决策记录（ADR）
 
-本目录记录 MR.Right 的关键架构决策。格式参考 Michael Nygard ADR。
+本目录记录 Mr.Right 的关键架构决策。格式参考 Michael Nygard ADR。
 架构级决策（ADR-001~007）源自《系统架构设计》文档；开发级决策（DR-101~108）源自《工程交付手册》。
 本文件记录 **Phase 0 实际落地** 的决策与偏差。
 

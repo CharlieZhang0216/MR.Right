@@ -3,7 +3,7 @@
 import os, sys, json, time
 from playwright.sync_api import sync_playwright
 
-ROOT = "/Users/charlie/MR.Right"
+ROOT = "/Users/charlie/Mr.Right"
 EXE = os.path.expanduser("~/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell")
 API = "http://localhost:8790"
 OUT = os.path.join(ROOT, "docs", "screenshots")

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Mr.Right logo mark, monochrome (uses currentColor) -->
+  <g fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 9.5v7M32 47.5v7M9.5 32h7M47.5 32h7"/>
+    <circle cx="32" cy="32" r="14.5"/>
+    <path d="M25.4 32.4l4.9 4.9 8.6-10.2" stroke-width="4.2"/>
+  </g>
+</svg>

@@ -1,4 +1,4 @@
-# MR.Right 本地基础设施: PostgreSQL + 演示靶场 + egress 强制代理。
+# Mr.Right 本地基础设施: PostgreSQL + 演示靶场 + egress 强制代理。
 #
 # 网络拓扑(Phase 0 的网络层强制出网, ADR-004 落实):
 #   mrright-runner-net : runner沙箱 + egress   —— runner 只能到达 egress

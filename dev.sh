@@ -1,5 +1,5 @@
 #!/bin/bash
-# MR.Right Phase 0 开发启动脚本。
+# Mr.Right Phase 0 开发启动脚本。
 # 顺序: 基础设施(pg+靶场+egress) → 构建沙箱镜像 → 控制面 server(宿主机)。
 # 用法: ./dev.sh [up|down|build|logs]
 set -e
@@ -59,7 +59,7 @@ up() {
   echo $! > logs/server.pid
   sleep 2
   echo ""
-  echo "✅ MR.Right Phase 0 已启动:"
+  echo "✅ Mr.Right Phase 0 已启动:"
   echo "   控制台   http://localhost:8790"
   echo "   靶场     http://localhost:8792  (容器内 mr-range:8080)"
   echo "   egress   容器 mr-egress (mrright-net:8791)"

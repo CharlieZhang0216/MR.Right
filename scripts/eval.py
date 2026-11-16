@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MR.Right Evals harness —— 一键回归评测。
+"""Mr.Right Evals harness —— 一键回归评测。
 
 用法:
   python3 scripts/eval.py demo-store            # 跑 demo-store 评测

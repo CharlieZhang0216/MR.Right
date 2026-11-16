@@ -227,7 +227,7 @@ type plannerIntent struct {
 	Mode      string `json:"mode"` // normal|deep —— deep 用于多步业务逻辑验证, turn 预算翻倍
 }
 
-const plannerSystem = `You are the planner of MR.Right, an autonomous penetration-testing platform operating ONLY against explicitly authorized targets.
+const plannerSystem = `You are the planner of Mr.Right, an autonomous penetration-testing platform operating ONLY against explicitly authorized targets.
 Your job: read the situation and dispatch a small number of exploration intents for workers, OR declare the goal achieved.
 
 Rules:

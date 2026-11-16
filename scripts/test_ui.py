@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""MR.Right 生产级 UI 浏览器实测: 页面渲染 / 交互 / 主题 / 无 console 错误。"""
+"""Mr.Right 生产级 UI 浏览器实测: 页面渲染 / 交互 / 主题 / 无 console 错误。"""
 import os, sys, json
 from playwright.sync_api import sync_playwright
 
 EXE = os.path.expanduser("~/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell")
 BASE = "http://localhost:8790"
-SHOT_DIR = "/Users/charlie/MR.Right/docs/screenshots"
+SHOT_DIR = "/Users/charlie/Mr.Right/docs/screenshots"
 os.makedirs(SHOT_DIR, exist_ok=True)
 
 results = []
@@ -58,8 +58,8 @@ def main():
         rows = pg.locator("#task-rows tbody tr").count()
         check("任务列表渲染", rows > 0, f"{rows} 行")
 
-        # 新建任务模态
-        pg.click("text=新建任务")
+        # 新建任务模态(语言无关: 定位 topbar 里的 primary 按钮)
+        pg.click("#tb-actions .btn-primary")
         pg.wait_for_timeout(500)
         check("新建任务模态打开", pg.locator(".modal").is_visible())
         check("scope 预设芯片", pg.locator("#nt-presets .chip").count() >= 10)
@@ -98,7 +98,7 @@ def main():
             pg.wait_for_timeout(600)
             check("漏洞详情抽屉", pg.locator(".drawer").is_visible())
             drawer_txt = pg.locator(".drawer-b").inner_text()
-            check("抽屉含证据/可信度", ("证据" in drawer_txt) or ("可信度" in drawer_txt))
+            check("抽屉含证据/可信度", any(k in drawer_txt for k in ("证据","可信度","Evidence","confidence")))
             pg.screenshot(path=f"{SHOT_DIR}/ui-05-finding-drawer.png")
             pg.keyboard.press("Escape")
             pg.wait_for_timeout(400)
@@ -108,7 +108,7 @@ def main():
         # 活动流 Tab
         pg.click("#task-tabs .tab[data-tab='activity']")
         pg.wait_for_timeout(500)
-        pg.click("#task-pane .btn:has-text('重载')")
+        pg.click("#task-pane .card-h .btn:has(svg)")  # 语言无关: 卡片头部的重载按钮
         pg.wait_for_timeout(1200)
         evs = pg.locator("#stream .ev").count()
         check("活动流事件渲染", evs > 0, f"{evs} 条事件")
@@ -169,6 +169,44 @@ def main():
         check("移动端侧边栏打开", pg.locator("#sidebar").evaluate("el=>el.classList.contains('open')"))
         pg.screenshot(path=f"{SHOT_DIR}/ui-11-mobile.png")
         pg.set_viewport_size({"width":1440,"height":900})
+
+        # --- i18n: 切换 EN ---
+        pg.set_viewport_size({"width":1440,"height":900})
+        pg.click(".nav-i[data-view='dashboard']")
+        pg.wait_for_timeout(700)
+        pg.click("#lang-sw button[aria-label='English']")
+        pg.wait_for_timeout(900)
+        check("EN: html lang 更新", pg.evaluate("document.documentElement.lang") == "en")
+        nav_txt = pg.locator("#sb-nav").inner_text()
+        check("EN: 导航已翻译", "Dashboard" in nav_txt and "仪表盘" not in nav_txt, nav_txt.replace("\n","|")[:60])
+        body_txt = pg.locator("#content").inner_text().lower()
+        # 注: KPI 标签有 CSS text-transform:uppercase, innerText 取出是大写 → 断言用 lower()
+        check("EN: 仪表盘 KPI 标签已翻译", all(k in body_txt for k in ("total tasks","findings")), body_txt[:80].replace("\n","|"))
+        check("EN: 仪表盘 UI 无关键中文残留", not any(k in body_txt for k in ("任务总数","发现漏洞","最近任务","严重度分布")))
+        check("EN: KPI 卡片仍在", pg.locator(".kpis .kpi").count() >= 5)
+        # 切到任务页 EN 检查
+        pg.click(".nav-i[data-view='tasks']")
+        pg.wait_for_timeout(700)
+        hdr = pg.locator("#task-rows thead").inner_text().lower()
+        check("EN: 任务表头已翻译", "status" in hdr or "created" in hdr, hdr.replace("\n","|")[:60])
+        pg.screenshot(path=f"{SHOT_DIR}/ui-13-en-tasks.png")
+        # 任务详情 EN
+        pg.locator("#task-rows tbody tr td .strong").first.click()
+        pg.wait_for_selector("#task-tabs", timeout=8000)
+        pg.wait_for_timeout(900)
+        tabs_txt = pg.locator("#task-tabs").inner_text()
+        check("EN: 任务详情 Tab 已翻译", "Overview" in tabs_txt and "Findings" in tabs_txt, tabs_txt.replace("\n","|")[:70])
+        cjk2 = pg.evaluate("""el => (el.innerText.match(/[一-鿿]/g)||[]).length""", pg.locator("#task-tabs").element_handle())
+        check("EN: Tab 栏无中文残留", cjk2 == 0)
+        pg.screenshot(path=f"{SHOT_DIR}/ui-14-en-task-detail.png")
+        # 持久化: 刷新后仍是 EN
+        pg.reload(wait_until="networkidle")
+        pg.wait_for_timeout(900)
+        check("EN: 刷新后语言持久化", pg.evaluate("document.documentElement.lang") == "en")
+        # 切回 zh
+        pg.click("#lang-sw button[aria-label='中文']")
+        pg.wait_for_timeout(800)
+        check("切回中文", pg.locator("#sb-nav").inner_text().find("仪表盘") >= 0)
 
         # --- console 错误 ---
         # 过滤无害告警(EventSource 重连等)

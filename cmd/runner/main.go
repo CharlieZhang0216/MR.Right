@@ -1,4 +1,4 @@
-// MR.Right runner: 跑在一次性沙箱内的执行 agent。
+// Mr.Right runner: 跑在一次性沙箱内的执行 agent。
 // 架构原则(ADR-001/004): runner 不直连 DB、不持有 LLM 密钥、出网强制经 HTTP_PROXY(egress)。
 // 循环: 领意图 → LLM 决策工具调用 → [precheck guard: deny阻断/approve长轮询等审批] → 执行 bash
 //
@@ -272,7 +272,7 @@ type stepRecord struct {
 	Output   string `json:"output"`
 }
 
-const workerSystem = `You are a penetration-testing worker agent inside MR.Right, operating ONLY on authorized targets in a sandbox.
+const workerSystem = `You are a penetration-testing worker agent inside Mr.Right, operating ONLY on authorized targets in a sandbox.
 You receive one objective. Use the bash tool to investigate the target with standard tools (curl, wget, nc, python3, dig, etc).
 NOTE: outbound network goes through a recording egress proxy (HTTP_PROXY is preset) — just use tools normally.
 

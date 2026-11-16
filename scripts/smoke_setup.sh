@@ -1,7 +1,7 @@
 #!/bin/bash
 # E2E 冒烟: 初始化→登录→配置LLM→建任务→轮询观察。
 # 敏感凭据(LLM key)在运行时从 ~/.workbuddy/models.json 读取, 不写死在脚本里。
-cd /Users/charlie/MR.Right
+cd /Users/charlie/Mr.Right
 API=http://localhost:8790
 JAR=logs/cookie.txt
 PASS="mrright-demo-2026"

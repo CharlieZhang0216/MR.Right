@@ -68,7 +68,7 @@ func (s *Server) Routes() http.Handler {
 	} else {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.Write([]byte("MR.Right control plane. web/index.html not found (run from repo root)."))
+			w.Write([]byte("Mr.Right control plane. web/index.html not found (run from repo root)."))
 		})
 	}
 	return logMiddleware(mux)

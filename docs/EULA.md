@@ -1,10 +1,10 @@
-# MR.Right 最终用户许可协议（EULA）
+# Mr.Right 最终用户许可协议（EULA）
 
 > 本文件为法律文档草稿，正式使用前请由执业律师审定。
 
 ## 1. 许可范围
 
-MR.Right（以下简称"本软件"）依据 GNU Affero General Public License v3.0（AGPL-3.0）授权，并附加本 EULA 的使用限制条款。AGPL-3.0 全文见 LICENSE。
+Mr.Right（以下简称"本软件"）依据 GNU Affero General Public License v3.0（AGPL-3.0）授权，并附加本 EULA 的使用限制条款。AGPL-3.0 全文见 LICENSE。
 
 ## 2. 允许的使用
 
