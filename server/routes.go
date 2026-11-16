@@ -62,9 +62,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/stats", s.requireAuth(s.stats))
 
 	// 静态前端
+	// ★ 缓存策略: 前端文件无内容哈希文件名, 一律 no-cache —— 浏览器每次条件请求,
+	//   未变更返回 304(省带宽), 变更立即拿新版。缺省(仅 Last-Modified)会触发浏览器
+	//   启发式缓存, 发版后用户仍看到旧副本(生产事故级体验问题)。
 	webDir := "web"
 	if _, err := os.Stat(filepath.Join(webDir, "index.html")); err == nil {
-		mux.Handle("/", http.FileServer(http.FS(dirFS(webDir))))
+		mux.Handle("/", noCacheHeaders(http.FileServer(http.FS(dirFS(webDir)))))
 	} else {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -72,6 +75,14 @@ func (s *Server) Routes() http.Handler {
 		})
 	}
 	return logMiddleware(mux)
+}
+
+func noCacheHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func dirFS(dir string) fs.FS { return os.DirFS(dir) }
