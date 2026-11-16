@@ -204,8 +204,9 @@ ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal
 -- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;
 
--- ============ Phase 2 迁移(幂等) ============
--- A: deep 意图模式(planner 可为多步业务漏洞意图申请翻倍 turn 预算)
-ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
--- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
-ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;
+-- ============ 外网目标扫描迁移(幂等) ============
+-- 授权断言留痕: scope 含外部目标(公网 IP/域名)时, 建任务必须携带授权确认。
+-- acknowledged_at = 用户勾选「我持有书面授权」的时间; authz_note = 授权说明(可选)。
+-- 注: 列名不用 authorization(PostgreSQL 保留字)。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS acknowledged_at timestamptz;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS authz_note      text NOT NULL DEFAULT '';

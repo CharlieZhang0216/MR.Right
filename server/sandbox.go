@@ -28,13 +28,18 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		return fmt.Errorf("docker not available")
 	}
 
-	// 网络拓扑(Phase 0 即网络层强制, ADR-004):
-	//   runner 只加入 mrright-runner-net —— 该网络里只有 runner 与 egress,
-	//   靶场在 internal 的 mrright-range-net 上, runner 物理不可直达(--noproxy 直连必失败)。
-	//   唯一出网通路 = egress 代理(HTTP_PROXY 注入 + 网络拓扑兜底)。
-	// - runner 访问控制面 server 经 host.docker.internal:8790(直连, 不走代理)
+	// 网络拓扑(网络层强制, ADR-004; 外网目标扫描的安全地基):
+	//   runner 只加入 mrright-runner-net(internal) —— 该网络里只有 runner 与 egress。
+	//   internal ⇒ 无 NAT: runner 直连公网/靶场/宿主 host-gateway 物理不可达,
+	//   --noproxy 必然失败。唯一通路:
+	//     · 攻击流量 → egress HTTP 代理(:8791) / SOCKS5(:1080), 受 scope ACL fail-closed 约束
+	//     · 控制面 API → egress TCP 中继(:8792 → 宿主 :8790)
+	// - runner 访问控制面 server 经 egress 中继(internal 网无法直达宿主)。
 	egressAddr := envOr("MRRIGHT_EGRESS", "egress:8791")
-	serverAddr := envOr("MRRIGHT_SERVER_INTERNAL", "http://host.docker.internal:8790")
+	// socks5h = 远程 DNS 解析(沙箱在 internal 网无法本地解析目标域名, 必须由 egress 代解析)
+	socksAddr := envOr("MRRIGHT_SOCKS", "socks5h://egress:1080")
+	relayAddr := envOr("MRRIGHT_RELAY", "http://egress:8792")
+	serverAddr := envOr("MRRIGHT_SERVER_INTERNAL", relayAddr)
 	network := envOr("MRRIGHT_NET", "mrright-runner-net")
 
 	name := "mrr-" + shortID(taskID)
@@ -61,12 +66,14 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		// 会把宿主的 127.0.0.1:7890 之类小写代理注入容器, 不覆盖则沙箱出网全挂。
 		"-e", "HTTP_PROXY=http://"+egressAddr,
 		"-e", "HTTPS_PROXY=http://"+egressAddr,
-		"-e", "ALL_PROXY=http://"+egressAddr,
+		"-e", "ALL_PROXY="+socksAddr,
 		"-e", "http_proxy=http://"+egressAddr,
 		"-e", "https_proxy=http://"+egressAddr,
-		"-e", "all_proxy=http://"+egressAddr,
-		"-e", "NO_PROXY=localhost,127.0.0.1,host.docker.internal",
-		"-e", "no_proxy=localhost,127.0.0.1,host.docker.internal",
+		"-e", "all_proxy="+socksAddr,
+		// nmap 等非 HTTP 工具的 SOCKS5 代理(egress 同一套 scope ACL 与留痕)
+		"-e", "MRRIGHT_SOCKS="+socksAddr,
+		"-e", "NO_PROXY=localhost,127.0.0.1,egress",
+		"-e", "no_proxy=localhost,127.0.0.1,egress",
 		runnerImage,
 	}
 

@@ -28,11 +28,23 @@ if [ -n "$MRR_BUILD_PROXY" ]; then
 fi
 export COMPOSE_HTTP_TIMEOUT=120
 
-PROFILES=""
-if [ "$2" = "ranges" ] || [ "$1" = "ranges" ]; then PROFILES="--profile ranges"; fi
-COMPOSE="docker compose -f deploy/compose/docker-compose.yml $PROFILES"
+COMPOSE="docker compose -f deploy/compose/docker-compose.yml"
 BIN=./bin
 mkdir -p $BIN data logs
+
+# 网络属性变更迁移: runner-net 从普通 bridge 改为 internal 后, 已存在的旧网络
+# 会与 compose 定义冲突(属性不可变), 检测到属性不符时先删旧网(容器会被断开, 无数据损失)。
+ensure_network() { # $1=网络名 $2=期望internal(true/false)
+  local cur=$(docker network inspect "$1" --format '{{.Internal}}' 2>/dev/null)
+  if [ -n "$cur" ] && [ "$cur" != "$2" ]; then
+    echo "==> 网络 $1 属性变更 (internal: $cur → $2), 重建..."
+    docker ps -q --filter "network=$1" | xargs -r docker rm -f >/dev/null 2>&1 || true
+    docker network rm "$1" >/dev/null 2>&1 || true
+  fi
+}
+ensure_network mrright-runner-net true
+ensure_network mrright-range-net true
+ensure_network mrright-egress-net false
 
 PG_PASSWORD="${MRRIGHT_PG_PASSWORD:-mrright-dev}"
 export MRRIGHT_PG_PASSWORD="$PG_PASSWORD"
@@ -75,7 +87,7 @@ up() {
   echo "✅ Mr.Right 已启动:"
   echo "   控制台   http://localhost:8790"
   echo "   靶场     容器 mr-range (仅 internal 网络可达, 沙箱经 egress 代理访问)"
-  echo "   egress   容器 mr-egress (mrright-runner-net:8791)"
+  echo "   egress   容器 mr-egress (runner-net:8791 代理 + :8792 控制面中继; 唯一外网出口)"
   echo "   日志     logs/server.log · docker logs mr-egress"
   echo ""
   echo "下一步: 打开控制台 → 初始化管理员 → 设置 LLM Key → 新建任务(scope=mr-range)"
@@ -86,7 +98,7 @@ down() {
   [ -f logs/server.pid ] && kill $(cat logs/server.pid) 2>/dev/null || true
   # 清理可能残留的沙箱
   docker ps -q --filter "name=mrr-" | xargs -r docker rm -f 2>/dev/null || true
-  docker compose -f deploy/compose/docker-compose.yml --profile ranges down
+  docker compose -f deploy/compose/docker-compose.yml down
   echo "已停止"
 }
 
@@ -95,5 +107,5 @@ case "${1:-up}" in
   down) down ;;
   build) build_images ;;
   logs) tail -f logs/server.log ;;
-  *) echo "usage: ./dev.sh [up [ranges]|down|build|logs]"; exit 1 ;;
+  *) echo "usage: ./dev.sh [up|down|build|logs]"; exit 1 ;;
 esac

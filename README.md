@@ -85,18 +85,23 @@ when they hold reproducible proof.
 │  · no DB access, no LLM key  │
 │  · egress = only way out ↓   │
 └──────────┬───────────────────┘
-           │ HTTP(S)_PROXY (physically the only route)
+           │ HTTP(S)_PROXY / SOCKS5 / control-plane relay
+           │ (internal net, no NAT — physically the only route)
 ┌──────────▼───────────────────────────┐
 │ egress proxy                         │
-│  · host ACL (scope allowlist +       │
-│    vendor blacklist .gov/.mil/…)     │
-│  · full traffic journaling           │
-│  · fail-closed                       │
+│  · fail-closed per-task scope        │
+│    allowlist (domain/IP/CIDR,        │
+│    DNS-pinned) + vendor blacklist    │
+│    (.gov/.mil/… non-disableable)     │
+│  · HTTP + CONNECT + SOCKS5/4a +      │
+│    relay(:8792) · full journaling    │
 └──────────┬───────────────────────────┘
            │ authorized scope only
 ┌──────────▼────────────────────┐
-│  Target ranges (internal net, │
-│  no host port mapping)        │
+│  Targets: demo range (internal│
+│  net) · your authorized       │
+│  external systems (public IP/ │
+│  domain, written-authz gated) │
 └───────────────────────────────┘
 ```
 
@@ -105,14 +110,19 @@ Design invariants (see [ADRs](docs/adr/README.md)):
 1. **The control plane never executes attack commands.** LLM-driven bash runs
    exclusively inside one-shot sandboxes (ADR-001).
 2. **Egress is enforced by network topology, not by asking nicely.** Sandboxes
-   and ranges live on separate Docker networks; the egress proxy is the only
-   bridge. `curl --noproxy` fails physically (ADR-004).
-3. **The execution plane holds no crown jewels.** No DB access, no LLM keys —
+   live on internal Docker networks with no NAT; the egress proxy is the only
+   way out. `curl --noproxy` fails physically (ADR-004/012).
+3. **Egress is fail-closed.** By default everything is denied; only hosts
+   matching the running task's scope allowlist (domain/IP/CIDR, DNS-pinned)
+   are let through, and every out-of-scope attempt is logged (ADR-012).
+4. **The execution plane holds no crown jewels.** No DB access, no LLM keys —
    a compromised sandbox leaks nothing (ADR-001).
-4. **Findings must survive two independent checks** before being trusted:
+5. **Findings must survive two independent checks** before being trusted:
    executor self-check against real output (ADR-008) and control-plane
    corroboration against the traffic journal (ADR-009).
-5. **Policy is data.** Intercept rules live in the DB and are configurable,
+6. **External targets require written authorization.** Tasks targeting public
+   IPs/domains enforce an explicit acknowledgement, stored and audited (ADR-012).
+7. **Policy is data.** Intercept rules live in the DB and are configurable,
    except vendor-baseline deny rules (`.gov`, `.mil`, destructive commands)
    which cannot be disabled by any tenant.
 
@@ -164,6 +174,31 @@ proxy in containers, and runs the control plane on the host.
 (`answer.yaml` is the ground truth): OS command injection, weak credentials +
 DB leak, exposed backup file, path traversal, internal info disclosure,
 reflected XSS. It exists purely for local evaluation.
+
+### Testing real-world targets (authorized)
+
+Mr.Right is not limited to the demo range — any system you are authorized to
+test works. Create a task with the target in scope (public IP, domain,
+`host:port`, or CIDR):
+
+1. **Scope is enforced physically.** Sandboxes run on an internal Docker
+   network with no NAT; the egress proxy is the only route out. The proxy is
+   **fail-closed**: every request must match the running task's scope
+   allowlist, everything else is denied and logged. `--noproxy` cannot bypass
+   it — direct connections fail at the network layer.
+2. **Written authorization is mandatory.** Tasks with external targets
+   require an explicit acknowledgement in the console (enforced again by the
+   server); the assertion timestamp and your authorization reference are
+   stored with the task and appear in the audit trail.
+3. **Port scanning works too.** nmap runs through the same enforced path via
+   proxychains → egress SOCKS5 (TCP connect scans `-sT`; raw-socket scans are
+   impossible in sandboxes by design). Every tunnel connection is
+   scope-checked and journaled.
+4. **Hard exclusions always apply.** Vendor-baseline deny rules
+   (`.gov`, `.mil`, `.edu`, destructive commands) cannot be disabled.
+
+Scope entries: domain (subdomains included), IP, `IP:port`, CIDR. Domain
+resolution is pinned at the proxy (DNS-rebinding safe).
 
 ## Evaluations
 
@@ -223,9 +258,12 @@ Threat model in one line: **the LLM is an untrusted employee with root in a
 disposable room, no phone, and a guarded door.**
 
 - Sandboxes: one-shot (`--rm`), non-root, resource-limited (CPU/RAM/PIDs)
-- Network: runner-net ↔ range-net are disjoint; the egress proxy is the only
-  path (internal network, no NAT to the outside world)
-- ACL: scope allowlist + non-disableable vendor blacklist; fail-closed
+- Network: sandboxes live on internal Docker networks (no NAT); the egress
+  proxy is physically the only way out — bypass attempts fail at link layer
+- ACL: **fail-closed** per-task scope allowlist (domain/IP/CIDR, DNS-pinned)
+  + non-disableable vendor blacklist; out-of-scope requests denied & logged
+- Authorization gate: tasks targeting external systems require an explicit
+  written-authorization acknowledgement (console + server enforced, audited)
 - Approval gate: destructive / write / brute-force class commands pause for
   human decision; approval memory is per-task, per-rule, auditable, and can
   be switched off (`approval.memory=off`)

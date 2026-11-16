@@ -45,6 +45,35 @@ func (s *Server) internalRules(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, all)
 }
 
+// ---------- scope 白名单下发(egress fail-closed 用) ----------
+
+// internalScopes: 返回当前「运行中」任务的 scope 并集。
+// egress 默认拒绝一切出网, 仅放行命中该白名单的 host。
+// 与 traffic 归属同一假设: 同时只有一个 running 任务(多任务并发时取并集,
+// 语义为「任一运行中任务授权的目标都可达」——scope 由创建者负责, 且留痕可按任务审计)。
+func (s *Server) internalScopes(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, scope FROM tasks WHERE status='running'`)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"tasks": []any{}})
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id string
+		var scopeB []byte
+		if err := rows.Scan(&id, &scopeB); err != nil {
+			continue
+		}
+		var items []string
+		_ = json.Unmarshal(scopeB, &items)
+		out = append(out, map[string]any{"task_id": id, "scope": items})
+	}
+	writeJSON(w, 200, map[string]any{"tasks": out})
+}
+
 // ---------- 意图领取 ----------
 
 func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {

@@ -1109,8 +1109,15 @@ function openNewTaskModal(){
           <span class="hint">${t('逗号分隔；主机名 / host:port / IP')}</span></label>
         <input class="inp mono" id="nt-scope" placeholder="mr-range" value="mr-range">
         <div class="row wrap mt-2" id="nt-presets">
-          ${PRESET_SCOPES.map(p=>`<button class="chip" onclick="document.getElementById('nt-scope').value='${p.value}';$$('#nt-presets .chip').forEach(c=>c.classList.remove('on'));this.classList.add('on')">${esc(LANG==='zh'?p.label:p.labelEn)}</button>`).join('')}
+          ${PRESET_SCOPES.map(p=>`<button class="chip" onclick="document.getElementById('nt-scope').value='${p.value}';$$('#nt-presets .chip').forEach(c=>c.classList.remove('on'));this.classList.add('on');refreshAuthGate()">${esc(LANG==='zh'?p.label:p.labelEn)}</button>`).join('')}
         </div>
+      </div>
+      <div class="field" id="nt-authz" style="display:none">
+        <div class="alert al-warn">${ic('alert')}<div>
+          <b>${t('检测到外部目标（公网 IP / 域名）')}</b><br>
+          ${t('对外部目标发起测试前，你必须确认已持有书面授权。平台会在网络层强制 scope 边界，越界请求一律拦截并留痕；未授权测试可能违反法律。')}</div></div>
+        <label class="sw"><input type="checkbox" id="nt-ack"><span class="track"></span><span class="txt">${t('我确认对上述全部目标持有有效的书面渗透测试授权')}</span></label>
+        <input class="inp mt-2" id="nt-authz-note" placeholder="${esc(t('授权编号 / 工单号（可选，将记入报告与审计日志）'))}">
       </div>
       <div class="field">
         <label class="lbl" for="nt-goal">${t('测试目标 goal')}<span class="req">*</span>
@@ -1141,8 +1148,37 @@ function openNewTaskModal(){
       </div>`,
     footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
       <button class="btn btn-primary" id="nt-submit" onclick="submitTask()">${ic('play','ic ic-sm')}${t('创建任务')}</button>`,
-    onOpen(){ hydrateIcons(); $('#nt-title').focus(); }
+    onOpen(){ hydrateIcons(); const sc=$('#nt-scope'); if(sc) sc.addEventListener('input', refreshAuthGate); refreshAuthGate(); $('#nt-title').focus(); }
   });
+}
+
+// 判断 scope 条目是否为外部目标(公网 IP / 域名), 与 server 端 scope.IsExternal 同语义。
+// 内网靶场用无点别名(mr-range)、私网 IP/网段不算外部。
+function isExternalScope(item){
+  let s = item.trim().toLowerCase(); if(!s) return false;
+  let host = s;
+  const m = s.match(/^\[(.+)\](?::\d+)?$/);          // [::1]:443
+  if(m){ host = m[1]; }
+  else { const c = s.lastIndexOf(':'); if(c>0 && !s.slice(c).includes('/')) host = s.slice(0,c); }
+  host = host.replace(/^\./,'');
+  // CIDR / IP
+  const cidr = host.split('/')[0];
+  if(/^\d{1,3}(\.\d{1,3}){3}$/.test(cidr)){
+    const o = cidr.split('.').map(Number);
+    if(o[0]===10 || o[0]===127 || (o[0]===172 && o[1]>=16 && o[1]<=31) || (o[0]===192 && o[1]===168) || (o[0]===169 && o[1]===254) || o[0]===0)
+      return false; // 私网/环回/link-local
+    return true;   // 公网 IPv4
+  }
+  if(host.includes(':')) return host==='::1' ? false : true; // IPv6(非环回视为外部)
+  // 域名: 含点且非 .internal/.local 视为外部
+  return host.includes('.') && !host.endsWith('.internal') && !host.endsWith('.local');
+}
+function refreshAuthGate(){
+  const box = $('#nt-authz'); if(!box) return;
+  const items = ($('#nt-scope')?.value||'').split(',').map(s=>s.trim()).filter(Boolean);
+  const ext = items.some(isExternalScope);
+  box.style.display = ext ? '' : 'none';
+  const ack = $('#nt-ack'); if(ack && !ext) ack.checked = false;
 }
 async function submitTask(){
   const title=$('#nt-title').value.trim();
@@ -1152,6 +1188,12 @@ async function submitTask(){
   if(!title){ fieldErr('nt-title', t('请填写任务标题')); return; }
   if(!scope.length){ fieldErr('nt-scope', t('授权范围不能为空')); return; }
   if(!goal){ fieldErr('nt-goal', t('请填写测试目标')); return; }
+  const ext = scope.some(isExternalScope);
+  if(ext && !$('#nt-ack').checked){
+    fieldErr('nt-ack', t('外部目标必须勾选书面授权声明'));
+    $('#nt-authz').scrollIntoView({behavior:'smooth', block:'center'});
+    return;
+  }
   const btn=$('#nt-submit'); btn.disabled=true; btn.innerHTML=ic('refresh','ic ic-sm')+t('创建中…');
   const fullGoal = creds ? `${goal}\n\n${LANG==='zh'?'测试账号（已授权使用）：':'Test accounts (authorized): '}${creds}` : goal;
   try{
@@ -1159,7 +1201,9 @@ async function submitTask(){
       title, goal: fullGoal, scope,
       budget:{max_rounds:+$('#nt-rounds').value||5, workers:+$('#nt-workers').value||2,
               max_turns:+$('#nt-turns').value||14, extend_rounds:+$('#nt-extend').value||0},
-      start:$('#nt-start').checked})});
+      start:$('#nt-start').checked,
+      acknowledged: ext ? true : undefined,
+      authorization: ext ? ($('#nt-authz-note').value.trim()||'') : undefined})});
     closeModal(); toast(t('任务已创建'),'ok');
     if(r.id) openTask(r.id); else viewTasks();
   }catch(e){

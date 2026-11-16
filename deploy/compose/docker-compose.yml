@@ -1,11 +1,14 @@
 # Mr.Right 本地基础设施: PostgreSQL + 演示靶场 + egress 强制代理。
 #
-# 网络拓扑(Phase 0 的网络层强制出网, ADR-004 落实):
-#   mrright-runner-net : runner沙箱 + egress   —— runner 只能到达 egress
-#   mrright-range-net  : egress + 靶场(internal) —— 靶场只有 egress 能到达
-#   ⇒ runner 物理不可直达靶场, --noproxy 直连必然失败, 唯一通路 = egress 代理。
-#   server(控制面)在宿主机 :8790, 容器经 host.docker.internal 访问(OrbStack 特殊路由,
-#   与 docker 网络无关, 不受 internal 限制)。
+# 网络拓扑(网络层强制出网, ADR-004 落实; 外网目标扫描的安全地基):
+#   mrright-runner-net : runner沙箱 + egress   (internal, 无外网) —— runner 只能到达 egress
+#   mrright-range-net  : egress + 靶场         (internal)          —— 靶场只有 egress 能到达
+#   mrright-egress-net : egress               (普通 bridge, 有 NAT) —— egress 唯一对外通路
+#   ⇒ runner 沙箱物理隔离: 既不能直达靶场, 也不能直达外网, --noproxy 直连必然失败。
+#     沙箱访问任何目标(内网靶场 or 公网 IP)的唯一通路 = egress 代理, 全程受 scope ACL 约束。
+#   ⇒ runner 访问控制面 server 也经 egress 中继(internal 网无法直达宿主 host-gateway);
+#     egress 双挂 egress-net 才能访问宿主 :8790 与公网。
+#   server(控制面)在宿主机 :8790, 仅 egress 经 egress-net + host.docker.internal 访问。
 services:
   postgres:
     image: postgres:16-alpine
@@ -37,7 +40,7 @@ services:
     image: mrright-runner:latest  # 沙箱镜像内含 egress 二进制
     container_name: mr-egress
     entrypoint: ["/usr/local/bin/egress"]
-    command: ["-listen", "0.0.0.0:8791"]
+    command: ["-listen", "0.0.0.0:8791", "-relay", "0.0.0.0:8792"]
     environment:
       MRRIGHT_SERVER: "http://host.docker.internal:8790"
       MRRIGHT_INTERNAL_TOKEN: "${MRRIGHT_INTERNAL_TOKEN}"
@@ -48,17 +51,27 @@ services:
         aliases: [egress]
       mrright-range-net:
         aliases: [egress]
+      mrright-egress-net:
+        aliases: [egress]
     depends_on:
       - range
 
 networks:
+  # 沙箱网: runner 唯一邻居是 egress。internal=true ⇒ 无 NAT, 沙箱直连外网物理不可达。
   mrright-runner-net:
     name: mrright-runner-net
     driver: bridge
+    internal: true
+  # 靶场网: 只有 egress 双挂可达。internal=true ⇒ 靶场无外网出口。
   mrright-range-net:
     name: mrright-range-net
     driver: bridge
-    internal: true    # ★ 靶场网段无外网出口, 只有 egress 双挂可达
+    internal: true
+  # egress 对外通路: 普通 bridge(有 NAT), 仅 egress 单挂。
+  # 这是整个系统访问公网/宿主 server 的唯一出口, 且只掌握在 egress 手里。
+  mrright-egress-net:
+    name: mrright-egress-net
+    driver: bridge
 
 volumes:
   pgdata:

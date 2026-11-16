@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/charlie/mrright/core/scope"
 )
 
 // ---------- tasks ----------
@@ -48,10 +50,27 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			Workers   int `json:"workers"`
 			MaxTurns  int `json:"max_turns"`
 		} `json:"budget"`
-		Start bool `json:"start"`
+		Start         bool   `json:"start"`
+		Acknowledged  bool   `json:"acknowledged"`  // 外部目标授权断言(必勾)
+		Authorization string `json:"authorization"` // 授权说明(可选, 落库留痕)
 	}](r)
 	if err != nil || req.Title == "" || len(req.Scope) == 0 {
 		writeErr(w, 400, "title and scope required")
+		return
+	}
+	// scope 合法性 + 外部目标授权门(ADR-012): 含公网 IP/域名时必须勾选授权声明。
+	external := false
+	for _, item := range req.Scope {
+		if !scope.ParseEntryString(item) {
+			writeErr(w, 400, "invalid scope entry: "+item)
+			return
+		}
+		if scope.IsExternal(item) {
+			external = true
+		}
+	}
+	if external && !req.Acknowledged {
+		writeErr(w, 400, "scope contains external targets; written-authorization acknowledgement is required")
 		return
 	}
 	if req.Budget.MaxRounds == 0 {
@@ -67,13 +86,20 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	budgetB, _ := json.Marshal(req.Budget)
 	var id string
 	err = s.pool.QueryRow(r.Context(), `
-		INSERT INTO tasks(title, goal, scope, budget) VALUES($1,$2,$3,$4) RETURNING id`,
-		req.Title, req.Goal, scopeB, budgetB).Scan(&id)
+		INSERT INTO tasks(title, goal, scope, budget, acknowledged_at, authz_note)
+		VALUES($1,$2,$3,$4, CASE WHEN $5 THEN now() ELSE NULL END, $6) RETURNING id`,
+		req.Title, req.Goal, scopeB, budgetB, req.Acknowledged, req.Authorization).Scan(&id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	s.logActivity(r.Context(), id, "", "system", map[string]any{"msg": "task created", "scope": req.Scope})
+	if external {
+		s.logActivity(r.Context(), id, "", "system", map[string]any{
+			"msg": "external-target authorization asserted",
+			"acknowledged": req.Acknowledged, "authorization": req.Authorization,
+		})
+	}
 	if req.Start {
 		s.startPlanner(id)
 	}
@@ -82,19 +108,22 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var title, goal, status, result string
-	var scope, budget []byte
+	var title, goal, status, result, authorization string
+	var scopeB, budget []byte
 	var created, updated time.Time
+	var acked *time.Time
 	err := s.pool.QueryRow(r.Context(),
-		`SELECT title, goal, scope, status, budget, result, created_at, updated_at FROM tasks WHERE id=$1`, id).
-		Scan(&title, &goal, &scope, &status, &budget, &result, &created, &updated)
+		`SELECT title, goal, scope, status, budget, result, created_at, updated_at,
+		        acknowledged_at, authz_note FROM tasks WHERE id=$1`, id).
+		Scan(&title, &goal, &scopeB, &status, &budget, &result, &created, &updated, &acked, &authorization)
 	if err != nil {
 		writeErr(w, 404, "not found")
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"id": id, "title": title, "goal": goal, "scope": jsonRaw(scope), "status": status,
+		"id": id, "title": title, "goal": goal, "scope": jsonRaw(scopeB), "status": status,
 		"budget": jsonRaw(budget), "result": result, "created_at": created, "updated_at": updated,
+		"acknowledged_at": acked, "authorization": authorization,
 	})
 }
 

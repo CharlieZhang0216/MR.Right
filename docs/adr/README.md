@@ -49,17 +49,17 @@
 
 ## ADR-004 · 网络层强制 egress
 
-**状态**：已采纳（Phase 0 = HTTP_PROXY 强制 + host ACL）
+**状态**：已采纳（拓扑级强制，见 ADR-012）
 
 **背景**：仅靠 proxyEnv 注入 `HTTP_PROXY`「建议」工具走代理是不可靠的——`curl --noproxy`、`nc` 直连、程序内自建 socket 都能绕过，出网管控形同虚设。
 
 **决策**：沙箱出网唯一通道是 egress 代理（`cmd/egress`），按 host ACL（范围白名单 + 厂商黑名单）放行/拦截，全量留痕。egress **fail-closed**：拿不到规则时拒绝放行而非静默直通。
 
-**Phase 0 落地**：
+**落地**：
 - runner 容器注入 `HTTP_PROXY=http://egress:8791`，工具（curl/wget）自动走代理。
 - egress 从 server `/api/internal/rules` 拉 host 规则（30s 缓存），deny 优先。
 - 厂商黑名单（.gov/.gov.cn/.edu/.edu.cn/.mil）priority=1，`toggleRule` 拒绝禁用。
-- **偏差**：Phase 0 靠 HTTP_PROXY 环境变量强制，非网络层 iptables 劫持——理论上工具可绕过（不走代理直连）。Phase 2 用 network policy + 透明劫持补强。当前缓解：共享网络内除 egress 外无其他出网路由目标，且 runner 不主动绕过。
+- **拓扑级强制**（原 Phase 0 偏差已偿还）：`mrright-runner-net` 设为 Docker internal 网络（无 NAT），沙箱即使显式 `--noproxy` 直连也在链路层失败——绕过在物理上不可能。egress 双挂 internal 沙箱网与普通 `mrright-egress-net`，是全系统唯一外网出口。详见 ADR-012。
 
 ---
 
@@ -169,13 +169,32 @@
 
 ---
 
+## ADR-012 · 外网目标扫描：拓扑隔离 + fail-closed scope 白名单 + 授权断言
+
+**状态**：采纳
+
+**背景**：平台此前只演示内网靶场扫描，此时 runner-net 是普通 bridge（有 NAT）——沙箱里不读 `HTTP_PROXY` 的工具（nmap、raw socket、`curl --noproxy`）可以直连公网，scope 形同虚设。开放「给一个公网 IP 就能渗透」的能力前，必须先把三个缺口补上：① 网络层绕过；② egress 无规则命中时默认 allow；③ 建任务无授权断言。
+
+**决策**：
+- **拓扑**：`runner-net`/`range-net` 均为 internal（无 NAT），新增普通 bridge `egress-net` 仅挂 egress。沙箱物理上只能到达 egress；egress 三挂成为唯一枢纽。副作用：internal 网内容器无法经 host-gateway 访问宿主，故 egress 内置 :8792 TCP 中继，runner 经中继访问控制面 API（固定转发，非开放代理）。
+- **egress fail-closed scope 白名单**：新增 `GET /api/internal/scopes`（运行中任务的 scope 并集，30s 缓存）。egress 默认拒绝一切出网，仅放行命中 scope 的 host；条目语法支持域名（含子域）/IP/IP:port/CIDR。域名先解析、IP 按解析结果对 CIDR/IP 条目校验、dial 钉死已校验 IP（防 DNS rebinding）。厂商黑名单 deny 仍最优先。HTTP、CONNECT、SOCKS5/4a 三条路径共用同一判定与留痕。
+- **非 HTTP 工具通道**：egress :1080 按首字节分流 SOCKS5/SOCKS4a；nmap 经 proxychains4（LD_PRELOAD 劫持 connect()）走该通道。runner 启动时解析 egress 别名生成 `/tmp/proxychains.conf`（proxychains-ng 要求首跳为数字 IP）。局限：nmap 仅 `-sT` TCP connect 扫描可被代理，`-sS/-sU` 原始套接字在沙箱内物理不可用——这是可接受的代价，connect 扫描对授权渗透足够。
+- **授权断言**：scope 含外部目标（公网 IP/域名，`core/scope.IsExternal` 判定）时，建任务必须携带 `acknowledged=true`（控制台强制勾选「持有书面授权」声明），server 端二次校验拒绝绕过 UI 的请求；断言时间与授权编号落库（`tasks.acknowledged_at/authz_note`）并写 activity 审计。
+
+**理由**：对公网目标做自主渗透，「scope 是硬边界」必须从提示词约定升级为物理事实：拓扑保证绕不过去，白名单保证只去该去的地方，授权断言保证用户为每次外网测试显式担责。三者分别对应网络层、代理层、应用层，任何单层失效都不至于失控。
+
+**代价与边界**：scope 白名单按「运行中任务并集」生效（单任务并发假设，与 traffic 归属一致），多租户并发时需按任务隔离（技术债）；30s 缓存意味着任务停止后最长 30s 内 scope 仍有效；域名条目的授权语义是「授权该域名」而非「授权其当前解析 IP」，解析 IP 漂移由 DNS pinning 保证单请求内一致；SOCKS 通道只有 CONNECT 级留痕（目标 host:port），无应用层内容——与 HTTPS 隧道的留痕粒度一致。
+
+---
+
 ## Phase 0/1/2 已知偏差与技术债（后续偿还）
 
 > 说明：Phase 1 聚焦**检出率工程**，Phase 2 聚焦**预算深度+双层证据校验+评测体系**（ADR-009/010）。下表中多租户 / NATS / 完整双图 / RLS 强制等属**平台化基建**，尚未开工——它们不影响单租户下的检出正确性，是规模化前的债务。
 
 | 项 | 现状 | 目标 | 偿还阶段 |
 |---|---|---|---|
-| 沙箱网络隔离 | HTTP_PROXY 强制 + 靶场 internal 网络物理隔离（Phase 1 已对宿主机靶机根治） | iptables 透明劫持 + network policy deny-all | Phase 4 |
+| 沙箱网络隔离 | ★拓扑级强制已落地：runner-net/range-net internal + egress 唯一出口 + fail-closed scope 白名单（ADR-012） | iptables 透明劫持（免依赖工具代理配置） | Phase 4 |
+| scope 隔离粒度 | 运行中任务 scope 并集（单任务并发假设） | 按任务独立白名单下发（多任务并发安全） | 平台化 |
 | 证据校验 | ★双层已落地：runner 自检（ADR-008）+ 控制面流量佐证（ADR-009） | server 端沙箱快照重放 evidence 命令（终极形态） | Phase 4 |
 | 审批 | 长轮询 180s + 任务级审批记忆 + ★粒度可配置 settings（ADR-008/Phase 2-C） | 持久化队列 + 通知联动 | Phase 4 |
 | 端点枚举 | ★已落地：enum-endpoints 字典交叉 + POST 补扫 + 带凭据枚举（ADR-011），V3/V5 收复 | 字典演进 + 限速/退避 + MCP 扫描器生态 | Phase 4+ |

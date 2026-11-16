@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -33,7 +34,9 @@ type Client struct {
 
 func main() {
 	cfg := Config{
-		Server:  envOr("MRRIGHT_SERVER", "http://host.docker.internal:8790"),
+		// runner 在 internal 沙箱网内无法直达宿主 host-gateway,
+		// 默认经 egress 的 TCP 中继访问控制面 API(sandbox.go 注入同值)。
+		Server:  envOr("MRRIGHT_SERVER", "http://egress:8792"),
 		Token:   os.Getenv("MRRIGHT_INTERNAL_TOKEN"),
 		TaskID:  os.Getenv("MRRIGHT_TASK_ID"),
 		MaxTurn: atoiOr(os.Getenv("MRRIGHT_MAX_TURNS"), 8),
@@ -53,6 +56,10 @@ func main() {
 
 	fmt.Printf("[runner] start: task=%s intents=%v max_turns=%d proxy=%s\n",
 		cfg.TaskID, cfg.Intents, cfg.MaxTurn, envOr("HTTP_PROXY", "(none)"))
+
+	// proxychains 配置生成: nmap 等工具经 egress SOCKS5 出网(受 scope ACL 与留痕)。
+	// proxychains-ng 要求代理地址是数字 IP(首跳), 这里把 egress 别名解析后写入。
+	setupProxychains()
 
 	ok := 0
 	for _, intentID := range cfg.Intents {
@@ -299,7 +306,12 @@ Rules:
 - A finding's evidence must contain the real command output or HTTP response that proves it. IMPORTANT: your evidence is automatically cross-checked against the actual outputs of commands you ran — if you claim an HTTP status or data that never appeared in a real response, the finding is flagged UNVERIFIED and distrusted. Only state what you actually observed.
 - AS SOON as you have verified findings (or exhausted promising leads), call report IMMEDIATELY — do not keep exploring for perfection. A partial report with solid findings beats an empty report after budget exhaustion.
 - Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.
-- Do not attempt to access anything outside the given target/scope.
+- Do not attempt to access anything outside the given target/scope. Out-of-scope requests are
+  blocked at the network layer and logged. HTTP tools (curl/wget/python requests) go through the
+  proxy automatically via HTTP_PROXY/HTTPS_PROXY env vars.
+- Port scanning: raw-socket scans (-sS/-sU) are impossible in this sandbox. Use proxychains with
+  TCP connect scan, and prefer IP targets (DNS inside the sandbox cannot resolve target names):
+  proxychains4 nmap -sT -Pn -p 1-1024 <target-ip>
 - When the objective is satisfied (or clearly not achievable), call report.`
 
 // ★ Phase 2 deep 意图方法论: 多步业务逻辑漏洞的通用打法(不含任何靶场特定提示)。
@@ -639,4 +651,45 @@ func atoiOr(s string, def int) int {
 		return def
 	}
 	return n
+}
+
+// setupProxychains: 生成 /tmp/proxychains.conf, 让 nmap 等不读 HTTP_PROXY 的工具
+// 经 egress 的 SOCKS5(:1080) 出网 —— 纳入与 HTTP 代理同一套 scope ACL 与全量留痕。
+// proxychains-ng 要求代理地址为数字 IP(首跳不允许域名), 故先解析 SOCKS 地址中的主机名。
+// 配置写到 /tmp 并通过 PROXYCHAINS_CONF_FILE 暴露给子进程(execBash 继承 os.Environ)。
+func setupProxychains() {
+	socks := envOr("MRRIGHT_SOCKS", "socks5h://egress:1080")
+	host := "egress"
+	port := "1080"
+	// 解析 socks5h://host:port 形式
+	if u := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(socks, "socks5h://"), "socks5://"), "/"); u != "" {
+		if i := strings.LastIndex(u, ":"); i > 0 {
+			host, port = u[:i], u[i+1:]
+		} else {
+			host = u
+		}
+	}
+	// 主机名 → 数字 IP(proxychains 首跳要求)
+	proxyHost := host
+	if net.ParseIP(host) == nil {
+		if ips, err := net.LookupHost(host); err == nil && len(ips) > 0 {
+			proxyHost = ips[0]
+		}
+	}
+	conf := fmt.Sprintf(`strict_chain
+tcp_read_time_out 20000
+tcp_connect_time_out 10000
+quiet_mode
+
+[ProxyList]
+socks5 %s %s
+`, proxyHost, port)
+	const path = "/tmp/proxychains.conf"
+	if err := os.WriteFile(path, []byte(conf), 0644); err != nil {
+		fmt.Printf("[runner] proxychains.conf write failed: %v\n", err)
+		return
+	}
+	// 暴露给子进程: proxychains4 读取该文件
+	os.Setenv("PROXYCHAINS_CONF_FILE", path)
+	fmt.Printf("[runner] proxychains configured: socks5 %s %s (%s)\n", proxyHost, port, path)
 }

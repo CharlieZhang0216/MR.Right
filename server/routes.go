@@ -29,6 +29,7 @@ func (s *Server) Routes() http.Handler {
 	}
 	mux.HandleFunc("POST /api/internal/claim", internal(s.internalClaim))
 	mux.HandleFunc("GET /api/internal/rules", internal(s.internalRules))
+	mux.HandleFunc("GET /api/internal/scopes", internal(s.internalScopes))
 	mux.HandleFunc("POST /api/internal/precheck", internal(s.internalPrecheck))
 	mux.HandleFunc("POST /api/internal/approval", internal(s.internalApprovalWait))
 	mux.HandleFunc("POST /api/internal/step", internal(s.internalStep))
