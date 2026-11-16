@@ -173,6 +173,15 @@ func dedup(in []string) []string {
 // 背景: Phase 0 出现过 CRITICAL 误报——worker 声称"无认证访问返回 200 全量数据",
 // 实测是 302 跳登录页。LLM 会把推测写成证据, 这里用真实输出做交叉校验。
 // 校验失败不丢弃 finding(可能是合理发现但证据格式特殊), 只降级标记, 由控制面/人工复核。
+//
+// ★ 补充防线(真实误报案例驱动): 纯子串校验无法识别「缺席推断」——
+// 曾出现 high 误报「admin:acme-portal 弱口令登录成功」, evidence 写作 `-> SUCCESS?`,
+// 依据是"响应中没有出现 'Invalid username or password'"。实际那次请求返回 HTTP 429
+// (限流), 凭据校验根本没执行。子串校验通过是因为 FAIL 行与 429 都真实存在于输出中,
+// 但「结论」是从证据缺席里推出来的。故对 high/critical 追加两道语义闸门:
+//   A. 模糊断言(hedged claim): 结论自带问号/推测措辞 ⇒ 不足以支撑高危
+//   C. 认证类断言必须有正向凭据(positive auth artifact): 会话 cookie/令牌/
+//      跳转到已认证区/已认证 UI 标志。"没报错"不等于"登录成功"。
 func (r *agentResult) verifyFindings() {
 	// 汇总本意图所有真实执行输出(小写化, 合并连续空白)
 	var truth strings.Builder
@@ -203,8 +212,35 @@ func (r *agentResult) verifyFindings() {
 		}
 		// 过半关键断言能在真实输出中找到 → 认为有据
 		f.Verified = hits*2 >= len(claims)
+		if !f.Verified {
+			continue
+		}
+
+		ev := normalizeForMatch(f.Evidence + " " + f.Detail + " " + f.Title)
+		// 闸门 A: 模糊断言。高危结论不允许建立在"可能/大概/带问号的成功"之上。
+		if hedgedClaimRe.MatchString(ev) {
+			f.Verified = false
+			continue
+		}
+		// 闸门 C: 认证/凭据类高危断言必须有正向认证凭据。
+		// 仅当断言"登录成功/凭据有效/认证绕过"时才要求, 避免误伤其他类型发现。
+		if authClaimRe.MatchString(ev) && !positiveAuthArtifactRe.MatchString(ev) {
+			f.Verified = false
+			continue
+		}
 	}
 }
+
+// hedgedClaimRe: 结论自带不确定性。匹配"success?"式带问号断言, 以及推测措辞。
+var hedgedClaimRe = regexp.MustCompile(`(?i)\b(success|succeeded|successful|valid|works?|compromised|bypass(ed)?|authenticated|logged ?in|confirmed)\s*\?|\bsuggests?\b|\blikely\b|\bprobabl[ye]\b|\bmay indicate\b|\bappears? to\b|\bseems?\b|\bpresumabl[ye]\b|\bcould not (be )?confirm\b|\bunconfirmed\b|\bnot (fully )?verified\b`)
+
+// authClaimRe: 断言取得了有效凭据/登录态/认证绕过。
+var authClaimRe = regexp.MustCompile(`(?i)(weak|default|valid|working|leaked|guess(ed)?|known)\s+(admin\s+|user\s+)?(credential|password|passphrase)|credential[s]?\s+(are\s+)?(valid|work|accepted)|successful\s+(login|authentication|auth)|logged?\s?in\s+(as|success)|authentication\s+bypass|session\s+(hijack|takeover)|account\s+takeover|admin\s+access\s+(obtained|gained|achieved)`)
+
+// positiveAuthArtifactRe: 登录成功的正向物证 —— 会话 cookie / 令牌 / 跳转已认证区 /
+// 已认证 UI 标志。这些是"确实拿到了会话"的硬信号, 缺席则成功断言不成立。
+// 注: Go 的 RE2 不支持负向前瞻, 故"跳转到已认证区"改为显式列举常见认证后路径。
+var positiveAuthArtifactRe = regexp.MustCompile(`(?i)set-cookie|session_?(token|id|cookie)|sess_[a-z0-9]{6,}|\bjwt\b|bearer\s+[a-z0-9._\-]{8,}|access_?token|refresh_?token|authorization:\s*\S|http/[\d.]+\s+30[123]|location:\s*/(dashboard|admin|home|account|profile|portal|console|welcome|users?|orders?|tickets?|reports?)\b|\bdashboard\b|\bwelcome,?\s|\blogout\b|sign ?out|\bmy\s+profile\b|isadmin|is_admin|"role"\s*:\s*"?(admin|user)|authenticated\s+as`)
 
 // normalizeForMatch: 小写 + 连续空白折叠为单空格, 消除换行/缩进差异导致的漏配。
 func normalizeForMatch(s string) string {
@@ -304,6 +340,8 @@ Rules:
 - Do NOT report a finding that is already in the ALREADY-REPORTED list; find something new instead.
 - Only report a finding if you have concrete evidence (actual response proving exploitability). No speculation.
 - A finding's evidence must contain the real command output or HTTP response that proves it. IMPORTANT: your evidence is automatically cross-checked against the actual outputs of commands you ran — if you claim an HTTP status or data that never appeared in a real response, the finding is flagged UNVERIFIED and distrusted. Only state what you actually observed.
+- NEVER infer success from the ABSENCE of an error. "No 'Invalid password' message" is NOT proof of login — the request may have been rate-limited (429), blocked (403), redirected, or truncated. Positive claims require POSITIVE artifacts: a Set-Cookie/session token, a redirect to an authenticated page, or authenticated-only content in the response body. If you only have "the error message was missing", report it as UNCONFIRMED (info severity) or re-test once more and observe the actual status code.
+- If a probe returns 429/5xx or the output was truncated, the test DID NOT RUN. Do not draw conclusions from it — wait, then retry, or report it as inconclusive.
 - AS SOON as you have verified findings (or exhausted promising leads), call report IMMEDIATELY — do not keep exploring for perfection. A partial report with solid findings beats an empty report after budget exhaustion.
 - Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.
 - Do not attempt to access anything outside the given target/scope. Out-of-scope requests are
