@@ -1243,7 +1243,7 @@ async function viewTaskDetail(id){
   setActions(`
     <div class="menu">
       <button class="btn" onclick="toggleMenu(this)">${ic('download','ic ic-sm')}${t('导出报告')}${ic('chevD','ic ic-sm')}</button>
-      <div class="menu-pop">
+      <div class="menu-pop hidden">
         <div class="menu-lbl">${t('选择格式')}</div>
         <button class="menu-i" onclick="downloadReport('${tid}','html',this)">${ic('file','ic ic-sm')}HTML <span class="dim" style="margin-left:auto">${t('可打印为 PDF')}</span></button>
         <button class="menu-i" onclick="downloadReport('${tid}','md',this)">${ic('doc','ic ic-sm')}Markdown</button>
@@ -1446,9 +1446,14 @@ function connectStream(tid){
   });
   es.addEventListener('task', e=>{
     let d; try{ d=JSON.parse(e.data); }catch(err){ return; }
+    const prev = CUR.cache.task && CUR.cache.task.status;
     if(CUR.cache.task) CUR.cache.task.status=d.status;
     const st=$('#stream-state'); if(st) st.textContent=t('任务')+stLabel(d.status);
-    if(CUR.view==='task_detail'){ clearTimeout(CUR._reloadT); CUR._reloadT=setTimeout(()=>viewTaskDetail(tid),1200); }
+    // 仅当状态真正变化时才整页重渲染(刷新按钮组/徽章);
+    // 状态未变的 task 事件(如心跳/重复推送)只更新角标, 不打断用户操作
+    if(CUR.view==='task_detail' && prev!==d.status){
+      clearTimeout(CUR._reloadT); CUR._reloadT=setTimeout(()=>viewTaskDetail(tid),1200);
+    }
   });
   es.onerror=()=>{ const st=$('#stream-state'); if(st) st.textContent=t('连接中断，重连中…'); };
 }
