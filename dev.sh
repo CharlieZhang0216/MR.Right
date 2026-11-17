@@ -63,8 +63,17 @@ build_images() {
   echo "==> [2/3] 构建靶场镜像 mrright-range..."
   docker build "${BUILD_ARGS[@]}" -t mrright-range:latest -f range/Dockerfile .
   echo "==> [3/3] 编译控制面 server(宿主机运行)..."
-  go build -o $BIN/server ./cmd/server
-  echo "==> 构建完成"
+  # 版本注入: VERSION 文件是单一事实来源, git commit/时间戳构建时固化进二进制
+  local ver commit built ldflags
+  ver=$(tr -d '[:space:]' < VERSION)
+  commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+  built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  ldflags="-s -w"
+  ldflags="$ldflags -X github.com/charliezhang0216/mr.right/internal/version.Version=$ver"
+  ldflags="$ldflags -X github.com/charliezhang0216/mr.right/internal/version.Commit=$commit"
+  ldflags="$ldflags -X github.com/charliezhang0216/mr.right/internal/version.BuiltAt=$built"
+  go build -trimpath -ldflags "$ldflags" -o $BIN/server ./cmd/server
+  echo "==> 构建完成 (Mr.Right v$ver $commit)"
 }
 
 up() {

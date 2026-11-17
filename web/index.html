@@ -484,7 +484,7 @@ hr.sep{border:0;border-top:1px solid var(--bd);margin:var(--sp-4) 0}
     </div>
     <div class="auth-foot">
       <span data-i18n="仅限授权范围内的安全测试 · 全部操作留痕可审计"></span><br>
-      <span class="dim">Mr.Right · Phase 3</span>
+      <span class="dim" id="auth-ver">Mr.Right</span>
     </div>
   </div>
 </div>
@@ -636,6 +636,9 @@ function setLang(l){
    ============================================================ */
 let TOKEN = localStorage.getItem('mrright_token') || '';
 const CUR = {view:'dashboard', taskId:null, taskTab:'overview', es:null, timers:[], cache:{}};
+// 构建元信息: 来自 GET /api/version(单一事实来源 VERSION + ldflags 注入), 不硬编码。
+let APP_VER='dev', APP_COMMIT='', APP_BUILT='';
+function buildLabel(){ return 'v'+APP_VER + (APP_COMMIT && APP_COMMIT!=='unknown' ? ' · '+APP_COMMIT : ''); }
 const $  = (s,r=document) => r.querySelector(s);
 const $$ = (s,r=document) => Array.from(r.querySelectorAll(s));
 
@@ -785,6 +788,11 @@ async function boot(){
   hydrateIcons();
   renderNav();
   applyI18nStatic();
+  // 构建元信息(免鉴权, 失败静默回退 dev)
+  try{ const v = await api('/api/version');
+    if(v){ APP_VER=v.version||'dev'; APP_COMMIT=v.commit||''; APP_BUILT=v.built_at||''; }
+  }catch(e){}
+  const av=$('#auth-ver'); if(av) av.textContent='Mr.Right · '+buildLabel();
   let st;
   try{ st = await api('/api/auth/status'); }
   catch(e){ $('#auth-wrap').classList.remove('hidden'); return; }
@@ -2046,7 +2054,8 @@ async function viewSettings(){
             <div class="row" style="gap:var(--sp-3);margin-bottom:var(--sp-4)">
               <div class="logo-mark" style="width:40px;height:40px">${logoMarkSVG()}</div>
               <div><div class="strong" style="font-size:var(--fs-md)">Mr<span style="color:var(--acc);font-weight:700">.</span>Right</div>
-                <div class="dim">${t('AI 自主渗透验证平台')} · Phase 3</div></div>
+                <div class="dim">${t('AI 自主渗透验证平台')} · ${buildLabel()}</div>
+                ${APP_BUILT&&APP_BUILT!=='unknown'?`<div class="dim mono" style="font-size:11px;margin-top:2px">${t('构建于')} ${esc(APP_BUILT)}</div>`:''}</div>
             </div>
             <div class="col" style="gap:6px;font-size:var(--fs-sm)">
               ${[['控制面 / 执行面分离','沙箱不直连数据库、不持有密钥'],
@@ -2054,7 +2063,7 @@ async function viewSettings(){
                  ['guard 审批门','高危命令人在环路，决策全审计'],
                  ['双层证据校验','执行器自检 + 控制面流量佐证'],
                  ['覆盖度驱动规划','按攻击面空白派发意图，deep 模式深链测试'],
-                 ['Evals 可回归','11 靶场 ground truth，检出率门禁']
+                 ['Evals 可回归','ground truth + 一键回归，检出率门禁']
                 ].map(([k,v])=>`<div class="row" style="gap:var(--sp-2);align-items:flex-start">
                   <span style="color:var(--ok);margin-top:2px">${ic('check','ic ic-sm')}</span>
                   <div><div class="strong">${t(k)}</div><div class="dim">${t(v)}</div></div></div>`).join('')}

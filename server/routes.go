@@ -17,6 +17,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 
+	// 构建元信息(免鉴权): 前端"关于"与运维探测用。单一事实来源见 internal/version。
+	mux.HandleFunc("GET /api/version", s.versionInfo)
+
 	// 内部 API (runner/egress → server)
 	internal := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {

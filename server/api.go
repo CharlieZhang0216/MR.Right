@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/charliezhang0216/mr.right/core/scope"
+	"github.com/charliezhang0216/mr.right/internal/version"
 )
 
 // ---------- tasks ----------
@@ -104,6 +105,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		s.startPlanner(id)
 	}
 	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+// ---------- 构建元信息 ----------
+
+// versionInfo: 免鉴权返回版本/commit/构建时间。前端"关于"面板与登录页脚
+// 从这里取值, 不再硬编码(替代原 "Phase 3" 内部里程碑叙事)。
+func (s *Server) versionInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"version":  version.Version,
+		"commit":   version.Commit,
+		"built_at": version.BuiltAt,
+	})
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {

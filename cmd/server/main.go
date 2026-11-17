@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charliezhang0216/mr.right/internal/version"
 	"github.com/charliezhang0216/mr.right/server"
 )
 
@@ -52,7 +53,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("Mr.Right control plane listening on %s", *addr)
+		log.Printf("Mr.Right %s control plane listening on %s", version.String(), *addr)
 		if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
