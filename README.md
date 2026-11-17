@@ -147,9 +147,13 @@ proxy in containers, and runs the control plane on the host.
 
 | Service | Where |
 |---|---|
-| Console | http://localhost:8790 |
+| Console | http://localhost:8790 (loopback-only by default) |
 | PostgreSQL | 127.0.0.1:5434 (dev default creds; override `MRRIGHT_PG_PASSWORD`) |
 | egress proxy | container `mr-egress`, internal network only |
+
+The control plane holds your LLM key and JWT signing key, so it binds to
+`127.0.0.1` by default. For remote access set `MRRIGHT_LISTEN_ADDR` and put
+TLS + authentication in front of it — see [SECURITY.md](SECURITY.md).
 
 ### First run
 
@@ -278,7 +282,7 @@ obligations and red lines.
 
 ## Documentation
 
-- [Architecture Decision Records](docs/adr/README.md) — ADR-001…011
+- [Architecture Decision Records](docs/adr/README.md) — ADR-001…012
 - [Responsible Use Policy](docs/RESPONSIBLE-USE.md) · [Terms of Use](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [Brand guidelines](docs/brand/BRAND.html)
 

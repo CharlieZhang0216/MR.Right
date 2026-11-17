@@ -99,9 +99,12 @@ cd Mr.Right
 
 | 服务 | 地址 |
 |---|---|
-| 控制台 | http://localhost:8790 |
+| 控制台 | http://localhost:8790（默认仅绑定本机回环） |
 | PostgreSQL | 127.0.0.1:5434（开发默认凭据，可用 `MRRIGHT_PG_PASSWORD` 覆盖） |
 | egress 代理 | 容器 `mr-egress`（仅 internal 网络） |
+
+控制面持有 LLM key 与 JWT 签名密钥，默认只绑 `127.0.0.1`。需要远程访问时设置
+`MRRIGHT_LISTEN_ADDR` 并自行前置 TLS 与认证——见 [SECURITY.md](SECURITY.md)。
 
 ### 首次使用
 
@@ -199,7 +202,7 @@ docs/           ADR/品牌资产/合规政策
 
 ## 文档
 
-- [架构决策记录 ADR](docs/adr/README.md)（ADR-001…011）
+- [架构决策记录 ADR](docs/adr/README.md)（ADR-001…012）
 - [负责任使用政策](docs/RESPONSIBLE-USE.md) · [使用条款](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [品牌规范](docs/brand/BRAND.html)
 

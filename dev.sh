@@ -8,6 +8,8 @@
 #
 # 环境变量(均可选):
 #   MRRIGHT_PG_PASSWORD   PostgreSQL 密码(默认 mrright-dev, 仅开发用)
+#   MRRIGHT_LISTEN_ADDR   控制面监听地址(默认 127.0.0.1:8790 仅本机;
+#                         远程访问需自配 TLS/前置认证, 见 SECURITY.md)
 #   GOPROXY               Go 模块代理(默认 https://proxy.golang.org,direct;
 #                         中国大陆可用 https://goproxy.cn,direct)
 #   MRR_BUILD_PROXY       传给 docker build 的 HTTP(S) 代理(如宿主代理注入
@@ -85,11 +87,14 @@ up() {
     docker exec mrright-pg pg_isready -U mrright >/dev/null 2>&1 && break
     sleep 1
   done
-  echo "==> 启动控制面 server (:8790, 宿主机)..."
+  # 默认只绑 127.0.0.1: 控制面持有 LLM key 与 JWT 签名密钥, 不应默认暴露到局域网。
+  # 需要远程访问时设 MRRIGHT_LISTEN_ADDR (如 0.0.0.0:8790), 并自行加 TLS/前置认证(见 SECURITY.md)。
+  LISTEN_ADDR="${MRRIGHT_LISTEN_ADDR:-127.0.0.1:8790}"
+  echo "==> 启动控制面 server (${LISTEN_ADDR}, 宿主机)..."
   MRRIGHT_PG_DSN="postgres://mrright:${PG_PASSWORD}@127.0.0.1:5434/mrright?sslmode=disable" \
   MRRIGHT_INTERNAL_TOKEN="$INTERNAL_TOKEN" \
   MRRIGHT_NET=mrright-runner-net \
-    nohup $BIN/server -addr :8790 -data data > logs/server.log 2>&1 &
+    nohup $BIN/server -addr "$LISTEN_ADDR" -data data > logs/server.log 2>&1 &
   echo $! > logs/server.pid
   sleep 2
   echo ""
