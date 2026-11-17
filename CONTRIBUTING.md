@@ -42,12 +42,24 @@ Useful environment variables:
 ## Before Opening a PR
 
 ```bash
-go build ./... && go vet ./...          # compile + vet
-python3 scripts/check_i18n.py           # i18n coverage gate
+go build ./... && go vet ./... && go test ./...   # compile + vet + unit tests
+diff -q db/schema.sql server/schema.sql           # dual-track schema must match
+python3 scripts/check_i18n.py                     # i18n coverage gate
 export MRRIGHT_PASS=<admin password>
 python3 scripts/test_ui.py              # console browser tests (needs playwright)
 python3 scripts/eval.py mr-range --gate # detection regression gate
 ```
+
+The first three lines mirror the CI static gate (`go build` / `go vet` /
+`go test`, schema consistency, i18n coverage) and must pass locally. If you
+edit `db/schema.sql`, copy it to `server/schema.sql` (the `go:embed` copy) —
+CI fails on drift.
+
+Unit tests live next to the code they cover and lock the security-critical
+logic: `core/scope` (scope matching / external detection), `core/guard`
+(intercept rule engine), `cmd/runner` (evidence self-check gates),
+`cmd/egress` (fail-closed authorize / SOCKS ACL), `server` (finding dedup
+fingerprint). Run with `-race` when touching concurrency.
 
 If your change touches the detection chain (planner prompts, runner tooling,
 guard rules, egress), the eval gate is **mandatory** — a score drop without

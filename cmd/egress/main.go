@@ -255,7 +255,8 @@ func (p *Proxy) resolveAndAuthorize(hostport string) (ips []net.IP, denyReason s
 func (p *Proxy) ruleDeny(host string) string {
 	host = strings.ToLower(host)
 	for _, r := range p.rules() {
-		if r.Action != "deny" || !matchHostRule(r, host) {
+		// Enabled 双重检查: fetchRules 已过滤, 此处纵深防御(与 core/guard 语义一致)
+		if !r.Enabled || r.Action != "deny" || !matchHostRule(r, host) {
 			continue
 		}
 		return r.Name
@@ -572,12 +573,14 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 	ips, deny := p.resolveAndAuthorize(target)
 	if deny != "" {
 		log.Printf("[egress] DENY %s %s (%s)", strings.ToLower(proto), target, deny)
-		p.postReport(trafficReport{Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
+		// ★ 先回写拒绝响应再上报留痕: 留痕是尽力而为, 不能让上报延迟/失败
+		//   阻塞或吞掉对客户端的应答。
 		if proto == "SOCKS5" {
 			c.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0}) // not allowed by ruleset
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0}) // rejected/failed
 		}
+		p.postReport(trafficReport{Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
 		return
 	}
 	d := &net.Dialer{Timeout: 10 * time.Second}
@@ -589,12 +592,12 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 		}
 	}
 	if up == nil {
-		p.postReport(trafficReport{Host: target, Method: proto, URL: "tcp://" + target})
 		if proto == "SOCKS5" {
 			c.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0}) // general failure
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0})
 		}
+		p.postReport(trafficReport{Host: target, Method: proto, URL: "tcp://" + target})
 		return
 	}
 	if proto == "SOCKS5" {
@@ -684,6 +687,9 @@ func (p *Proxy) reportConnect(host string, denied bool, ruleName string) {
 }
 
 func (p *Proxy) postReport(rep trafficReport) {
+	if p.reportClient == nil {
+		return // 防御: 未初始化上报 client 时静默跳过, 绝不因留痕失败而崩溃主流程
+	}
 	body, _ := json.Marshal(rep)
 	req, _ := http.NewRequest("POST", p.cfg.server+"/api/internal/traffic", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
