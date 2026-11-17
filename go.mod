@@ -1,4 +1,4 @@
-module github.com/charlie/mrright
+module github.com/charliezhang0216/mr.right
 
 go 1.26
 

@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/charlie/mrright/server"
+	"github.com/charliezhang0216/mr.right/server"
 )
 
 func main() {

@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/charlie/mrright/core/guard"
-	"github.com/charlie/mrright/core/llm"
+	"github.com/charliezhang0216/mr.right/core/guard"
+	"github.com/charliezhang0216/mr.right/core/llm"
 )
 
 // 内部 API: runner / egress → server。全部用 X-Internal-Token 鉴权(routes.go 已包裹)。

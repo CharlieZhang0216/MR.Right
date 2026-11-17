@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charlie/mrright/core/llm"
+	"github.com/charliezhang0216/mr.right/core/llm"
 )
 
 // Planner: 每任务一个循环(事件驱动简化版: 轮次驱动)。

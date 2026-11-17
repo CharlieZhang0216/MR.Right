@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/charlie/mrright/core/scope"
+	"github.com/charliezhang0216/mr.right/core/scope"
 )
 
 // ---------- tasks ----------
