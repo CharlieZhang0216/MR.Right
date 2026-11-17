@@ -7,9 +7,9 @@ import (
 	"strings"
 )
 
-// ★ Phase 2-B 服务端证据佐证(corroboration)。
+// ★ 服务端证据佐证(corroboration, ADR-009)。
 //
-// 动机: Phase 1 的证据自检(runner 端)用"本意图执行过的命令输出"做交叉校验,
+// 动机: 执行面自检(runner 端, ADR-008)用"本意图执行过的命令输出"做交叉校验,
 // 已能拦住明显误报; 但 runner 自检仍是执行面自证。控制面手里有一份执行面
 // 无法篡改的独立 ground truth —— egress 代理的全量流量留痕(traffic 表):
 // 沙箱发出的每一个 HTTP 请求都被物理记录。finding 声称"GET /api/xxx 返回了

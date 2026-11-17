@@ -1,5 +1,5 @@
-// Package llm: OpenAI 兼容 LLM Provider + 重试。Phase 0 单 provider;
-// 池化/录制/计量装饰器链按架构版 ADR-006 在 Phase 1 叠加。
+// Package llm: OpenAI 兼容 LLM Provider + 重试。当前单 provider;
+// 池化/录制/计量装饰器链规划见 ADR-006。
 package llm
 
 import (

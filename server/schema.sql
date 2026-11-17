@@ -1,6 +1,7 @@
--- MR.Right schema v0 (Phase 0 walking skeleton)
+-- MR.Right schema v0 (walking skeleton → 逐版幂等迁移)
 -- 幂等: 每次 server 启动重跑即迁移(restart-as-migration)。
--- 所有业务表带 tenant_id; Phase 0 单租户(t-default), RLS 策略先建好, Phase 1 切非 owner 角色 + FORCE。
+-- 所有业务表带 tenant_id; 当前单租户(t-default), RLS 策略先建好,
+-- 多租户启用时切非 owner 角色 + FORCE(见 ADR-005)。
 
 CREATE TABLE IF NOT EXISTS tenants (
   id         text PRIMARY KEY,
@@ -147,7 +148,7 @@ CREATE TABLE IF NOT EXISTS llm_usage (
   created_at        timestamptz NOT NULL DEFAULT now()
 );
 
--- ============ RLS 策略(Phase 0 先建; Phase 1 换非 owner 角色 + FORCE 生效) ============
+-- ============ RLS 策略(先建策略; 多租户时换非 owner 角色 + FORCE 生效, ADR-005) ============
 DO $$
 DECLARE t text;
 BEGIN
@@ -185,7 +186,7 @@ INSERT INTO intercept_rules (tenant_id,name,target,type,pattern,action,message,p
  ('t-default','[厂商底线] 军事域名 .mil','host','fuzzy_domain','.mil','deny','军事域名禁止作为测试目标',1,true)
 ON CONFLICT (tenant_id, name) DO NOTHING;
 
--- ============ Phase 1 迁移(幂等) ============
+-- ============ 迁移: 证据自检 + 写回去重 (ADR-008) ============
 -- 写回去重: 同任务同归一化标题只留一条, 冲突时 severity 取高
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedup_key text NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS verified  boolean NOT NULL DEFAULT false;
@@ -198,7 +199,7 @@ CREATE OR REPLACE FUNCTION finding_sev_rank(s text) RETURNS int AS $$
     WHEN 'low' THEN 2 ELSE 1 END
 $$ LANGUAGE sql IMMUTABLE;
 
--- ============ Phase 2 迁移(幂等) ============
+-- ============ 迁移: deep 意图 + 流量佐证 (ADR-009/010) ============
 -- A: deep 意图模式(planner 可为多步业务漏洞意图申请翻倍 turn 预算)
 ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
 -- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)

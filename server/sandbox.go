@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// 沙箱调度(Phase 0: Docker 后端)。
+// 沙箱调度(Docker 后端)。
 // 架构原则(ADR-001): 控制面不在自身进程执行任何攻击命令;
 // 每轮意图起一个一次性 runner 容器, 容器内 runner 经内部 API 与控制面通信,
 // 所有出网流量强制经 egress 代理(HTTP_PROXY 注入 + 网络层默认路由指向代理)。

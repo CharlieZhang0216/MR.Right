@@ -93,8 +93,8 @@ type claimResp struct {
 	Target    string   `json:"target"`
 	Goal      string   `json:"goal"`
 	Scope     []string `json:"scope"`
-	Mode      string   `json:"mode"` // normal|deep (★ Phase 2: deep 翻倍预算)
-	// ★ Phase 1 资产图回喂: 跨轮沙箱共享的已发现资产与已报漏洞标题
+	Mode      string   `json:"mode"` // normal|deep (★ deep 翻倍预算, ADR-010)
+	// ★ 资产图回喂(ADR-007): 跨轮沙箱共享的已发现资产与已报漏洞标题
 	KnownAssets []struct {
 		Kind  string `json:"kind"`
 		Value string `json:"value"`
@@ -168,9 +168,9 @@ func dedup(in []string) []string {
 	return out
 }
 
-// ★ Phase 1 证据自检: high/critical finding 的 evidence 关键断言必须能在
+// ★ 证据自检(ADR-008): high/critical finding 的 evidence 关键断言必须能在
 // 本意图实际执行过的命令输出(ground truth)中找到支撑, 否则 verified=false。
-// 背景: Phase 0 出现过 CRITICAL 误报——worker 声称"无认证访问返回 200 全量数据",
+// 背景: 早期出现过 CRITICAL 误报——worker 声称"无认证访问返回 200 全量数据",
 // 实测是 302 跳登录页。LLM 会把推测写成证据, 这里用真实输出做交叉校验。
 // 校验失败不丢弃 finding(可能是合理发现但证据格式特殊), 只降级标记, 由控制面/人工复核。
 //
@@ -348,7 +348,7 @@ type findingWB struct {
 	Severity string `json:"severity"`
 	Detail   string `json:"detail"`
 	Evidence string `json:"evidence"`
-	Verified bool   `json:"verified"` // ★ Phase 1: 证据自检结果(见 verifyFindings)
+	Verified bool   `json:"verified"` // ★ 证据自检结果(ADR-008, 见 verifyFindings)
 }
 
 type stepRecord struct {
@@ -394,7 +394,7 @@ Rules:
   proxychains4 nmap -sT -Pn -p 1-1024 <target-ip>
 - When the objective is satisfied (or clearly not achievable), call report.`
 
-// ★ Phase 2 deep 意图方法论: 多步业务逻辑漏洞的通用打法(不含任何靶场特定提示)。
+// ★ deep 意图方法论(ADR-010): 多步业务逻辑漏洞的通用打法(不含任何靶场特定提示)。
 const deepMethodology = `
 
 == DEEP MODE methodology (multi-step business-logic testing) ==
@@ -412,7 +412,7 @@ Keep every step's output — your report's evidence is cross-checked against rea
 
 func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 	res := &agentResult{}
-	// ★ Phase 2: deep 意图 turn 预算翻倍(server 端已对 deep 轮同步放大沙箱环境变量,
+	// ★ deep 意图 turn 预算翻倍(ADR-010): server 端已对 deep 轮同步放大沙箱环境变量,
 	// 此处按意图粒度再放大一次, 兼容一轮混合 normal+deep 的情况)
 	maxTurn := c.cfg.MaxTurn
 	if claim.Mode == "deep" {

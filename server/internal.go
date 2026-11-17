@@ -104,8 +104,8 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 	var scope []string
 	_ = json.Unmarshal(scopeB, &scope)
 
-	// ★ Phase 1 资产图回喂: 把本任务已积累的资产(凭据/端点/笔记)带给 worker。
-	// 背景: 一次性沙箱每轮丢失 JWT/cookie, Phase 0 实测 worker 每轮重复登录+重复侦察。
+	// ★ 资产图回喂(ADR-007): 把本任务已积累的资产(凭据/端点/笔记)带给 worker。
+	// 背景: 一次性沙箱每轮丢失 JWT/cookie, 早期实测 worker 每轮重复登录+重复侦察。
 	// 资产图是跨轮共享内存(架构版 §3.2 双图), claim 时回喂即实现"接力探索"。
 	type assetLine struct {
 		Kind, Value, Meta string
@@ -176,11 +176,11 @@ func (s *Server) internalApprovalWait(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
-	// ★ Phase 1 审批记忆: 同任务同规则已有终局决定 → 直接复用, 不再打扰人工。
+	// ★ 审批记忆(ADR-008): 同任务同规则已有终局决定 → 直接复用, 不再打扰人工。
 	// 背景: 早期实测中大量工具调用触发审批等待, 登录类 POST
 	// 被规则反复拦截烧光预算。批准是「任务级信任授予」: 用户批准某规则一次, 即表示
 	// 接受该类动作在本任务内执行。拒绝同样记忆, 防止 worker 死循环重试。
-	// ★ Phase 2-C: 粒度可配置 —— settings["approval.memory"]=off 时逐条人工审批。
+	// ★ 粒度可配置 —— settings["approval.memory"]=off 时逐条人工审批。
 	if s.approvalMemoryOn(ctx) {
 		var memStatus, memBy string
 		err = s.pool.QueryRow(ctx, `
@@ -284,7 +284,7 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 			Severity string `json:"severity"`
 			Detail   string `json:"detail"`
 			Evidence string `json:"evidence"`
-			Verified bool   `json:"verified"` // ★ Phase 1: runner 证据自检结果
+			Verified bool   `json:"verified"` // ★ runner 证据自检结果(ADR-008)
 		} `json:"findings"`
 	}](r)
 	if err != nil {
@@ -316,7 +316,7 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 			sev = "info"
 		}
 		// ★ 写回去重: 语义指纹(漏洞类别 + 归一化端点路径)作 dedup_key。
-		// 背景: Phase 0 同一 IDOR 被不同意图重复报 5-6 遍, 淹没结果;
+		// 背景: 早期同一 IDOR 被不同意图重复报 5-6 遍, 淹没结果;
 		// 原「归一化标题」键在措辞略异时失效(真实案例: 同一 /profile/{id} IDOR
 		// 产生 3 条记录)。指纹只看类别与端点, 不随措辞变化。
 		// 冲突时不新增, 只在 severity 更高时升级已有记录。
@@ -397,7 +397,8 @@ func (s *Server) internalTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	// Phase 0: egress 不知道 task, 关联到当前唯一 running task(若有)
+	// 已知限制(ADR-012): egress 不知道 task, 关联到当前唯一 running task(若有);
+	// 多任务并发时需按连接归属隔离
 	taskID := req.TaskID
 	if taskID == "" {
 		_ = s.pool.QueryRow(ctx, `SELECT id FROM tasks WHERE status='running' ORDER BY updated_at DESC LIMIT 1`).Scan(&taskID)

@@ -110,7 +110,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 // ---------- 构建元信息 ----------
 
 // versionInfo: 免鉴权返回版本/commit/构建时间。前端"关于"面板与登录页脚
-// 从这里取值, 不再硬编码(替代原 "Phase 3" 内部里程碑叙事)。
+// 从这里取值, 而非硬编码版本号(版本单一事实来源见 internal/version)。
 func (s *Server) versionInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"version":  version.Version,

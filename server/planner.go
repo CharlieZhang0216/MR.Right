@@ -13,13 +13,13 @@ import (
 
 // Planner: 每任务一个循环(事件驱动简化版: 轮次驱动)。
 // 每轮: 读态势(scope/资产/意图/发现) → LLM 决策(派意图或宣告完成) → 等待本轮 worker 全部结束 → 下一轮。
-// Phase 0 不做 debounce 唤醒与共享 todolist(Phase 1 按架构版 §3.1 补)。
+// 未做 debounce 唤醒与共享 todolist(简化设计, 演进方向见架构版 §3.1)。
 
 type budget struct {
 	MaxRounds int `json:"max_rounds"`
 	Workers   int `json:"workers"`
 	MaxTurns  int `json:"max_turns"`
-	// ★ Phase 2 动态预算: 基础轮次用完时, 若覆盖 frontier 仍有空白维度,
+	// ★ 动态预算(ADR-010): 基础轮次用完时, 若覆盖 frontier 仍有空白维度,
 	// 自动追加最多 ExtendRounds 轮(未设置默认 2, 传负数禁用)。
 	// 背景: 早期实测中多步业务逻辑漏洞漏检多为"预算深度"问题——planner 已
 	// 派了 session/business-logic 意图但轮次耗尽, 深链验证没机会执行。
@@ -61,7 +61,7 @@ func (s *Server) finishTask(taskID, status, result string) {
 	defer cancel()
 	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status=$2, result=$3, updated_at=now() WHERE id=$1`, taskID, status, result)
 	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "task " + status, "result": result})
-	// ★ Phase 2-B: 终态后用 egress 流量留痕对高危发现做服务端佐证(独立于执行面)
+	// ★ 流量佐证(ADR-009): 终态后用 egress 流量留痕对高危发现做服务端佐证(独立于执行面)
 	if status == "done" {
 		s.corroborateFindings(ctx, taskID)
 	}
@@ -88,7 +88,7 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string) {
 		return
 	}
 
-	// ★ Phase 2 动态预算: 基础轮次用完后, 覆盖 frontier 仍有空白 → 自动追加扩展轮。
+	// ★ 动态预算(ADR-010): 基础轮次用完后, 覆盖 frontier 仍有空白 → 自动追加扩展轮。
 	extend := b.ExtendRounds
 	if extend == 0 {
 		extend = 2 // 未配置默认追加 2 轮
@@ -373,8 +373,8 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 
 	sb.WriteString(fmt.Sprintf("Scope: %s\n", strings.Join(scope, ", ")))
 
-	// ★ Phase 1 frontier 覆盖驱动: 对照标准 Web 攻击面清单, 标出"尚未被任何意图触及"的维度。
-	// 背景: Phase 0 planner 连测 3 轮同一 IDOR 后判定 converged, 写操作/文件/会话等维度全空白。
+	// ★ frontier 覆盖驱动(ADR-010): 对照标准 Web 攻击面清单, 标出"尚未被任何意图触及"的维度。
+	// 背景: 早期 planner 连测 3 轮同一 IDOR 后判定 converged, 写操作/文件/会话等维度全空白。
 	// 这里用意图历史+资产关键词做粗粒度覆盖判断, 把空白面显式推给 planner 收敛方向。
 	if cov := s.coverageFrontier(ctx, taskID); cov != "" {
 		sb.WriteString(cov)
