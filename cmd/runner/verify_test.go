@@ -146,3 +146,75 @@ func TestPositiveAuthArtifactRe(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyFindings_HTMLTableIDORNotFalseNegative 反向假阴性回归测试。
+//
+// 真实案例(2026-11-17 灰盒): /profile/{id} IDOR 确凿存在, worker 的 evidence 把
+// HTML 表格 <td>alice.demo@acme-portal.example</td> 改写成了叙述式键值 Email=...。
+// 旧实现下: ① corpus 含 <td> 标签, claim "email=alice.demo@..." 整串匹配不到;
+// ② 命中率 0.47 < 0.50 阈值 → 真漏洞被误标 verified=false。
+// 修复后: HTML 标签被剥离 + 键值对拆出"值"单独匹配 → 命中率过半 → verified=true。
+func TestVerifyFindings_HTMLTableIDORNotFalseNegative(t *testing.T) {
+	res := &agentResult{steps: []stepRecord{{
+		Cmd:      "curl /profile/2",
+		ExitCode: 0,
+		Output: `HTTP/2 200
+<table>
+<tr><th>Username</th><td>alice.demo</td></tr>
+<tr><th>Email</th><td>alice.demo@acme-portal.example</td></tr>
+<tr><th>Department</th><td>IT</td></tr>
+<tr><th>Role</th><td>admin</td></tr>
+<tr><th>Tier</th><td>Platinum</td></tr>
+<tr><th>Region</th><td>Global</td></tr>
+<tr><th>Phone</th><td>+1-415-555-1102</td></tr>
+<tr><th>Onboarded</th><td>2021-03-22</td></tr>
+<tr><th>Last Login</th><td>2026-10-24 04:40:19</td></tr>
+</table>
+GET /api/v1/users/2 -> HTTP 403 {"error":"You can only view your own profile via API."}`,
+	}}}
+	res.Findings = []findingWB{{
+		Title:    "IDOR / missing object-level authorization on /profile/{id} exposes other users' PII",
+		Severity: "high",
+		Detail:   "Requesting /profile/2,3,4 as admin returned other users' full PII; the parallel API /api/v1/users/{id} enforces ownership (403), proving the web route lacks the check.",
+		Evidence: "GET /profile/2 (with admin cookie) -> HTTP 200, body rows: Username=alice.demo, Email=alice.demo@acme-portal.example, Department=IT, Role=admin, Tier=Platinum, Region=Global, Phone=+1-415-555-1102, Onboarded=2021-03-22. Contrast: GET /api/v1/users/2 -> 403 {\"error\":\"You can only view your own profile via API.\"}",
+	}}
+
+	res.verifyFindings()
+
+	if !res.Findings[0].Verified {
+		t.Errorf("真 IDOR(HTML 表格证据)不应被误降级为 unverified; 修复: 剥 HTML 标签 + 键值拆值匹配")
+	}
+}
+
+// TestNormalizeForMatch_StripsHTMLTags 归一化必须剥离 HTML 标签, 否则被标签包裹的
+// 数据值无法与叙述式 evidence 匹配。
+func TestNormalizeForMatch_StripsHTMLTags(t *testing.T) {
+	got := normalizeForMatch("<td>alice.demo@acme-portal.example</td>")
+	if got != "alice.demo@acme-portal.example" {
+		t.Errorf("normalizeForMatch 应剥离 <td> 标签, 实得 %q", got)
+	}
+	got2 := normalizeForMatch("<a href=\"x\">Hello   World</a>")
+	if got2 != "hello world" {
+		t.Errorf("应剥标签+折叠空白+小写, 实得 %q", got2)
+	}
+}
+
+// TestVerifyFindings_HedgedGateStillBlocksAfterNormalizationFix 两个修复的交互校验:
+// HTML 剥离/拆值匹配让命中率提升, 但模糊断言闸门仍须拦住"SUCCESS?"式假阳性,
+// 不能因为命中变多就放行。
+func TestVerifyFindings_HedgedGateStillBlocksAfterNormalizationFix(t *testing.T) {
+	res := &agentResult{steps: []stepRecord{{
+		Cmd: "curl login", ExitCode: 0,
+		Output: `<html><body>HTTP/2 429 {"error":"Too many login attempts"} admin:admin -> Invalid username or password</body></html>`,
+	}}}
+	res.Findings = []findingWB{{
+		Title:    "Weak/default admin credentials on login",
+		Severity: "high",
+		Detail:   "No 'Invalid password' error for admin:acme-portal, suggesting valid creds.",
+		Evidence: "admin:acme-portal -> SUCCESS? (verification returned HTTP/2 429)",
+	}}
+	res.verifyFindings()
+	if res.Findings[0].Verified {
+		t.Errorf("即使归一化增强命中率, 模糊断言闸门仍须拦住 'SUCCESS?' 假阳性")
+	}
+}

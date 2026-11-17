@@ -183,9 +183,14 @@ func dedup(in []string) []string {
 //   C. 认证类断言必须有正向凭据(positive auth artifact): 会话 cookie/令牌/
 //      跳转到已认证区/已认证 UI 标志。"没报错"不等于"登录成功"。
 func (r *agentResult) verifyFindings() {
-	// 汇总本意图所有真实执行输出(小写化, 合并连续空白)
+	// 汇总本意图所有真实执行输出(小写化, 合并连续空白)。
+	// ★ 命令本身也计入 ground truth: worker 声称的 URL/路径通常出现在它执行的
+	// 命令里(如 curl /profile/2), 而不一定回显在 stdout 中。漏掉命令文本会让
+	// 路径类断言系统性失配(2026-11-17 灰盒实测假阴性的成因之一)。
 	var truth strings.Builder
 	for _, st := range r.steps {
+		truth.WriteString(normalizeForMatch(st.Cmd))
+		truth.WriteString("\n")
 		truth.WriteString(normalizeForMatch(st.Output))
 		truth.WriteString("\n")
 	}
@@ -242,10 +247,17 @@ var authClaimRe = regexp.MustCompile(`(?i)(weak|default|valid|working|leaked|gue
 // 注: Go 的 RE2 不支持负向前瞻, 故"跳转到已认证区"改为显式列举常见认证后路径。
 var positiveAuthArtifactRe = regexp.MustCompile(`(?i)set-cookie|session_?(token|id|cookie)|sess_[a-z0-9]{6,}|\bjwt\b|bearer\s+[a-z0-9._\-]{8,}|access_?token|refresh_?token|authorization:\s*\S|http/[\d.]+\s+30[123]|location:\s*/(dashboard|admin|home|account|profile|portal|console|welcome|users?|orders?|tickets?|reports?)\b|\bdashboard\b|\bwelcome,?\s|\blogout\b|sign ?out|\bmy\s+profile\b|isadmin|is_admin|"role"\s*:\s*"?(admin|user)|authenticated\s+as`)
 
-// normalizeForMatch: 小写 + 连续空白折叠为单空格, 消除换行/缩进差异导致的漏配。
+// normalizeForMatch: 小写 + 剥离 HTML 标签 + 连续空白折叠为单空格。
+// 剥离标签是必要的: 真实输出常是 `<td>alice.demo@corp.com</td>` 这类 HTML 表格,
+// 而 LLM 在 evidence 里写成 `Email=alice.demo@corp.com`。不剥标签则数据值被
+// `<td>`/`</td>` 包裹, 子串匹配永远失败 —— 导致真漏洞被误标 verified=false
+// (2026-11-17 灰盒实测的反向假阴性根因)。
 func normalizeForMatch(s string) string {
+	s = htmlTagRe.ReplaceAllString(s, " ")
 	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 }
+
+var htmlTagRe = regexp.MustCompile(`<[^<>]{0,200}>`)
 
 // findAll: 返回 pattern 的所有完整匹配(非捕获组), 已归一化; 编译失败返回 nil。
 func findAll(s, pattern string) []string {
@@ -256,9 +268,25 @@ func findAll(s, pattern string) []string {
 	return re.FindAllString(s, -1)
 }
 
+// findAllSub: 返回 pattern 的所有匹配的子组切片(含全匹配 m[0]); 编译失败返回 nil。
+func findAllSub(s, pattern string, _ int) [][]string {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil
+	}
+	return re.FindAllStringSubmatch(s, -1)
+}
+
 // extractEvidenceClaims: 从 evidence 抽取可校验的"硬断言"片段。
-// 优先取最能证伪的具体信号: HTTP 状态码、URL 路径、以及较长的字面 token/JSON 键。
+// 优先取最能证伪的具体信号: HTTP 状态码、URL 路径、键值对中的"值"。
 // 返回归一化后的小写片段, 供在真实输出中做子串匹配。
+//
+// 设计要点(2026-11-17 假阴性修复):
+//   - 状态码只取数字本身("403"而非"-> 403")——前缀是叙述格式, 原文可能是
+//     "-> HTTP 403" 等任意形态;
+//   - 键值对拆出"值"作为断言, 键名丢弃——LLM 常把 HTML <th>Email</th><td>v</td>
+//     改写成 Email=v, 键名是它加的标签;
+//   - 未加引号的值不允许含空格/逗号——防止贪婪吞噬跨句产生不可命中的长断言。
 func extractEvidenceClaims(evidence string) []string {
 	e := normalizeForMatch(evidence)
 	if e == "" {
@@ -266,26 +294,40 @@ func extractEvidenceClaims(evidence string) []string {
 	}
 	var claims []string
 	seen := map[string]bool{}
-	add := func(s string) {
+	add := func(s string, minLen int) {
 		s = strings.TrimSpace(s)
-		if len(s) >= 6 && !seen[s] {
+		if len(s) >= minLen && !seen[s] {
 			seen[s] = true
 			claims = append(claims, s)
 		}
 	}
-	// 1) HTTP 状态码断言: "200"、"http/1.1 200"、"-> 200"、"status 403"
-	for _, m := range findAll(e, `(?:http/\d\.\d\s+|->\s*|status\s+|code\s+)?\b([1-5]\d{2})\b`) {
-		add(m)
+	// 1) HTTP 状态码断言: 取捕获组(纯数字), 允许短断言
+	for _, m := range findAllSub(e, `(?:http/[\d.]+\s+|->\s*|status\s+|code\s+)?\b([1-5]\d{2})\b`, 1) {
+		if len(m) > 1 {
+			add(m[1], 3)
+		}
 	}
 	// 2) URL 路径: /api/xxx、/auth/login
 	for _, m := range findAll(e, `/[a-z0-9_][a-z0-9_./:{}-]{3,}`) {
-		add(m)
+		add(m, 6)
 	}
-	// 3) JSON 键值/报错关键词等较长字面量(≥8 词的连续片段), 作为语义锚点
-	for _, m := range findAll(e, `[a-z0-9_"]{4,}["']?\s*[:=]\s*["']?[a-z0-9_@.:/ -]{4,}`) {
-		add(m)
+	// 3) 键值对: 只取"值"(引号串或无空格 token)。键名是 LLM 叙述标签, 不可靠。
+	for _, m := range findAllSub(e, `[a-z0-9_"]{3,}["']?\s*[:=]\s*("([^"]{4,})"|'([^']{4,})'|([a-z0-9_@.:/+\-]{4,}))`, 0) {
+		val := firstNonEmpty(m)
+		val = strings.Trim(val, "\"' ")
+		add(val, 4)
 	}
 	return claims
+}
+
+// firstNonEmpty: 返回子匹配组里第一个非空者(跳过全匹配 m[0])。
+func firstNonEmpty(groups []string) string {
+	for _, g := range groups[1:] {
+		if g != "" {
+			return g
+		}
+	}
+	return ""
 }
 
 type agentResult struct {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/charlie/mrright/core/guard"
@@ -316,10 +315,12 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 		if sev == "" {
 			sev = "info"
 		}
-		// ★ Phase 1 写回去重: 归一化标题作 dedup_key。
-		// 背景: Phase 0 同一 IDOR 被不同意图重复报 5-6 遍, 淹没结果。
+		// ★ 写回去重: 语义指纹(漏洞类别 + 归一化端点路径)作 dedup_key。
+		// 背景: Phase 0 同一 IDOR 被不同意图重复报 5-6 遍, 淹没结果;
+		// 原「归一化标题」键在措辞略异时失效(真实案例: 同一 /profile/{id} IDOR
+		// 产生 3 条记录)。指纹只看类别与端点, 不随措辞变化。
 		// 冲突时不新增, 只在 severity 更高时升级已有记录。
-		key := findingDedupKey(f.Title)
+		key := findingFingerprint(f.Title)
 		tag, err := s.pool.Exec(ctx, `
 			INSERT INTO findings(task_id, intent_id, title, severity, detail, evidence, dedup_key, verified)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8)
@@ -347,22 +348,8 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "assets": addedAssets, "findings": addedFindings, "findings_deduped": dedupFindings})
 }
 
-// findingDedupKey: 标题归一化(小写/去标点空白)作为去重键, 让措辞略异的同一漏洞合并。
-func findingDedupKey(title string) string {
-	t := strings.ToLower(strings.TrimSpace(title))
-	var b strings.Builder
-	for _, r := range t {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		} else if r == ' ' || r == '_' || r == '-' || r == '/' || r == ':' {
-			b.WriteRune(' ')
-		}
-		// 其余标点丢弃
-	}
-	return strings.Join(strings.Fields(b.String()), " ")
-}
-
 // finding_sev_rank: SQL 辅助函数在 schema 中定义(severity 排序用于去重时取高)。
+// 去重键的生成见 finding_dedup.go 的 findingFingerprint。
 
 // ---------- 意图完成 ----------
 
