@@ -282,6 +282,7 @@ obligations and red lines.
 
 ## Documentation
 
+- [Architecture Explained](docs/ARCHITECTURE-EXPLAINED.html) — illustrated walkthrough of the core logic (dual-agent loop, coverage-driven planning, guard gates, fail-closed egress, anti-hallucination verification). Chinese.
 - [Architecture Decision Records](docs/adr/README.md) — ADR-001…012
 - [Responsible Use Policy](docs/RESPONSIBLE-USE.md) · [Terms of Use](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [Brand guidelines](docs/brand/BRAND.html)

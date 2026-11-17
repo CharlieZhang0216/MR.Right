@@ -202,6 +202,7 @@ docs/           ADR/品牌资产/合规政策
 
 ## 文档
 
+- [架构与核心逻辑讲解](docs/ARCHITECTURE-EXPLAINED.html)（图解版：双层 Agent 循环、覆盖驱动规划、命令闸门、fail-closed 出网、反幻觉双层校验，适合给别人讲解）
 - [架构决策记录 ADR](docs/adr/README.md)（ADR-001…012）
 - [负责任使用政策](docs/RESPONSIBLE-USE.md) · [使用条款](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [品牌规范](docs/brand/BRAND.html)
