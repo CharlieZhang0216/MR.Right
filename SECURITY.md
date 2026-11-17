@@ -36,10 +36,14 @@ Please include:
 In scope (examples — not exhaustive):
 
 - Sandbox escape or breakout from the one-shot runner container
-- Bypassing the egress proxy / host ACL / vendor blacklist (e.g. reaching
-  out-of-scope or blacklisted hosts from a runner sandbox)
+- Bypassing the egress proxy / fail-closed scope allowlist / vendor blacklist
+  (e.g. reaching out-of-scope or blacklisted hosts from a runner sandbox,
+  DNS-rebinding around scope authorization, or raw-socket routes that skip
+  the proxy)
+- Bypassing the external-target authorization gate (creating tasks against
+  public IPs/domains without acknowledgement)
 - Forging internal API calls (`X-Internal-Token`) or escalating from runner to
-  control plane
+  control plane (including via the egress control-plane relay on :8792)
 - Authentication/authorization flaws in the console or REST API (JWT issues,
   IDOR across tasks)
 - Turning a finding/approval/traffic record into stored XSS in the console
