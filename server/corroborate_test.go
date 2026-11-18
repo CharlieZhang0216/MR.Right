@@ -96,3 +96,69 @@ func TestExtractValueTokens(t *testing.T) {
 		t.Errorf("长 ID 未提取: %v", toks)
 	}
 }
+// TestSpecificEndpoint: 根路径与静态资源不构成端点级证据
+// (2026-11-18 双靶机实测: SPA GET / 200 把 10 条 negative 全部误标 contradicted)。
+func TestSpecificEndpoint(t *testing.T) {
+	for _, p := range []string{"/", "", "/index.html", "/app.js", "/styles.css", "/logo.png", "/assets/x.woff2"} {
+		if specificEndpoint(p) {
+			t.Errorf("should NOT be specific endpoint: %q", p)
+		}
+	}
+	for _, p := range []string{"/api/me", "/api/orders/ord-123", "/auth/login", "/api/coupons/cp-member/claim"} {
+		if !specificEndpoint(p) {
+			t.Errorf("should be specific endpoint: %q", p)
+		}
+	}
+}
+
+// TestEndpointMatch: 段边界匹配, 不允许 /api 泛匹配所有 /api/*。
+func TestEndpointMatch(t *testing.T) {
+	cases := []struct {
+		traffic, claim string
+		want           bool
+	}{
+		{"/api/orders/ord-123", "/api/orders", true},   // 具体实例
+		{"/api/orders", "/api/orders/ord-123", true},   // 声称含 ID
+		{"/api/orders", "/api/orders", true},           // 精确
+		{"/api/orders", "/api/order", false},           // 段边界: order ≠ orders
+		{"/api/ordership/x", "/api/orders", false},     // 前缀但非段边界
+		{"/api/me", "/api/admin/staff", false},         // 无关端点
+	}
+	for _, c := range cases {
+		if got := endpointMatch(c.traffic, c.claim); got != c.want {
+			t.Errorf("endpointMatch(%q,%q)=%v want %v", c.traffic, c.claim, got, c.want)
+		}
+	}
+}
+
+// TestWriteSuccessSemantics: GET 200 不进写成功集, POST/PUT/PATCH/DELETE 2xx 才进。
+// 用 loadTrafficEvidence 的内存构造等价逻辑直接验证 map 语义。
+func TestWriteSuccessSemantics(t *testing.T) {
+	te := &trafficEvidence{
+		seenPaths: map[string]bool{}, successByPath: map[string]int{}, successSample: map[string]string{},
+		writeSuccessByPath: map[string]int{}, writeSuccessSample: map[string]string{},
+	}
+	record := func(method, p string, code int) {
+		te.seenPaths[p] = true
+		if code >= 200 && code < 300 {
+			te.successByPath[p]++
+			switch method {
+			case "POST", "PUT", "PATCH", "DELETE":
+				te.writeSuccessByPath[p]++
+			}
+		}
+	}
+	record("GET", "/", 200)
+	record("GET", "/api/me", 200)
+	record("POST", "/api/coupons/cp-member/claim", 200)
+	record("POST", "/api/upload", 400)
+	if len(te.writeSuccessByPath) != 1 {
+		t.Fatalf("write success should only contain claim endpoint, got %v", te.writeSuccessByPath)
+	}
+	if te.writeSuccessByPath["/api/coupons/cp-member/claim"] != 1 {
+		t.Errorf("claim write count wrong: %v", te.writeSuccessByPath)
+	}
+	if te.successByPath["/"] != 1 {
+		t.Errorf("GET / should still count in overall success (corroboration channel unchanged)")
+	}
+}

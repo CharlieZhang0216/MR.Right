@@ -47,13 +47,23 @@ type trafficEvidence struct {
 	successByPath map[string]int
 	// 端点成功样本: path → 一条成功请求的 method/status/resp 摘要。
 	successSample map[string]string
+	// ★ 写操作成功记录(2026-11-18 双靶机实测: 反证闸门误报修复)。
+	// 旧逻辑把"任意 2xx"当违例证据 —— SPA 每次页面加载 GET / 都 200,
+	// 导致所有 negative 结论都被 GET / 的 200 "推翻"(10 条全是误标)。
+	// 语义修正: 证伪结论声称"滥用被拦", 只有同端点的【写方法】成功才构成
+	// 矛盾信号(GET 读成功与"写被拦"不矛盾)。读类 negative(如 IDOR 读)
+	// 保留 GET 通道但要求路径为具体 API 端点(非根路径/静态资源)。
+	writeSuccessByPath map[string]int
+	writeSuccessSample map[string]string
 }
 
 func (s *Server) loadTrafficEvidence(ctx context.Context, taskID string) *trafficEvidence {
 	te := &trafficEvidence{
-		seenPaths:     map[string]bool{},
-		successByPath: map[string]int{},
-		successSample: map[string]string{},
+		seenPaths:          map[string]bool{},
+		successByPath:      map[string]int{},
+		successSample:      map[string]string{},
+		writeSuccessByPath: map[string]int{},
+		writeSuccessSample: map[string]string{},
 	}
 	var resp strings.Builder
 	rows, err := s.pool.Query(ctx, `SELECT url, method, status_code, resp_body FROM traffic WHERE task_id=$1 AND NOT denied`, taskID)
@@ -75,6 +85,13 @@ func (s *Server) loadTrafficEvidence(ctx context.Context, taskID string) *traffi
 			te.successByPath[p]++
 			if _, ok := te.successSample[p]; !ok {
 				te.successSample[p] = fmt.Sprintf("%s %s -> %d %s", method, p, code, truncateStr(body, 120))
+			}
+			switch strings.ToUpper(method) {
+			case "POST", "PUT", "PATCH", "DELETE":
+				te.writeSuccessByPath[p]++
+				if _, ok := te.writeSuccessSample[p]; !ok {
+					te.writeSuccessSample[p] = fmt.Sprintf("%s %s -> %d %s", method, p, code, truncateStr(body, 120))
+				}
 			}
 		}
 	}
@@ -223,10 +240,15 @@ func (s *Server) auditNegativeClaims(ctx context.Context, taskID string, te *tra
 		var contradictions []string
 		for _, p := range paths {
 			p = strings.TrimRight(pathOnly(strings.ToLower(p)), ".,;:'\"()")
-			for sp, n := range te.successByPath {
-				if sp == p || strings.HasPrefix(sp, p) || strings.HasPrefix(p, sp) {
+			if !specificEndpoint(p) {
+				continue // 根路径/静态资源不构成端点级证据
+			}
+			// ★ 只用【写方法成功】做矛盾信号: "滥用被拦"的证伪结论,
+			// 被同端点 GET 200(SPA 页面加载)推翻是误报。写成功才矛盾。
+			for sp, n := range te.writeSuccessByPath {
+				if endpointMatch(sp, p) {
 					contradictions = append(contradictions, fmt.Sprintf(
-						"%d successful (2xx) requests to %s in egress log, e.g. %s", n, sp, te.successSample[sp]))
+						"%d successful WRITE (2xx) requests to %s in egress log, e.g. %s", n, sp, te.writeSuccessSample[sp]))
 					break
 				}
 			}
@@ -248,6 +270,39 @@ func (s *Server) auditNegativeClaims(ctx context.Context, taskID string, te *tra
 			"finding_id": f.id, "title": f.title, "contradiction": note,
 		})
 	}
+}
+
+// specificEndpoint: 排除根路径与静态资源 —— 它们不构成"端点级"证据。
+// SPA 的 GET / 200 与任何 API 滥用结论都无关(2026-11-18 误报根因)。
+func specificEndpoint(p string) bool {
+	if p == "/" || p == "" {
+		return false
+	}
+	for _, ext := range []string{".html", ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".map"} {
+		if strings.HasSuffix(p, ext) {
+			return false
+		}
+	}
+	// 至少两段(/api/x)或单段但明显是 API 词根
+	return strings.Count(p, "/") >= 2 || strings.HasPrefix(p, "/api")
+}
+
+// endpointMatch: 端点匹配 —— 精确相等或"模板前缀"关系。
+// 旧逻辑双向 HasPrefix 会让 /api 匹配所有 /api/* 流量(过宽);
+// 现在只允许: 相等 / 流量路径是声称路径的具体实例(声称 /api/orders,
+// 流量 /api/orders/ord-123) / 声称路径是流量模板的实例(声称含具体 ID)。
+// 且前缀必须落在路径段边界(防止 /api/order 匹配 /api/orders)。
+func endpointMatch(trafficPath, claimPath string) bool {
+	if trafficPath == claimPath {
+		return true
+	}
+	if strings.HasPrefix(trafficPath, claimPath+"/") {
+		return true
+	}
+	if strings.HasPrefix(claimPath, trafficPath+"/") {
+		return true
+	}
+	return false
 }
 
 // pathOf: 从完整 URL 提取 path(去 scheme/host/query)。

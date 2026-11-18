@@ -71,6 +71,16 @@ type Proxy struct {
 	entries   []scope.Entry // 全部运行中任务 scope 的并集
 	rawScopes []string      // 原始条目(留痕 deny 原因用)
 	scopeAt   time.Time
+	// ★ 多任务流量归属(ADR-012 修复): 每任务独立 scope 条目, 上报时按
+	// 目标 host 反查授权任务。此前 egress 不带 task_id, server 兜底取
+	// "最新 running 任务"——双任务并发时 A 的流量全部错记到 B 名下,
+	// A 的佐证/反证闸门因查不到流量而失效(2026-11-18 双靶机实测暴露)。
+	taskScopes []taskScope
+}
+
+type taskScope struct {
+	taskID  string
+	entries []scope.Entry
 }
 
 func main() {
@@ -128,11 +138,14 @@ func (p *Proxy) scopes() ([]scope.Entry, []string) {
 	} else {
 		p.scopeAt = time.Now()
 		var raw []string
+		var perTask []taskScope
 		for _, t := range tasks {
 			raw = append(raw, t.Scope...)
+			perTask = append(perTask, taskScope{taskID: t.TaskID, entries: scope.Parse(t.Scope)})
 		}
 		p.rawScopes = raw
 		p.entries = scope.Parse(raw)
+		p.taskScopes = perTask
 	}
 	out, raw := p.entries, p.rawScopes
 	p.scopeMu.Unlock()
@@ -250,6 +263,31 @@ func (p *Proxy) resolveAndAuthorize(hostport string) (ips []net.IP, denyReason s
 		return nil, "out-of-scope (not in authorized scope: " + strings.Join(raw, ",") + ")"
 	}
 	return ips, ""
+}
+
+// taskForHost: 按目标 host:port 反查授权它的运行中任务(流量归属)。
+// 多个任务 scope 重叠时取第一个匹配(确定性: scopes API 返回序); 无匹配返回 ""。
+// 调用前须已通过 resolveAndAuthorize(并集放行), 这里只做归属不做放行决策。
+func (p *Proxy) taskForHost(hostport string) string {
+	host, _ := splitHostPort(hostport)
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		if addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), host); err == nil {
+			for _, a := range addrs {
+				ips = append(ips, a.IP)
+			}
+		}
+	}
+	p.scopeMu.RLock()
+	defer p.scopeMu.RUnlock()
+	for _, ts := range p.taskScopes {
+		if scope.MatchHost(ts.entries, hostport, ips) {
+			return ts.taskID
+		}
+	}
+	return ""
 }
 
 func (p *Proxy) ruleDeny(host string) string {
@@ -580,7 +618,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0}) // rejected/failed
 		}
-		p.postReport(trafficReport{Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
+		p.postReport(trafficReport{TaskID: p.taskForHost(target), Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
 		return
 	}
 	d := &net.Dialer{Timeout: 10 * time.Second}
@@ -597,7 +635,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0})
 		}
-		p.postReport(trafficReport{Host: target, Method: proto, URL: "tcp://" + target})
+		p.postReport(trafficReport{TaskID: p.taskForHost(target), Host: target, Method: proto, URL: "tcp://" + target})
 		return
 	}
 	if proto == "SOCKS5" {
@@ -605,7 +643,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 	} else {
 		c.Write([]byte{0, 0x5A, 0, 0, 0, 0, 0, 0}) // granted
 	}
-	p.postReport(trafficReport{Host: target, Method: proto, URL: "tcp://" + target})
+	p.postReport(trafficReport{TaskID: p.taskForHost(target), Host: target, Method: proto, URL: "tcp://" + target})
 	c.SetDeadline(time.Time{})
 	// 阻塞双向拷贝: 返回即 defer 关闭连接, 不能只起 goroutine 就走
 	done := make(chan struct{})
@@ -661,6 +699,7 @@ func (p *Proxy) runRelay() {
 // ---------- 留痕上报 ----------
 
 type trafficReport struct {
+	TaskID     string `json:"task_id"`
 	Host       string `json:"host"`
 	Method     string `json:"method"`
 	URL        string `json:"url"`
@@ -674,7 +713,8 @@ type trafficReport struct {
 
 func (p *Proxy) reportTraffic(r *http.Request, host string, code int, denied bool, ruleName string, reqBody, respBody []byte, dur time.Duration) {
 	rep := trafficReport{
-		Host: host, Method: r.Method, URL: r.URL.String(), StatusCode: code,
+		TaskID: p.taskForHost(host),
+		Host:   host, Method: r.Method, URL: r.URL.String(), StatusCode: code,
 		Denied: denied, DenyReason: ruleName,
 		ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.cfg.maxBodyStore),
 		DurationMs: dur.Milliseconds(),
@@ -683,7 +723,7 @@ func (p *Proxy) reportTraffic(r *http.Request, host string, code int, denied boo
 }
 
 func (p *Proxy) reportConnect(host string, denied bool, ruleName string) {
-	p.postReport(trafficReport{Host: host, Method: "CONNECT", URL: "https://" + host, Denied: denied, DenyReason: ruleName})
+	p.postReport(trafficReport{TaskID: p.taskForHost(host), Host: host, Method: "CONNECT", URL: "https://" + host, Denied: denied, DenyReason: ruleName})
 }
 
 func (p *Proxy) postReport(rep trafficReport) {
