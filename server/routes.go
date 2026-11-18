@@ -64,6 +64,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/settings", s.requireAuth(s.putSettings))
 	mux.HandleFunc("GET /api/stream/{id}", s.requireAuth(s.streamTask))
 	mux.HandleFunc("GET /api/stats", s.requireAuth(s.stats))
+	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.metrics))
 
 	// 静态前端
 	// ★ 缓存策略: 前端文件无内容哈希文件名, 一律 no-cache —— 浏览器每次条件请求,

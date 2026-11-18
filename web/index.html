@@ -895,7 +895,9 @@ async function viewDashboard(){
   let s;
   try{ s = await api('/api/stats'); }
   catch(e){ $('#content').innerHTML=`<div class="alert al-err">${ic('alert')}<div>${t('加载失败：{msg}',{msg:esc(e.message)})}</div></div>`; return; }
-  const [tasks, findings] = await Promise.all([api('/api/tasks').catch(()=>[]), api('/api/findings').catch(()=>[])]);
+  const [tasks, findings, mx] = await Promise.all([
+    api('/api/tasks').catch(()=>[]), api('/api/findings').catch(()=>[]),
+    api('/api/metrics').catch(()=>null)]);
   const sev = {critical:0,high:0,medium:0,low:0,info:0};
   findings.forEach(f=>{ const k=String(f.severity||'info').toLowerCase(); if(k in sev) sev[k]++; });
   const recent = tasks.slice(0,6);
@@ -931,6 +933,48 @@ async function viewDashboard(){
         <div class="d">${t('输入 {a} · 输出 {b}',{a:num(s.prompt_tokens),b:num(s.completion_tokens)})}</div>
       </div>
     </div>
+    ${mx ? `<div class="kpis">
+      <div class="kpi" style="--kc:${mx.exhaustion_rate>0.4?'var(--warn)':'var(--ok)'}">
+        <div class="top"><span class="l">${t('预算耗尽率')}</span>${ic('alert')}</div>
+        <div class="v">${pct(mx.exhaustion_rate)}</div>
+        <div class="d">${t('{n} 个意图耗死 turn 预算',{n:mx.budget_exhausted})}</div>
+      </div>
+      <div class="kpi" style="--kc:var(--pur)">
+        <div class="top"><span class="l">${t('Salvage 回收率')}</span>${ic('refresh')}</div>
+        <div class="v">${pct(mx.salvage_save_rate)}</div>
+        <div class="d">${t('耗尽兜底 {n} 次 · 救回 {m} 次',{n:mx.salvage_reports,m:mx.salvage_with_findings})}</div>
+      </div>
+      <div class="kpi" style="--kc:var(--ok)">
+        <div class="top"><span class="l">${t('证据佐证率')}</span>${ic('shield')}</div>
+        <div class="v">${pct(mx.corroborate_rate)}</div>
+        <div class="d">${t('自检 {v} · 流量佐证 {c} · 矛盾 {x}',{v:mx.findings_verified,c:mx.findings_corroborated,x:mx.findings_contradicted})}</div>
+      </div>
+      <div class="kpi" style="--kc:var(--acc)">
+        <div class="top"><span class="l">${t('轮均墙钟')}</span>${ic('clock')}</div>
+        <div class="v">${fmtDur(mx.round_avg_ms)}</div>
+        <div class="d">${t('最长 {m} · 共 {n} 轮',{m:fmtDur(mx.round_max_ms),n:mx.rounds})}</div>
+      </div>
+      <div class="kpi" style="--kc:${mx.approvals_pending>0?'var(--warn)':'var(--tx-3)'}">
+        <div class="top"><span class="l">${t('审批等待')}</span>${ic('hand')}</div>
+        <div class="v">${fmtDur(mx.approval_wait_avg_ms)}</div>
+        <div class="d">${t('均等待 · 待处理 {n} 项',{n:mx.approvals_pending})}</div>
+      </div>
+      <div class="kpi" style="--kc:${mx.prompt_share>0.85?'var(--warn)':'var(--pur)'}">
+        <div class="top"><span class="l">${t('Prompt 占比')}</span>${ic('cpu')}</div>
+        <div class="v">${pct(mx.prompt_share)}</div>
+        <div class="d">${t('每发现 {n}k token',{n:(mx.tokens_per_finding/1000).toFixed(1)})}</div>
+      </div>
+    </div>
+    <div class="g-2-1" style="margin-bottom:var(--sp-4)">
+      <div class="card">
+        <div class="card-h"><h3>${ic('shield','ic ic-sm')}${t('证据可信度漏斗')}</h3></div>
+        <div class="card-b">${funnelChart(mx)}</div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h3>${ic('chart','ic ic-sm')}${t('近 10 轮执行趋势')}</h3></div>
+        <div class="card-b">${roundTrendChart(mx.round_trend||[])}</div>
+      </div>
+    </div>` : ''}
     <div class="g-2-1">
       <div class="card">
         <div class="card-h"><h3>${ic('activity','ic ic-sm')}${t('最近任务')}</h3><div class="sp"></div>
@@ -976,6 +1020,69 @@ async function viewDashboard(){
       const el=$('#dash-appr'); if(el){ el.textContent = pend?t('{n} 项',{n:pend}):t('无'); el.className='bdg '+(pend?'b-err':'b-ok'); }
       const r2=$('#dash-rules'); if(r2) r2.textContent = `${(rules||[]).filter(r=>r.enabled).length}/${(rules||[]).length} ${t('启用')}`;
     });
+}
+/* ---- 可观测性辅助(2026-11-18): 百分比 / 时长格式化 / 漏斗 / 轮次趋势 ---- */
+function pct(x){ return ((x||0)*100).toFixed(0)+'%'; }
+function fmtDur(ms){
+  ms = ms||0;
+  if(ms<=0) return '—';
+  if(ms<1000) return ms+'ms';
+  const s = ms/1000;
+  if(s<60) return s.toFixed(1)+'s';
+  const m = Math.floor(s/60);
+  if(m<60) return m+'m'+String(Math.round(s%60)).padStart(2,'0')+'s';
+  return Math.floor(m/60)+'h'+String(m%60).padStart(2,'0')+'m';
+}
+// 证据可信度漏斗: reported → verified(runner 自检) → corroborated(流量佐证)
+// contradicted 作为质量警报单独展示(证伪结论被流量推翻)。
+function funnelChart(mx){
+  const stages = [
+    {l:t('已报告'), v:mx.findings_total, c:'var(--acc)'},
+    {l:t('证据自检通过'), v:mx.findings_verified, c:'var(--pur)'},
+    {l:t('流量佐证'), v:mx.findings_corroborated, c:'var(--ok)'},
+  ];
+  const max = Math.max(mx.findings_total,1);
+  const bars = stages.map(s=>`
+    <div style="margin-bottom:var(--sp-3)">
+      <div class="row sb" style="margin-bottom:4px">
+        <span class="muted" style="font-size:var(--fs-sm)">${s.l}</span>
+        <span class="mono strong">${s.v} <span class="dim" style="font-weight:400">(${pct(s.v/max)})</span></span>
+      </div>
+      <div style="height:14px;background:var(--bg-3);border-radius:7px;overflow:hidden">
+        <div style="height:100%;width:${(s.v/max*100).toFixed(1)}%;background:${s.c};border-radius:7px;transition:width .4s"></div>
+      </div>
+    </div>`).join('');
+  const contra = mx.findings_contradicted>0 ? `
+    <div class="alert al-warn" style="margin-top:var(--sp-3);padding:var(--sp-3) var(--sp-4)">
+      ${ic('alert','ic ic-sm')}<div>${t('与流量矛盾')}: <b>${mx.findings_contradicted}</b> ${t('条证伪结论被成功流量推翻，需重测')}</div>
+    </div>` : '';
+  const intentLine = `<div class="dim" style="margin-top:var(--sp-3);font-size:var(--fs-xs);line-height:1.7">
+    ${t('意图执行')}: ${mx.intents_done} done / ${mx.intents_failed} failed ·
+    ${t('高危已验证')} ${mx.findings_high_verified} · LLM ${t('调用')} ${num(mx.llm_calls)}</div>`;
+  return bars + contra + intentLine;
+}
+// 近 10 轮趋势: 墙钟柱状 + findings/token 标注(SVG, 自适应宽度)。
+function roundTrendChart(trend){
+  if(!trend.length) return `<div class="t-empty" style="padding:var(--sp-6)">${ic('chart')}<p>${t('暂无轮次数据')}</p></div>`;
+  const W=560, H=150, pad=28, bw=Math.min(40,(W-pad*2)/trend.length-8);
+  const maxDur = Math.max(...trend.map(p=>p.dur_ms),1);
+  const bars = trend.map((p,i)=>{
+    const x = pad + i*((W-pad*2)/trend.length) + 4;
+    const h = Math.max(3, p.dur_ms/maxDur*(H-46));
+    const y = H-24-h;
+    return `<g>
+      <rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="3" fill="var(--acc)" opacity="0.85">
+        <title>${t('第 {n} 轮',{n:p.round||i+1})}: ${fmtDur(p.dur_ms)} · ${p.findings} findings · ${(p.tokens/1000).toFixed(0)}k token</title>
+      </rect>
+      ${p.findings>0?`<text x="${x+bw/2}" y="${y-5}" text-anchor="middle" font-size="10" font-weight="700" fill="var(--crit)">${p.findings}</text>`:''}
+      <text x="${x+bw/2}" y="${H-8}" text-anchor="middle" font-size="9" fill="var(--tx-3)">${fmtDur(p.dur_ms)}</text>
+    </g>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img" aria-label="Round trend">
+    <line x1="${pad}" y1="${H-24}" x2="${W-pad}" y2="${H-24}" stroke="var(--bd)" stroke-width="1"/>
+    ${bars}
+  </svg>
+  <div class="dim" style="font-size:var(--fs-xs);margin-top:var(--sp-2)">${t('柱高 = 轮墙钟 · 柱顶红字 = 该轮发现数 · 悬停查看 token')}</div>`;
 }
 function donutChart(sev, total){
   const order=['critical','high','medium','low','info'];

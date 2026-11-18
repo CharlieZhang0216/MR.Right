@@ -14,8 +14,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,13 +64,32 @@ func main() {
 	// proxychains-ng 要求代理地址是数字 IP(首跳), 这里把 egress 别名解析后写入。
 	setupProxychains()
 
-	ok := 0
-	for _, intentID := range cfg.Intents {
-		if c.runIntent(intentID) {
-			ok++
-		}
+	// ★ 意图真并行(2026-11-18): 此前串行 for 循环让 workers=2 成为"假并行"——
+	// 轮墙钟=意图之和(实测 r1: 02:10:53→02:15:12→02:19:08)。改为每意图一个
+	// goroutine, 轮墙钟降为最慢意图。并发安全前提: c.http 本身并发安全;
+	// step/writeback 是独立 HTTP POST 无共享状态; 每意图 msgs/res 局部变量;
+	// execBash 工作目录按意图隔离(见下)。
+	// 并发上限默认=意图数(即 budget.workers), 可用 MRRIGHT_PARALLEL 显式压低。
+	parallel := atoiOr(os.Getenv("MRRIGHT_PARALLEL"), len(cfg.Intents))
+	if parallel < 1 {
+		parallel = 1
 	}
-	fmt.Printf("[runner] done: %d/%d intents completed\n", ok, len(cfg.Intents))
+	sem := make(chan struct{}, parallel)
+	var okCount atomic.Int64
+	var wg sync.WaitGroup
+	for _, intentID := range cfg.Intents {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if c.runIntent(id) {
+				okCount.Add(1)
+			}
+		}(intentID)
+	}
+	wg.Wait()
+	fmt.Printf("[runner] done: %d/%d intents completed (parallel=%d)\n", okCount.Load(), len(cfg.Intents), parallel)
 }
 
 func (c *Client) runIntent(intentID string) bool {
@@ -472,14 +494,68 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 	if claim.Mode == "deep" {
 		extra = deepMethodology
 	}
-	msgs := []map[string]string{
-		{"role": "user", "content": fmt.Sprintf(
-			"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s%s\n\nBegin. Respond with a JSON action.",
-			claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), maxTurn, claim.knownContext(), extra)},
-	}
+	initialMsg := fmt.Sprintf(
+		"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s%s\n\nBegin. Respond with a JSON action.",
+		claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), maxTurn, claim.knownContext(), extra)
+	msgs := []map[string]string{{"role": "user", "content": initialMsg}}
+	// ★ 滑动压缩存档: compDigest 是被压掉的早期回合的"事实清单";
+	// compCmds 保留被压回合的命令原文(证据断言常引用命令里的 URL/参数)。
+	// res.steps 始终保留全量真实输出 —— verifyFindings/salvage 的 ground truth 不受压缩影响。
+	var compDigest strings.Builder
+	var compCmds []string
+	compressedTurns := 0
 
 	for turn := 0; turn < maxTurn; turn++ {
-		text, err := c.llm(intentID, msgs)
+		// ★ 上下文滑动压缩(2026-11-18): prompt 随 turn 单调膨胀(实测 20771→25879,
+		// 占总 token 91%)。超过 keepRecent 个完整回合后, 把最早的回合压成事实清单,
+		// 只保留最近回合的全量观察。压缩阈值按预算自适应(小预算不触发)。
+		keepRecent := maxTurn - 4
+		if keepRecent > 6 {
+			keepRecent = 6
+		}
+		if keepRecent < 2 {
+			keepRecent = 2
+		}
+		// msgs 结构: [0]=initial, 之后每回合 assistant+user 成对追加
+		// (invalid action 回合也是 assistant+user 一对)。
+		// 当前 msgs 中的完整回合数 = turn - compressedTurns(已压掉的不在 msgs 里)。
+		if pairsInMsgs := turn - compressedTurns; pairsInMsgs > keepRecent {
+			pairsToCompress := pairsInMsgs - keepRecent
+			if len(msgs) >= 1+pairsToCompress*2 {
+				for p := 0; p < pairsToCompress; p++ {
+					aIdx, uIdx := 1+p*2, 2+p*2
+					if uIdx >= len(msgs) {
+						break
+					}
+					compDigest.WriteString(digestTurn(msgs[aIdx]["content"], msgs[uIdx]["content"]))
+					if cmd := cmdFromAssistant(msgs[aIdx]["content"]); cmd != "" {
+						compCmds = append(compCmds, cmd)
+					}
+				}
+				msgs = append([]map[string]string{msgs[0]}, msgs[1+pairsToCompress*2:]...)
+				compressedTurns += pairsToCompress
+				c.step(intentID, "system", map[string]any{
+					"msg": "context compressed", "turns_compressed": compressedTurns, "kept_recent": keepRecent,
+				})
+			}
+		}
+		// 组装发给 LLM 的消息: initial + 压缩存档(若有) + 近期全量回合
+		sendMsgs := msgs
+		if compDigest.Len() > 0 {
+			archive := "== COMPRESSED ARCHIVE of your earlier turns (full outputs were seen by you at the time; facts below are confirmed) ==\n" +
+				compDigest.String()
+			if len(compCmds) > 0 {
+				archive += "Commands you already ran (do NOT re-run identical ones):\n"
+				for _, cm := range dedup(compCmds) {
+					archive += "  $ " + clip(cm, 300) + "\n"
+				}
+			}
+			archive += "== END ARCHIVE — recent turns with full output follow ==\n"
+			sendMsgs = make([]map[string]string, 0, len(msgs)+1)
+			sendMsgs = append(sendMsgs, msgs[0], map[string]string{"role": "user", "content": archive})
+			sendMsgs = append(sendMsgs, msgs[1:]...)
+		}
+		text, err := c.llm(intentID, sendMsgs)
 		if err != nil {
 			c.step(intentID, "system", map[string]any{"msg": "llm error", "err": err.Error()})
 			res.Summary = "llm error: " + err.Error()
@@ -531,7 +607,7 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 	// 兜底仍失败则保留空手结局, 不伪造发现。
 	res.Summary = "turn budget exhausted"
 	c.step(intentID, "system", map[string]any{"msg": "turn budget exhausted"})
-	if salvage := c.salvageReport(intentID, msgs); salvage != nil {
+	if salvage := c.salvageReport(intentID, c.salvageMsgs(initialMsg, compDigest.String(), compCmds, msgs, res)); salvage != nil {
 		res.Summary = "turn budget exhausted (salvage report)"
 		res.Assets = append(res.Assets, salvage.Assets...)
 		res.Findings = append(res.Findings, salvage.Findings...)
@@ -541,6 +617,115 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 		})
 	}
 	return res
+}
+
+// ---------- 上下文滑动压缩(2026-11-18) ----------
+// 设计: prompt 只保留最近 keepRecent 个回合的全量观察; 更早回合压成
+// "命令 + 关键事实行"的存档。事实行用确定性规则抽取(HTTP 状态/JSON 值/
+// set-cookie/长 ID), 不额外调 LLM —— 零成本、零幻觉风险。
+// res.steps 始终全量保留, verifyFindings 与 salvage 的 ground truth 不受影响。
+
+// cmdFromAssistant: 从 assistant 的 JSON action 里取命令原文(存档用)。
+func cmdFromAssistant(assistantText string) string {
+	a := parseAction(assistantText)
+	if a.Action == "bash" {
+		return a.Command
+	}
+	return ""
+}
+
+// digestTurn: 把一个回合(assistant action + user observation)压成事实行。
+func digestTurn(assistantText, obsText string) string {
+	var sb strings.Builder
+	if cmd := cmdFromAssistant(assistantText); cmd != "" {
+		sb.WriteString("- ran: " + clip(strings.Join(strings.Fields(cmd), " "), 220) + "\n")
+	} else if a := parseAction(assistantText); a.Action == "report" {
+		sb.WriteString("- (report action)\n")
+	}
+	// 观察首行(exit=N / [BLOCKED])
+	if i := strings.Index(obsText, "\n"); i > 0 {
+		sb.WriteString("  " + obsText[:i] + "\n")
+	} else {
+		sb.WriteString("  " + clip(obsText, 120) + "\n")
+	}
+	for _, line := range factLines(obsText) {
+		sb.WriteString("  fact: " + line + "\n")
+	}
+	return sb.String()
+}
+
+// factLines: 从命令输出中抽取高信号事实行(确定性规则, 去重, 上限 12 行)。
+func factLines(out string) []string {
+	norm := normalizeForMatch(out)
+	var facts []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = clip(strings.TrimSpace(s), 160)
+		if s != "" && !seen[s] && len(facts) < 12 {
+			seen[s] = true
+			facts = append(facts, s)
+		}
+	}
+	// HTTP 状态行: "http/1.1 200 ok" / "< HTTP/2 403"
+	for _, m := range findAll(norm, `http/[\d.]+\s+[1-5]\d{2}[a-z ]{0,20}`) {
+		add(m)
+	}
+	// curl -w 常见格式与裸状态断言: "status=200" "-> 403"
+	for _, m := range findAll(norm, `(?:status|code)\s*[=:]\s*[1-5]\d{2}`) {
+		add(m)
+	}
+	// 认证物证: set-cookie / token
+	for _, m := range findAll(norm, `set-cookie:[^\n]{0,120}`) {
+		add(m)
+	}
+	for _, m := range findAll(norm, `(?:access_?token|refresh_?token|session_?(?:id|token))["']?\s*[:=]\s*["']?[a-z0-9._\-]{6,60}`) {
+		add(m)
+	}
+	// JSON 键值(短值, 高信号: role/price/total/balance/id 等)
+	for _, m := range findAllSub(norm, `"(role|is_admin|isadmin|price|total|amount|balance|points|status|state|id|order_id|coupon_id|user_id|email|username)"\s*:\s*("[^"]{1,80}"|[0-9.]{1,20}|true|false)`, 0) {
+		if len(m) > 0 {
+			add(m[0])
+		}
+	}
+	// 业务长 ID
+	for _, m := range findAll(norm, `[a-z]{2,5}[-_][a-z0-9]{8,}`) {
+		add(m)
+	}
+	// 错误/拒绝信号(防止 worker 忘记某端点已被拦)
+	for _, m := range findAll(norm, `(?:403 forbidden|401 unauthorized|429 too many|invalid (?:username|password|credentials)|already (?:claimed|used|exists)|rate.?limit)[a-z ]{0,30}`) {
+		add(m)
+	}
+	return facts
+}
+
+// salvageMsgs: 兜底 report 的消息重建 —— 压缩存档 + 全量真实步骤输出。
+// 压缩只影响循环中的 prompt; salvage 需要看到全部证据才能抢救发现,
+// 故这里从 res.steps 重建完整输出(每步截断 3000, 总量封顶 60KB)。
+func (c *Client) salvageMsgs(initialMsg, digest string, cmds []string, msgs []map[string]string, res *agentResult) []map[string]string {
+	var sb strings.Builder
+	if digest != "" {
+		sb.WriteString("== Compressed archive of earlier turns ==\n" + digest)
+	}
+	sb.WriteString("== FULL real outputs of every command you ran (ground truth for evidence) ==\n")
+	total := 0
+	for i, st := range res.steps {
+		seg := fmt.Sprintf("--- step %d (exit=%d) ---\n$ %s\n%s\n", i+1, st.ExitCode, clip(st.Cmd, 400), clip(st.Output, 3000))
+		if total+len(seg) > 60000 {
+			sb.WriteString("…[remaining steps omitted for length]\n")
+			break
+		}
+		sb.WriteString(seg)
+		total += len(seg)
+	}
+	out := []map[string]string{
+		{"role": "user", "content": initialMsg},
+		{"role": "user", "content": sb.String()},
+	}
+	// 保留最近 2 个回合的原始对话(思路连续性)
+	if len(msgs) > 5 {
+		out = append(out, msgs[len(msgs)-4:]...)
+	}
+	return out
 }
 
 // salvageReport: 预算耗尽后的最后一次 LLM 调用, 强制收口为 report。
@@ -587,6 +772,12 @@ func (c *Client) execGuarded(intentID, cmd string) (output string, exitCode int,
 func (c *Client) execBash(intentID, cmd string) (string, int) {
 	ctxCmd := exec.Command("bash", "-c", cmd)
 	ctxCmd.Env = os.Environ() // 继承 HTTP_PROXY 等
+	// ★ 并行隔离: 每意图独立工作目录, 防止并发 worker 的 cookie jar /
+	// 临时脚本(如 /tmp/cookies.txt, race.py)互相覆盖。目录名取意图 ID。
+	workDir := filepath.Join("/tmp/mrr-work", intentID)
+	if err := os.MkdirAll(workDir, 0755); err == nil {
+		ctxCmd.Dir = workDir
+	}
 	var buf bytes.Buffer
 	ctxCmd.Stdout = &buf
 	ctxCmd.Stderr = &buf

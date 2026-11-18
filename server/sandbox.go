@@ -46,6 +46,26 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 	// 防御: 同名容器先清理
 	_ = exec.Command("docker", "rm", "-f", name).Run()
 
+	// ★ 资源随并行意图数缩放(2026-11-18 真并行改造): runner 内每意图一个
+	// goroutine 并发跑 bash, 原 1.5 CPU / 256 pids 是单 worker 配额,
+	// 并行后竞态测试(python threading/xargs -P)会被 pids-limit 掐死。
+	n := len(intentIDs)
+	if n < 1 {
+		n = 1
+	}
+	cpus := 1.5 * float64(n)
+	if cpus > 4 {
+		cpus = 4
+	}
+	memGB := n
+	if memGB > 2 {
+		memGB = 2
+	}
+	pids := 256 * n
+	if pids > 1024 {
+		pids = 1024
+	}
+
 	s.mu.Lock()
 	s.sandboxes[taskID] = name
 	s.mu.Unlock()
@@ -54,8 +74,8 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		"run", "--rm", "--name", name,
 		"--network", network,
 		"--add-host", "host.docker.internal:host-gateway",
-		// 资源限制(架构版 §5.3): 防单沙箱拖垮宿主
-		"--memory", "1g", "--cpus", "1.5", "--pids-limit", "256",
+		// 资源限制(架构版 §5.3): 防单沙箱拖垮宿主; 配额随并行意图数缩放
+		"--memory", fmt.Sprintf("%dg", memGB), "--cpus", fmt.Sprintf("%.1f", cpus), "--pids-limit", fmt.Sprint(pids),
 		"-e", "MRRIGHT_SERVER="+serverAddr,
 		"-e", "MRRIGHT_INTERNAL_TOKEN="+s.cfg.InternalToken,
 		"-e", "MRRIGHT_TASK_ID="+taskID,
