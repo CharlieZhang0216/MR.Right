@@ -133,7 +133,7 @@ func (cr *claimResp) knownContext() string {
 	// 注: state 资产也走 KnownAssets, 无需单独判空。
 	var sb strings.Builder
 	sb.WriteString("\n\n== Prior knowledge from earlier rounds (reuse this, do NOT rediscover) ==\n")
-	var creds, endpoints, notes []string
+	var creds, endpoints, notes, gates, variants, entries []string
 	for _, a := range cr.KnownAssets {
 		line := a.Value
 		if a.Meta != "" {
@@ -146,6 +146,12 @@ func (cr *claimResp) knownContext() string {
 			endpoints = append(endpoints, a.Value)
 		case "note":
 			notes = append(notes, line)
+		case "gate":
+			gates = append(gates, line)
+		case "param-variant":
+			variants = append(variants, line)
+		case "entry":
+			entries = append(entries, a.Value)
 		}
 	}
 	if len(creds) > 0 {
@@ -187,6 +193,29 @@ func (cr *claimResp) knownContext() string {
 		sb.WriteString("Consumed business state (these one-shot operations ALREADY happened — do NOT re-test them with the same account/object; register a FRESH account or use a NEW object first):\n")
 		for _, s := range dedup(states) {
 			sb.WriteString("  - " + s + "\n")
+		}
+	}
+	// ★ 前置门槛回喂(ADR-013): 被业务前置挡住的端点。worker 应通过正常业务流
+	// 爬升前置(消费升级/状态推进/合法票证)后重试, 而不是把 403 当"安全"结论。
+	if len(gates) > 0 {
+		sb.WriteString("PRECONDITION GATES (these endpoints returned a business-precondition rejection — NOT verified safe. Satisfy the precondition through NORMAL flows first: complete purchases/transactions to reach the required tier/balance, drive the object lifecycle to the required state, or obtain the legitimately-issued ticket/token; THEN retry the blocked action. Do NOT report a negative result for a gated endpoint you never got past):\n")
+		for _, g := range dedup(gates) {
+			sb.WriteString("  - " + g + "\n")
+		}
+	}
+	// ★ 上下文参数变体回喂(ADR-013): 前端/流量观测到的开关。同端点不同变体
+	// 可能走不同校验分支 —— 敏感操作必须逐变体重放, 默认路径的结论不覆盖变体。
+	if len(variants) > 0 {
+		sb.WriteString("CONTEXT PARAMETER VARIANTS (observed switches in frontend code / real traffic. The SAME endpoint may validate DIFFERENTLY per variant — replay sensitive operations with EACH variant value, not just the default. A negative on the default path does NOT cover variants):\n")
+		for _, v := range dedup(variants) {
+			sb.WriteString("  - " + v + "\n")
+		}
+	}
+	// ★ 隐藏入口回喂(ADR-013): 可达但主 UI 零链接的页面/路由。
+	if len(entries) > 0 {
+		sb.WriteString("DISCOVERED ENTRIES (reachable pages/routes not linked from the main UI — fetch their HTML/JS, extract exposed credentials and API routes, and test that surface):\n")
+		for _, e := range dedup(entries) {
+			sb.WriteString("  - " + e + "\n")
 		}
 	}
 	if len(cr.FoundTitles) > 0 {
@@ -437,6 +466,13 @@ BUILT-IN TOOL — endpoint enumeration (use it during recon of web targets):
   --token/--cookie (obtain by logging in with known credentials) to get true existence signals.
   404=absent, 401/403=exists but needs auth, 302=likely auth redirect, 200=open, 405=wrong method (exists!).
 
+BUILT-IN TOOL — hidden-entry probing (use it during recon, alongside enum-endpoints):
+  entry-probe --base http://target:port [--cookie <c>] [--token <jwt>]
+  Probes a generic dictionary of admin/management/debug/doc PAGES (e.g. /admin, /admin.html, /console,
+  /manage, /swagger, /robots.txt) that the main UI never links to. A 2xx hit means a real surface exists —
+  FETCH its HTML/JS next and extract any exposed credentials and API routes. Admin/staff panels often
+  live at such unlinked entries and expose demo credentials in their login page.
+
 Each turn respond with ONLY a JSON object, one of:
 1) Run a command:  {"action":"bash","command":"<shell command>","thought":"<why>"}
 2) Report & finish: {"action":"report","summary":"<what you found>",
@@ -454,6 +490,8 @@ Rules:
 - If a probe returns 429/5xx or the output was truncated, the test DID NOT RUN. Do not draw conclusions from it — wait, then retry, or report it as inconclusive.
 - AS SOON as you have verified findings (or exhausted promising leads), call report IMMEDIATELY — do not keep exploring for perfection. A partial report with solid findings beats an empty report after budget exhaustion.
 - Record CONSUMED STATE as assets with kind="state" whenever a one-shot operation succeeds (coupon claimed, order placed, code used, approval granted, account registered): value="<account/object> <operation>", meta="<details>". Later workers reuse this to avoid re-testing dirty state.
+- ★ PRECONDITION CLIMBING (ADR-013): when a probe is rejected with a business precondition (tier/level required, insufficient points/balance, object not in required state, reservation needed, ticket/token required, eligibility/assessment needed), that endpoint is NOT verified safe — it is GATED. Do NOT report a negative result for it. Instead, satisfy the precondition through NORMAL business flows in THIS session: complete enough purchases/transactions to reach the required tier/balance; drive the object through its lifecycle (create->pay->ship->complete) to the required state; obtain the legitimately-issued ticket/token from the workspace/preview/prior response; complete the required assessment/binding. THEN retry the gated action and test the abuse. Record the climbed state as kind="state" assets so later workers reuse it. If the gate cannot be climbed within budget, report it as an inconclusive gate (info), NOT as "safe".
+- ★ CONTEXT PARAMETER VARIANTS (ADR-013): frontend code and real traffic may use query/body switches (e.g. ?scene=…, ?purpose=…, ?receipt=…, or body fields like scene/purpose). The SAME endpoint often takes DIFFERENT validation branches per variant value. When testing a sensitive operation (read detail, confirm, pay, upload, claim, update profile), replay it with EACH variant value observed in the frontend/traffic — a negative result on the default path does NOT cover variant paths. Extract these switches from the JS bundles you fetch and from the Prior knowledge section.
 - RACE / ONE-SHOT tests: before testing concurrency or idempotency, ensure FRESH preconditions — register a new account or create a new object. A 409/"already done" response on a CONSUMED object proves NOTHING about race safety; only parallel requests on a fresh object do.
 - NEGATIVE results ("not vulnerable", "race-safe", "hardened") require the SAME evidence standard as positive ones: quote the actual responses, and make sure you tested the exact bypass variant (e.g. allowed extension with mismatched content), not just the obviously-blocked variants. If any earlier attempt in this session SUCCEEDED, you must not report a negative conclusion for that endpoint.
 - Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.
@@ -473,10 +511,15 @@ This objective needs a chain of steps in ONE session. Work the chain in order:
 1. AUTHENTICATE first with known credentials (cookie jar AND Bearer token; note which the app actually honors).
 2. MAP the real attack surface with BOTH methods:
    a. fetch frontend pages/HTML/JS bundles and extract every form action, fetch()/axios URL and route;
+      ALSO extract every query/body context switch (scene=…, purpose=…, receipt=…, scene:'…' object keys) —
+      these select different validation branches on the same endpoint and must each be tested;
    b. run the built-in enum-endpoints tool WITH your token/cookie against known prefixes to discover
       HIDDEN endpoints the frontend never references (POST-only reset/schedule/management routes):
       enum-endpoints --base http://target --prefix /api --prefix /auth --token <jwt>
-   Merge both lists — hidden endpoints are where business-logic vulns live.
+   c. run entry-probe to find unlinked PAGES (admin/management/console panels):
+      entry-probe --base http://target --cookie <c>
+      For each 2xx hit, fetch its HTML/JS and extract exposed credentials + API routes.
+   Merge all lists — hidden endpoints AND unlinked admin pages are where business-logic vulns live.
 3. For each discovered endpoint: note the HTTP method + parameters, then test authorization boundaries — act as user A on resources belonging to user B; try adding/altering sensitive fields (role, status, owner ids, amounts) in update/create calls.
 4. VERIFY with a second account or a follow-up GET proving the state actually changed server-side. Evidence must show before/after.
 5. RACE conditions: use truly PARALLEL requests (python threading / xargs -P) on a FRESH account/object (register one if needed). Record consumed state as kind="state" assets. A 409 on an already-consumed object is NOT evidence of race safety.

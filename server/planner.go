@@ -171,7 +171,13 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string) {
 		// 起沙箱 runner 执行本轮意图。
 		// turn 预算按意图粒度由 runner 处理(claim 下发 mode, deep 翻倍),
 		// 沙箱环境变量保持基础值 —— 避免"轮级×意图级"双重翻倍。
-		if err := s.runSandbox(ctx, taskID, ids, b.MaxTurns); err != nil {
+		// ★ ADR-013: 基础 turn 下限 12(原 8/10 装不下"爬前置+利用"长链);
+		// 任务显式配置更高值时尊重配置。deep 意图在 runner 内再翻倍。
+		turns := b.MaxTurns
+		if turns < 12 {
+			turns = 12
+		}
+		if err := s.runSandbox(ctx, taskID, ids, turns); err != nil {
 			s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "sandbox round failed: " + err.Error()})
 			// 单轮失败不终止任务, 下一轮 planner 会看到失败状态
 			for _, id := range ids {
@@ -235,6 +241,9 @@ Rules:
 - Prefer 1-2 focused intents per round over many vague ones.
 - Do not repeat intents that already ran with the same objective+target (check history).
 - ★ COVERAGE: the situation may include a "Coverage frontier" listing attack-surface dimensions NOT yet explored. Prioritize intents that cover these gaps (authentication, write/tamper ops, privilege escalation, file access, info disclosure, injection, session security, business-logic, race-condition, payment-state, numeric-precision, upload-content, rate-limiting, state-machine) over re-testing what is already confirmed. Do NOT declare done while significant unexplored dimensions remain and budget (rounds) is left. Failed intents do NOT count as coverage — the situation lists them under "Attempted but FAILED"; retry those directions with a tighter approach.
+- ★ PRECONDITION GATES (ADR-013): a dimension marked BLOCKED means a business precondition (tier/balance/state/reservation/ticket/eligibility) stopped the probe — this is NOT proof of safety. You MUST dispatch a "precondition-climbing" intent that satisfies the gate through NORMAL business flows (e.g. complete enough purchases to reach the required tier; drive an object through its lifecycle to the required state; obtain the legitimately-issued ticket from the workspace/preview step), THEN re-tests the blocked surface. Prefer ONE deep intent that climbs the gate AND exploits in the same session. Never declare done while gates remain unsatisfied and budget is left.
+- ★ CONTEXT PARAMETER VARIANTS (ADR-013): the situation may list query/body switches observed in frontend code or traffic (e.g. scene=…, purpose=…, receipt=…). The SAME endpoint often takes DIFFERENT validation branches per variant. Dispatch intents that replay the sensitive operation with EACH observed variant value — a negative result on the default path does NOT cover variant paths. This is generic: apply to any listed parameter, not just known ones.
+- ★ DISCOVERED ENTRIES (ADR-013): pages/routes reachable but not linked from the main UI (admin panels, consoles). Fetch their HTML/JS, extract any exposed credentials and API routes, and test the staff/admin surface with them. Do this BEFORE declaring the admin surface unexplored.
 - ★ CONTRADICTED negatives: if the situation lists negative results contradicted by the egress traffic log, the claimed-safe endpoint may actually be vulnerable. Dispatch a re-test intent with FRESH preconditions (new account/object) before declaring done.
 - ★ EXECUTION DISCIPLINE: if the situation shows an EXECUTION DISCIPLINE ALERT (repeated budget exhaustion), write COMMAND-LEVEL objectives: spell out the exact one-bash-call curl/python sequence, cap request counts, forbid re-enumeration, demand immediate report on first verified result.
 - ★ MODE: set "mode":"deep" for objectives that inherently need a multi-step chain inside one worker run (e.g. login -> enumerate endpoints from frontend HTML/JS AND with the built-in enum-endpoints wordlist tool -> locate the feature -> tamper -> verify cross-account). Deep intents get a doubled turn budget; use at most ONE deep intent per round. Simple probes stay "normal".
@@ -385,6 +394,13 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 		sb.WriteString(cov)
 	}
 
+	// ★ 通用侦察信号(ADR-013): 前置门槛/上下文参数变体/隐藏入口。
+	// 全部从 egress 留痕确定性提取, 零靶机特化。门槛=未覆盖信号, 参数变体=
+	// 必测分支, 入口=待爬页面。这是组合业务缺陷探测的通用基础设施。
+	if recon := s.reconSituation(ctx, taskID); recon != "" {
+		sb.WriteString(recon)
+	}
+
 	// ★ 未遂方向(2026-11-18): 失败意图不再计入覆盖, 但也不能凭空消失 ——
 	// 显式告诉 planner "这些方向试过但没跑完", 引导换打法重试而非永久放弃。
 	if rows, err := s.pool.Query(ctx, `
@@ -502,7 +518,11 @@ func (s *Server) coverageGaps(ctx context.Context, taskID string) []string {
 // ★ 2026-11-18 修复: 语料只取 status='done' 的意图。此前 failed 意图的 objective
 // 也计入覆盖 —— 极限深测 r5-r9 连续 5 轮全灭的 "STORED XSS" 意图照样把 injection
 // 标成已覆盖, 导致扩展轮准入误判"覆盖闭合"提前收敛。尝试过 ≠ 覆盖到。
+// ★ ADR-013 三态覆盖: covered / blocked / unexplored。被前置门槛(gate)阻塞的
+// 维度即使关键词命中也不算 covered —— "被 403 挡住"≠"已验证安全"。blocked
+// 维度计入 gaps(带 BLOCKED 标记), 推动 planner 派补前置意图而非提前收敛。
 func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covered []string) {
+	blocked := s.blockedDimensions(ctx, taskID)
 	// 汇总该任务已完成意图目标 + 资产 value + 漏洞标题为一段可搜索语料
 	var corpus strings.Builder
 	if rows, err := s.pool.Query(ctx,
@@ -548,8 +568,10 @@ func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covere
 				break
 			}
 		}
-		if hit {
+		if hit && !blocked[a.Dim] {
 			covered = append(covered, a.Dim)
+		} else if blocked[a.Dim] {
+			gaps = append(gaps, a.Dim+" (BLOCKED by precondition gate — satisfy the gate through normal business flows, then re-test; NOT covered)")
 		} else {
 			gaps = append(gaps, a.Dim+" ("+a.Hint+")")
 		}

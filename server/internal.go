@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/charliezhang0216/mr.right/core/guard"
@@ -407,11 +409,13 @@ func (s *Server) internalTraffic(w http.ResponseWriter, r *http.Request) {
 		INSERT INTO traffic(task_id, host, method, url, status_code, denied, deny_reason, req_body, resp_body, duration_ms)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		taskID, req.Host, req.Method, req.URL, req.StatusCode, req.Denied, req.DenyReason,
-		truncBody(req.ReqBody), truncBody(req.RespBody), req.DurationMs); err != nil {
+		truncBody(req.ReqBody), truncRespBody(req.URL, req.RespBody), req.DurationMs); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	if taskID != "" {
+		// ★ 通用侦察信号提取(ADR-013): 门槛/参数变体/隐藏入口, 零靶机特化。
+		s.recordReconSignals(ctx, taskID, req.Method, req.URL, req.StatusCode, req.ReqBody, req.RespBody)
 		s.sseHub.publish(taskID)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -423,6 +427,24 @@ func truncBody(s string) string {
 		return s[:max] + "\n…[truncated]"
 	}
 	return s
+}
+
+// truncRespBody: 前端资源(JS/HTML/根页面)留痕放宽到 512KB —— 业务参数开关
+// 常位于 bundle 后半段, 通用 16KB 截断会让 ADR-013 侦察信号提取失明。
+// 与 egress respBodyLimit 同规则; 其余响应维持通用上限。
+func truncRespBody(rawURL, body string) string {
+	const max = 512 << 10
+	if u, err := url.Parse(rawURL); err == nil {
+		lower := strings.ToLower(u.Path)
+		if strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") ||
+			strings.HasSuffix(lower, ".html") || lower == "/" || lower == "/index.html" {
+			if len(body) > max {
+				return body[:max] + "\n…[truncated]"
+			}
+			return body
+		}
+	}
+	return truncBody(body)
 }
 
 // ---------- LLM 代理(保护密钥: runner 不持有 key) ----------

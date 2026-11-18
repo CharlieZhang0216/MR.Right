@@ -41,6 +41,9 @@ type config struct {
 	internalTok  string
 	cacheTTL     time.Duration
 	maxBodyStore int
+	// 前端资源(JS/HTML)留痕上限: 业务参数开关常位于 bundle 后半段,
+	// 16KB 截断会让侦察信号提取失明(ADR-013 回归实测发现)。
+	frontendBodyStore int
 }
 
 type rule struct {
@@ -93,6 +96,7 @@ func main() {
 	flag.StringVar(&cfg.relayTarget, "relay-target", envOr("MRRIGHT_RELAY_TARGET", "host.docker.internal:8790"), "relay upstream (control plane host:port)")
 	cfg.cacheTTL = 30 * time.Second
 	cfg.maxBodyStore = 16 << 10
+	cfg.frontendBodyStore = 512 << 10
 	flag.Parse()
 
 	p := &Proxy{cfg: cfg}
@@ -716,10 +720,24 @@ func (p *Proxy) reportTraffic(r *http.Request, host string, code int, denied boo
 		TaskID: p.taskForHost(host),
 		Host:   host, Method: r.Method, URL: r.URL.String(), StatusCode: code,
 		Denied: denied, DenyReason: ruleName,
-		ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.cfg.maxBodyStore),
+		ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.respBodyLimit(r.URL.Path)),
 		DurationMs: dur.Milliseconds(),
 	}
 	p.postReport(rep)
+}
+
+// respBodyLimit: 前端资源(JS/HTML/根页面)用更大留痕上限 —— 业务参数开关
+// (query 字面量/对象键值)常位于 bundle 后半段, 通用 16KB 截断会让
+// ADR-013 侦察信号提取失明。其余响应维持通用上限控制存储。
+func (p *Proxy) respBodyLimit(path string) int {
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") ||
+		strings.HasSuffix(lower, ".html") || lower == "/" || lower == "/index.html" {
+		if p.cfg.frontendBodyStore > p.cfg.maxBodyStore {
+			return p.cfg.frontendBodyStore
+		}
+	}
+	return p.cfg.maxBodyStore
 }
 
 func (p *Proxy) reportConnect(host string, denied bool, ruleName string) {

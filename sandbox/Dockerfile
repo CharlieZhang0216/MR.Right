@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/runner 
 
 FROM debian:stable-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl wget python3 netcat-openbsd dnsutils nmap iputils-ping jq \
+      ca-certificates curl wget python3 python3-requests python3-pip netcat-openbsd dnsutils nmap iputils-ping jq \
       proxychains4 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 runner
@@ -22,10 +22,12 @@ COPY --from=build /out/egress /usr/local/bin/egress
 # ★ Phase 3-A: 内置端点枚举工具 + 通用字典(发现前端零引用的隐蔽端点)
 COPY sandbox/tools/enum-endpoints.py /usr/local/bin/enum-endpoints
 COPY sandbox/tools/endpoints.txt /usr/local/share/mrright/endpoints.txt
+# ★ ADR-013: 隐藏入口探测工具(发现主 UI 零链接的 admin/管理/调试页面)
+COPY sandbox/tools/entry-probe.py /usr/local/bin/entry-probe
 # ★ 外网扫描: nmap 等不读 HTTP_PROXY 的工具经 proxychains 走 egress SOCKS5,
 #   纳入同一套 scope ACL 与留痕。配置由 runner 启动时按实际代理地址生成
 #   (/tmp/proxychains.conf, 经 PROXYCHAINS_CONF_FILE 暴露给子进程)。
-RUN chmod +x /usr/local/bin/enum-endpoints && head -1 /usr/local/bin/enum-endpoints | grep -q python3
+RUN chmod +x /usr/local/bin/enum-endpoints /usr/local/bin/entry-probe && head -1 /usr/local/bin/enum-endpoints | grep -q python3 && head -1 /usr/local/bin/entry-probe | grep -q python3
 USER runner
 WORKDIR /home/runner
 EXPOSE 8791

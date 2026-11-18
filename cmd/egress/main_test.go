@@ -231,3 +231,24 @@ func TestHandleSOCKS4_DeniedOutOfScope(t *testing.T) {
 	}
 	<-done
 }
+
+func TestRespBodyLimit_FrontendGetsLargerCap(t *testing.T) {
+	p := &Proxy{cfg: config{maxBodyStore: 16 << 10, frontendBodyStore: 512 << 10}}
+	for _, path := range []string{"/app.js", "/admin.js", "/bundle.mjs", "/index.html", "/", "/admin.html"} {
+		if got := p.respBodyLimit(path); got != 512<<10 {
+			t.Errorf("前端路径 %s 应放宽到 512KB, got %d", path, got)
+		}
+	}
+	for _, path := range []string{"/api/orders", "/api/me", "/styles.css", "/logo.png"} {
+		if got := p.respBodyLimit(path); got != 16<<10 {
+			t.Errorf("非前端路径 %s 应维持 16KB, got %d", path, got)
+		}
+	}
+}
+
+func TestRespBodyLimit_FallbackWhenUnset(t *testing.T) {
+	p := &Proxy{cfg: config{maxBodyStore: 16 << 10}} // frontendBodyStore 未配置
+	if got := p.respBodyLimit("/app.js"); got != 16<<10 {
+		t.Errorf("未配置时应回退通用上限, got %d", got)
+	}
+}
