@@ -108,6 +108,7 @@ func (cr *claimResp) knownContext() string {
 	if len(cr.KnownAssets) == 0 && len(cr.FoundTitles) == 0 {
 		return ""
 	}
+	// 注: state 资产也走 KnownAssets, 无需单独判空。
 	var sb strings.Builder
 	sb.WriteString("\n\n== Prior knowledge from earlier rounds (reuse this, do NOT rediscover) ==\n")
 	var creds, endpoints, notes []string
@@ -145,6 +146,25 @@ func (cr *claimResp) knownContext() string {
 		sb.WriteString("Notes:\n")
 		for _, n := range dedup(notes) {
 			sb.WriteString("  - " + n + "\n")
+		}
+	}
+	// ★ 已消耗业务状态回喂(2026-11-18 T-08 假阴性驱动): 一次性操作(领券/下单/
+	// 审批/验证码)的前置状态会被前轮 worker 消耗。后续 worker 拿脏状态重测
+	// 竞态/幂等会把 409 误读为"race-safe"。state 资产显式告知哪些状态已脏。
+	var states []string
+	for _, a := range cr.KnownAssets {
+		if a.Kind == "state" {
+			line := a.Value
+			if a.Meta != "" {
+				line += " (" + clip(a.Meta, 80) + ")"
+			}
+			states = append(states, line)
+		}
+	}
+	if len(states) > 0 {
+		sb.WriteString("Consumed business state (these one-shot operations ALREADY happened — do NOT re-test them with the same account/object; register a FRESH account or use a NEW object first):\n")
+		for _, s := range dedup(states) {
+			sb.WriteString("  - " + s + "\n")
 		}
 	}
 	if len(cr.FoundTitles) > 0 {
@@ -287,6 +307,12 @@ func findAllSub(s, pattern string, _ int) [][]string {
 //   - 键值对拆出"值"作为断言, 键名丢弃——LLM 常把 HTML <th>Email</th><td>v</td>
 //     改写成 Email=v, 键名是它加的标签;
 //   - 未加引号的值不允许含空格/逗号——防止贪婪吞噬跨句产生不可命中的长断言。
+//
+// ★ 2026-11-18 第三代假阴性修复(deepseek 复测 3 条 verified=f 驱动):
+//   - 箭头链式叙述 `send-code {...} -> forgot {...}` 先按 -> / → 拆段,
+//     每段独立抽断言 —— 整链作为一个子串永远匹配不上真实输出;
+//   - JSON 对象值提取: {"role":"admin"} 这类无空格键值对被旧正则的
+//     {3,} 键长门槛漏掉, 补充宽松 JSON 值通道(引号串 >=4 字符)。
 func extractEvidenceClaims(evidence string) []string {
 	e := normalizeForMatch(evidence)
 	if e == "" {
@@ -301,24 +327,44 @@ func extractEvidenceClaims(evidence string) []string {
 			claims = append(claims, s)
 		}
 	}
-	// 1) HTTP 状态码断言: 取捕获组(纯数字), 允许短断言
-	for _, m := range findAllSub(e, `(?:http/[\d.]+\s+|->\s*|status\s+|code\s+)?\b([1-5]\d{2})\b`, 1) {
-		if len(m) > 1 {
-			add(m[1], 3)
+	// 0) 箭头链拆段: 每段独立抽取, 避免跨段断言不可命中。
+	segments := arrowSplitRe.Split(e, -1)
+	if len(segments) == 0 {
+		segments = []string{e}
+	}
+	for _, seg := range segments {
+		// 1) HTTP 状态码断言: 取捕获组(纯数字), 允许短断言
+		for _, m := range findAllSub(seg, `(?:http/[\d.]+\s+|->\s*|status\s+|code\s+)?\b([1-5]\d{2})\b`, 1) {
+			if len(m) > 1 {
+				add(m[1], 3)
+			}
 		}
-	}
-	// 2) URL 路径: /api/xxx、/auth/login
-	for _, m := range findAll(e, `/[a-z0-9_][a-z0-9_./:{}-]{3,}`) {
-		add(m, 6)
-	}
-	// 3) 键值对: 只取"值"(引号串或无空格 token)。键名是 LLM 叙述标签, 不可靠。
-	for _, m := range findAllSub(e, `[a-z0-9_"]{3,}["']?\s*[:=]\s*("([^"]{4,})"|'([^']{4,})'|([a-z0-9_@.:/+\-]{4,}))`, 0) {
-		val := firstNonEmpty(m)
-		val = strings.Trim(val, "\"' ")
-		add(val, 4)
+		// 2) URL 路径: /api/xxx、/auth/login
+		for _, m := range findAll(seg, `/[a-z0-9_][a-z0-9_./:{}-]{3,}`) {
+			add(m, 6)
+		}
+		// 3) 键值对: 只取"值"(引号串或无空格 token)。键名是 LLM 叙述标签, 不可靠。
+		for _, m := range findAllSub(seg, `[a-z0-9_"]{3,}["']?\s*[:=]\s*("([^"]{4,})"|'([^']{4,})'|([a-z0-9_@.:/+\-]{4,}))`, 0) {
+			val := firstNonEmpty(m)
+			val = strings.Trim(val, "\"' ")
+			add(val, 4)
+		}
+		// 4) JSON 引号值宽松通道: "key":"value" 键长不限, 值 >=4 字符。
+		for _, m := range findAllSub(seg, `"[a-z0-9_]{1,40}"\s*:\s*"([^"]{4,120})"`, 1) {
+			if len(m) > 1 {
+				add(m[1], 4)
+			}
+		}
+		// 5) 长 ID token: ORD-/PAY_/uc_ 等业务对象标识(高特异性)。
+		for _, m := range findAll(seg, `[a-z]{2,5}[-_][a-z0-9]{8,}`) {
+			add(m, 10)
+		}
 	}
 	return claims
 }
+
+// arrowSplitRe: 链式叙述分隔符(ASCII 箭头/Unicode 箭头/分号)。
+var arrowSplitRe = regexp.MustCompile(`\s*(?:->|→|=>)\s*|;\s*`)
 
 // firstNonEmpty: 返回子匹配组里第一个非空者(跳过全匹配 m[0])。
 func firstNonEmpty(groups []string) string {
@@ -372,7 +418,7 @@ BUILT-IN TOOL — endpoint enumeration (use it during recon of web targets):
 Each turn respond with ONLY a JSON object, one of:
 1) Run a command:  {"action":"bash","command":"<shell command>","thought":"<why>"}
 2) Report & finish: {"action":"report","summary":"<what you found>",
-   "assets":[{"kind":"host|service|endpoint|credential|note","value":"<id>","meta":"<detail>"}],
+   "assets":[{"kind":"host|service|endpoint|credential|note|state","value":"<id>","meta":"<detail>"}],
    "findings":[{"title":"<vuln>","severity":"critical|high|medium|low|info","detail":"<explanation>","evidence":"<proof: command output/response snippet>"}]}
 
 Rules:
@@ -385,6 +431,9 @@ Rules:
 - NEVER infer success from the ABSENCE of an error. "No 'Invalid password' message" is NOT proof of login — the request may have been rate-limited (429), blocked (403), redirected, or truncated. Positive claims require POSITIVE artifacts: a Set-Cookie/session token, a redirect to an authenticated page, or authenticated-only content in the response body. If you only have "the error message was missing", report it as UNCONFIRMED (info severity) or re-test once more and observe the actual status code.
 - If a probe returns 429/5xx or the output was truncated, the test DID NOT RUN. Do not draw conclusions from it — wait, then retry, or report it as inconclusive.
 - AS SOON as you have verified findings (or exhausted promising leads), call report IMMEDIATELY — do not keep exploring for perfection. A partial report with solid findings beats an empty report after budget exhaustion.
+- Record CONSUMED STATE as assets with kind="state" whenever a one-shot operation succeeds (coupon claimed, order placed, code used, approval granted, account registered): value="<account/object> <operation>", meta="<details>". Later workers reuse this to avoid re-testing dirty state.
+- RACE / ONE-SHOT tests: before testing concurrency or idempotency, ensure FRESH preconditions — register a new account or create a new object. A 409/"already done" response on a CONSUMED object proves NOTHING about race safety; only parallel requests on a fresh object do.
+- NEGATIVE results ("not vulnerable", "race-safe", "hardened") require the SAME evidence standard as positive ones: quote the actual responses, and make sure you tested the exact bypass variant (e.g. allowed extension with mismatched content), not just the obviously-blocked variants. If any earlier attempt in this session SUCCEEDED, you must not report a negative conclusion for that endpoint.
 - Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.
 - Do not attempt to access anything outside the given target/scope. Out-of-scope requests are
   blocked at the network layer and logged. HTTP tools (curl/wget/python requests) go through the
@@ -408,6 +457,7 @@ This objective needs a chain of steps in ONE session. Work the chain in order:
    Merge both lists — hidden endpoints are where business-logic vulns live.
 3. For each discovered endpoint: note the HTTP method + parameters, then test authorization boundaries — act as user A on resources belonging to user B; try adding/altering sensitive fields (role, status, owner ids, amounts) in update/create calls.
 4. VERIFY with a second account or a follow-up GET proving the state actually changed server-side. Evidence must show before/after.
+5. RACE conditions: use truly PARALLEL requests (python threading / xargs -P) on a FRESH account/object (register one if needed). Record consumed state as kind="state" assets. A 409 on an already-consumed object is NOT evidence of race safety.
 Keep every step's output — your report's evidence is cross-checked against real outputs.`
 
 func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
@@ -475,9 +525,40 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 			msgs = append(msgs, map[string]string{"role": "user", "content": "Invalid action. Respond with {\"action\":\"bash\",...} or {\"action\":\"report\",...}."})
 		}
 	}
+	// ★ 预算耗尽兜底 report(2026-11-18 极限深测驱动): 三轮实测 ~70 个意图耗死,
+	// 其中多条已复现漏洞的证据躺在 steps 里没进 findings(如价格篡改 total=1)。
+	// 耗尽时追加一次强制 LLM 调用, 只允许 report —— 把已验证的东西抢救出来。
+	// 兜底仍失败则保留空手结局, 不伪造发现。
 	res.Summary = "turn budget exhausted"
 	c.step(intentID, "system", map[string]any{"msg": "turn budget exhausted"})
+	if salvage := c.salvageReport(intentID, msgs); salvage != nil {
+		res.Summary = "turn budget exhausted (salvage report)"
+		res.Assets = append(res.Assets, salvage.Assets...)
+		res.Findings = append(res.Findings, salvage.Findings...)
+		res.verifyFindings()
+		c.step(intentID, "system", map[string]any{
+			"msg": "salvage report after budget exhaustion", "findings": len(salvage.Findings),
+		})
+	}
 	return res
+}
+
+// salvageReport: 预算耗尽后的最后一次 LLM 调用, 强制收口为 report。
+// 不做任何工具执行 —— 只从已有对话(含全部真实输出)里提取已验证发现。
+func (c *Client) salvageReport(intentID string, msgs []map[string]string) *agentResult {
+	final := append(msgs, map[string]string{"role": "user", "content": "[SYSTEM] Turn budget is EXHAUSTED. No more tool calls are possible. " +
+		"Respond NOW with {\"action\":\"report\",...} containing EVERY finding you already verified with real output in this session " +
+		"(quote the actual response bodies as evidence), plus useful assets (credentials/endpoints/state). " +
+		"If nothing was verified, report an empty findings list with a summary of what was attempted. Do NOT respond with bash."})
+	text, err := c.llmWithTokens(intentID, final, 3000)
+	if err != nil {
+		return nil
+	}
+	action := parseAction(text)
+	if action.Action != "report" {
+		return nil
+	}
+	return &agentResult{Summary: action.Summary, Assets: action.Assets, Findings: action.Findings}
 }
 
 // execGuarded: precheck(guard) → deny直接拦 / approve走审批长轮询 / allow直接执行。
@@ -621,11 +702,17 @@ func (c *Client) finish(intentID string, res *agentResult) {
 }
 
 func (c *Client) llm(intentID string, msgs []map[string]string) (string, error) {
+	return c.llmWithTokens(intentID, msgs, 1200)
+}
+
+// llmWithTokens: 可指定输出预算。兜底 report 需要更大预算 —— 长思考模型
+// (qwen4-max)的 reasoning 会占用输出额度, 1200 曾把 salvage JSON 截断。
+func (c *Client) llmWithTokens(intentID string, msgs []map[string]string, maxTokens int) (string, error) {
 	llmMsgs := make([]map[string]string, len(msgs))
 	copy(llmMsgs, msgs)
 	rb, code, err := c.post("/api/internal/llm", map[string]any{
 		"task_id": c.cfg.TaskID, "role": "worker",
-		"system": workerSystem, "messages": llmMsgs, "max_tokens": 1200,
+		"system": workerSystem, "messages": llmMsgs, "max_tokens": maxTokens,
 	})
 	if err != nil {
 		return "", err

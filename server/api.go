@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -47,9 +48,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Goal   string   `json:"goal"`
 		Scope  []string `json:"scope"`
 		Budget struct {
-			MaxRounds int `json:"max_rounds"`
-			Workers   int `json:"workers"`
-			MaxTurns  int `json:"max_turns"`
+			MaxRounds    int `json:"max_rounds"`
+			Workers      int `json:"workers"`
+			MaxTurns     int `json:"max_turns"`
+			ExtendRounds int `json:"extend_rounds"` // ADR-010 动态扩展轮(0=默认2, 负数=禁用)
 		} `json:"budget"`
 		Start         bool   `json:"start"`
 		Acknowledged  bool   `json:"acknowledged"`  // 外部目标授权断言(必勾)
@@ -221,7 +223,7 @@ func (s *Server) taskAssets(w http.ResponseWriter, r *http.Request) {
 func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, created_at
+		`SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, created_at
 		 FROM findings WHERE task_id=$1 ORDER BY created_at`, id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -230,17 +232,18 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var fid, intentID, title, sev, detail, ev, status string
-		var verified bool
+		var fid, intentID, title, sev, detail, ev, status, cnote string
+		var verified, contradicted bool
 		var corroborated *bool
 		var ts time.Time
-		if err := rows.Scan(&fid, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &ts); err != nil {
+		if err := rows.Scan(&fid, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &contradicted, &cnote, &ts); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
 			"id": fid, "intent_id": intentID, "title": title, "severity": sev,
 			"detail": detail, "evidence": ev, "status": status,
-			"verified": verified, "corroborated": corroborated, "created_at": ts,
+			"verified": verified, "corroborated": corroborated,
+			"contradicted": contradicted, "contradiction_note": cnote, "created_at": ts,
 		})
 	}
 	writeJSON(w, 200, out)
@@ -288,9 +291,27 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 // ---------- approvals ----------
 
 func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.pool.Query(r.Context(), `
+	// ★ 过滤参数(2026-11-18): ?status=pending&task_id=xxx —— 此前无过滤,
+	// 守护脚本/前端全量拉再筛, 长任务里 LIMIT 200 还会截断 pending 项。
+	q := r.URL.Query()
+	where := "WHERE 1=1"
+	var args []any
+	if st := q.Get("status"); st != "" {
+		args = append(args, st)
+		where += fmt.Sprintf(" AND status=$%d", len(args))
+	}
+	if tid := q.Get("task_id"); tid != "" {
+		args = append(args, tid)
+		where += fmt.Sprintf(" AND task_id=$%d", len(args))
+	}
+	limit := 200
+	if l := atoi64(q.Get("limit")); l > 0 && l <= 1000 {
+		limit = int(l)
+	}
+	args = append(args, limit)
+	rows, err := s.pool.Query(r.Context(), fmt.Sprintf(`
 		SELECT id, task_id, intent_id, tool, command, rule_name, status, coalesce(decided_by,''), created_at, decided_at
-		FROM approvals ORDER BY created_at DESC LIMIT 200`)
+		FROM approvals %s ORDER BY created_at DESC LIMIT $%d`, where, len(args)), args...)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

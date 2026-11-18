@@ -205,6 +205,12 @@ ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal
 -- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;
 
+-- ============ 迁移: negative result 流量反证 (2026-11-18 极限深测驱动) ============
+-- 证伪结论("race-safe"/"hardened")与 positive finding 一样需要独立审计:
+-- 同端点存在成功违例流量时标 CONTRADICTED, 提示人工/planner 重测。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS contradicted     boolean NOT NULL DEFAULT false;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS contradiction_note text    NOT NULL DEFAULT '';
+
 -- ============ 外网目标扫描迁移(幂等) ============
 -- 授权断言留痕: scope 含外部目标(公网 IP/域名)时, 建任务必须携带授权确认。
 -- acknowledged_at = 用户勾选「我持有书面授权」的时间; authz_note = 授权说明(可选)。

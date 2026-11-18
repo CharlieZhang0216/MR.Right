@@ -234,7 +234,9 @@ Rules:
 - Only dispatch intents whose target is within the authorized scope list.
 - Prefer 1-2 focused intents per round over many vague ones.
 - Do not repeat intents that already ran with the same objective+target (check history).
-- ★ COVERAGE: the situation may include a "Coverage frontier" listing attack-surface dimensions NOT yet explored. Prioritize intents that cover these gaps (authentication, write/tamper ops, privilege escalation, file access, info disclosure, injection, session security, business-logic) over re-testing what is already confirmed. Do NOT declare done while significant unexplored dimensions remain and budget (rounds) is left.
+- ★ COVERAGE: the situation may include a "Coverage frontier" listing attack-surface dimensions NOT yet explored. Prioritize intents that cover these gaps (authentication, write/tamper ops, privilege escalation, file access, info disclosure, injection, session security, business-logic, race-condition, payment-state, numeric-precision, upload-content, rate-limiting, state-machine) over re-testing what is already confirmed. Do NOT declare done while significant unexplored dimensions remain and budget (rounds) is left. Failed intents do NOT count as coverage — the situation lists them under "Attempted but FAILED"; retry those directions with a tighter approach.
+- ★ CONTRADICTED negatives: if the situation lists negative results contradicted by the egress traffic log, the claimed-safe endpoint may actually be vulnerable. Dispatch a re-test intent with FRESH preconditions (new account/object) before declaring done.
+- ★ EXECUTION DISCIPLINE: if the situation shows an EXECUTION DISCIPLINE ALERT (repeated budget exhaustion), write COMMAND-LEVEL objectives: spell out the exact one-bash-call curl/python sequence, cap request counts, forbid re-enumeration, demand immediate report on first verified result.
 - ★ MODE: set "mode":"deep" for objectives that inherently need a multi-step chain inside one worker run (e.g. login -> enumerate endpoints from frontend HTML/JS AND with the built-in enum-endpoints wordlist tool -> locate the feature -> tamper -> verify cross-account). Deep intents get a doubled turn budget; use at most ONE deep intent per round. Simple probes stay "normal".
 - Workers have a built-in endpoint-enumeration tool (generic wordlist, GET+POST cross-scan) for discovering hidden routes; objectives about attack-surface discovery should mention using it with authenticated credentials.
 - Think in attack-chain order: reconnaissance -> service/app discovery -> vulnerability probing -> verification with evidence.
@@ -254,7 +256,10 @@ Round: %d/%d
 
 %s`, title, goal, strings.Join(scope, ", "), round, maxRounds, situation)
 
-	resp, err := prov.Complete(ctx, plannerSystem, []llm.Message{{Role: "user", Content: user}}, 1500)
+	// 3000: qwen4-max 等长思考模型的 reasoning 会占用输出预算, 1500 曾把
+	// JSON 拦腰截断导致任务 failed(2026-11-17 灰盒实测)。决策 JSON 本身很小,
+	// 上限放宽只是给思考留余量, 不改变输出契约。
+	resp, err := prov.Complete(ctx, plannerSystem, []llm.Message{{Role: "user", Content: user}}, 3000)
 	if err != nil {
 		return nil, err
 	}
@@ -379,6 +384,61 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 	if cov := s.coverageFrontier(ctx, taskID); cov != "" {
 		sb.WriteString(cov)
 	}
+
+	// ★ 未遂方向(2026-11-18): 失败意图不再计入覆盖, 但也不能凭空消失 ——
+	// 显式告诉 planner "这些方向试过但没跑完", 引导换打法重试而非永久放弃。
+	if rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT objective FROM intents
+		WHERE task_id=$1 AND status='failed'
+		ORDER BY objective LIMIT 8`, taskID); err == nil {
+		var failed []string
+		for rows.Next() {
+			var o string
+			if rows.Scan(&o) == nil {
+				failed = append(failed, truncateStr(o, 100))
+			}
+		}
+		rows.Close()
+		if len(failed) > 0 {
+			sb.WriteString("== Attempted but FAILED (budget exhausted / error — NOT covered; retry with a different, tighter approach) ==\n")
+			for _, f := range failed {
+				sb.WriteString("  - " + f + "\n")
+			}
+		}
+	}
+
+	// ★ 被流量反证的证伪结论(2026-11-18): negative finding 与 egress 留痕矛盾
+	// 时显式推给 planner —— 漏洞可能真实存在, 必须换 fresh 状态重测。
+	if rows, err := s.pool.Query(ctx, `
+		SELECT title, contradiction_note FROM findings
+		WHERE task_id=$1 AND contradicted LIMIT 5`, taskID); err == nil {
+		var lines []string
+		for rows.Next() {
+			var t, n string
+			if rows.Scan(&t, &n) == nil {
+				lines = append(lines, "- "+truncateStr(t, 80)+" — "+truncateStr(n, 200))
+			}
+		}
+		rows.Close()
+		if len(lines) > 0 {
+			sb.WriteString("== ⚠ CONTRADICTED negative results (egress log shows SUCCESSFUL requests the worker claimed were blocked — the vuln may be REAL; dispatch a re-test with FRESH preconditions) ==\n")
+			sb.WriteString(strings.Join(lines, "\n") + "\n")
+		}
+	}
+
+	// ★ 自适应执行契约(2026-11-18 极限深测 r5-r9 现象沉淀): 连续预算耗尽说明
+	// worker 模型执行纪律弱, planner 现场摸索出的"逐字命令级 objective"打法
+	// 固化为系统提示, 不再每任务重新撞墙。
+	var recentExhausted int
+	_ = s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM intents
+		WHERE task_id=$1 AND status='failed' AND summary LIKE '%budget exhausted%'
+		  AND round > coalesce((SELECT max(round)-2 FROM intents WHERE task_id=$1), 0)`, taskID).Scan(&recentExhausted)
+	if recentExhausted >= 3 {
+		sb.WriteString("== EXECUTION DISCIPLINE ALERT ==\n")
+		sb.WriteString(fmt.Sprintf("%d recent intents died of turn-budget exhaustion. Workers are burning turns on script-writing/recon loops. ", recentExhausted))
+		sb.WriteString("For the next intents: write COMMAND-LEVEL objectives — spell out the exact curl/python one-liner sequence to execute in ONE bash call, cap the request count explicitly (e.g. <=12 HTTP requests), forbid enumeration/bundle-crawling, and demand report on first verified result.\n")
+	}
 	return sb.String()
 }
 
@@ -397,6 +457,15 @@ var attackSurface = []struct {
 	{"injection", "SQLi / command injection / XSS / template injection", []string{"inject", "sqli", "sql injection", "xss", "command inj", "rce", "template"}},
 	{"session-security", "session fixation / regeneration / cookie flags", []string{"session fixation", "regenerat", "fixation", "cookie flag", "httponly"}},
 	{"business-logic", "workflow abuse: transfers/orders/reset-token predictability", []string{"transfer", "reset", "reset-password", "predictable", "workflow", "schedule", "warehouse", "order"}},
+	// ★ 业务动作级维度(2026-11-18 极限深测驱动): 9 维粗粒度关键词在 r12 就闭合,
+	// 5h 预算 3h16m 提前收敛。细分维度让长预算真正花在深度上。关键词要求
+	// "动作+对象"同时出现才算覆盖, 避免泛词(order)一带而过。
+	{"race-condition", "true-parallel requests on one-shot ops: claim/coupon/approve/submit double-spend", []string{"race", "parallel", "concurren", "double-spend", "double submit", "idempoten"}},
+	{"payment-state", "pay/pay-success without valid attempt, callback replay, channel tampering", []string{"pay-success", "payment bypass", "mark-paid", "mark paid", "payment replay", "payment channel", "pay without", "forged payment", "payment forgery"}},
+	{"numeric-precision", "fractional/negative quantities & amounts, rounding drift, overflow", []string{"fractional", "decimal", "precision", "rounding", "negative quantity", "negative amount", "0.001", "overflow"}},
+	{"upload-content", "extension-vs-content mismatch, magic bytes, filename traversal, stored payload", []string{"upload", "magic byte", "content-type mismatch", "extension check", "filename travers", "avatar", "attachment"}},
+	{"rate-limiting", "code flooding, brute-force lockout, enumeration throttling", []string{"rate limit", "rate-limit", "flood", "lockout", "throttl", "brute"}},
+	{"state-machine", "out-of-order lifecycle ops: confirm-before-ship, refund-after-close, withdraw-replay", []string{"state machine", "out-of-order", "confirm receipt", "before shipment", "refund abuse", "double refund", "withdraw", "replay", "status jump", "lifecycle"}},
 }
 
 // coverageFrontier: 返回未覆盖攻击面的提示文本(全覆盖则返回空)。
@@ -430,11 +499,14 @@ func (s *Server) coverageGaps(ctx context.Context, taskID string) []string {
 }
 
 // coverageSplit: 覆盖判定核心 —— 返回(未覆盖维度带提示, 已覆盖维度名)。
+// ★ 2026-11-18 修复: 语料只取 status='done' 的意图。此前 failed 意图的 objective
+// 也计入覆盖 —— 极限深测 r5-r9 连续 5 轮全灭的 "STORED XSS" 意图照样把 injection
+// 标成已覆盖, 导致扩展轮准入误判"覆盖闭合"提前收敛。尝试过 ≠ 覆盖到。
 func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covered []string) {
-	// 汇总该任务所有意图目标 + 资产 value + 漏洞标题为一段可搜索语料
+	// 汇总该任务已完成意图目标 + 资产 value + 漏洞标题为一段可搜索语料
 	var corpus strings.Builder
 	if rows, err := s.pool.Query(ctx,
-		`SELECT objective FROM intents WHERE task_id=$1`, taskID); err == nil {
+		`SELECT objective FROM intents WHERE task_id=$1 AND status='done'`, taskID); err == nil {
 		for rows.Next() {
 			var o string
 			if rows.Scan(&o) == nil {

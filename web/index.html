@@ -712,6 +712,7 @@ function sevBadge(s){ const k=String(s||'info').toLowerCase(); return `<span cla
 function stBadge(s){ const k=String(s||'created'); return `<span class="bdg ${ST_CLASS[k]||'b-plain'} ${k==='running'?'pulse':''}"><span class="dot"></span>${stLabel(k)}</span>`; }
 function trustBadge(f){
   const corr = f.corroborated;
+  if(f.contradicted) return `<span class="bdg b-err" title="${esc(t('证伪结论与流量留痕矛盾 — 漏洞可能真实存在，建议重测'))}">${ic('alert','ic ic-sm')}${t('与流量矛盾')}</span>`;
   if(corr===true) return `<span class="bdg b-ok" title="${esc(t('控制面 egress 流量留痕证实相关请求真实发生'))}">${ic('shield','ic ic-sm')}${t('已佐证')}</span>`;
   if(f.verified)  return `<span class="bdg b-acc" title="${esc(t('证据声称与实际命令输出交叉命中'))}">${ic('check','ic ic-sm')}${t('执行器验证')}</span>`;
   if(corr===false) return `<span class="bdg b-err" title="${esc(t('声称的请求未在流量留痕中出现 — 疑似幻觉'))}">${ic('alert','ic ic-sm')}${t('流量不符')}</span>`;
@@ -1579,6 +1580,10 @@ function renderFindingDrawer(f, meta){
             <span class="dim">${f.corroborated===true?t('egress 留痕证实相关请求真实发生')
               :f.corroborated===false?t('声称的请求未在流量留痕中出现 — 疑似幻觉，请人工复核')
               :t('未判定（info/low 级不做强校验）')}</span></div>
+          ${f.contradicted?`<div class="row" style="gap:var(--sp-2)">
+            <span class="bdg b-err">${ic('alert','ic ic-sm')}${t('与流量矛盾')}</span>
+            <span class="dim">${t('证伪结论与 egress 留痕矛盾 — 漏洞可能真实存在，建议重测')}</span></div>
+            ${f.contradiction_note?`<pre style="background:var(--bg);border:1px solid var(--bd);border-radius:var(--r-md);padding:var(--sp-2);font-family:var(--mono);font-size:11px;white-space:pre-wrap;word-break:break-all">${esc(f.contradiction_note)}</pre>`:''}`:''}
         </div>
         ${f.intent_id?`<div class="sec-t">${t('来源')}</div><p class="dim mono">${t('意图')} ${esc(f.intent_id)}</p>`:''}
       </div>

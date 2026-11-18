@@ -24,16 +24,18 @@ import (
 // ---------- 数据模型 ----------
 
 type reportFinding struct {
-	ID           string
-	Title        string
-	Severity     string
-	Detail       string
-	Evidence     string
-	Status       string
-	Verified     bool
-	Corroborated *bool
-	CreatedAt    time.Time
-	IntentID     string
+	ID                string
+	Title             string
+	Severity          string
+	Detail            string
+	Evidence          string
+	Status            string
+	Verified          bool
+	Corroborated      *bool
+	Contradicted      bool
+	ContradictionNote string
+	CreatedAt         time.Time
+	IntentID          string
 }
 
 type reportAsset struct {
@@ -103,6 +105,7 @@ type reportLabels struct {
 	ColNo, ColSeverity, ColTitle, ColEvidence, ColStatus                 string
 	TrustCorroborated, TrustExecutor, TrustUnverified                    string
 	TrustCorroboratedLong, TrustExecutorLong, TrustUnverifiedLong        string
+	TrustContradicted, TrustContradictedLong                             string
 	Description, Evidence, Remediation, DiscoveredAt                     string
 	KindHost, KindEndpoint, KindCredential, KindService, KindNote        string
 	MethodPlan, MethodExec, MethodEgress, MethodHuman, MethodEvidence    string
@@ -130,6 +133,7 @@ var labelsZH = reportLabels{
 	TrustCorroborated: "已佐证", TrustExecutor: "执行器验证", TrustUnverified: "未验证",
 	TrustCorroboratedLong: "控制面流量已佐证", TrustExecutorLong: "执行器已验证",
 	TrustUnverifiedLong: "未验证（建议人工复核）",
+	TrustContradicted: "与流量矛盾", TrustContradictedLong: "证伪结论与流量留痕矛盾（建议重测）",
 	Description:         "描述", Evidence: "可复现证据", Remediation: "修复建议", DiscoveredAt: "发现时间",
 	KindHost: "主机", KindEndpoint: "端点", KindCredential: "凭据", KindService: "服务", KindNote: "备注",
 	MethodPlan: "规划", MethodExec: "执行", MethodEgress: "出网管控", MethodHuman: "人在环路",
@@ -170,6 +174,7 @@ var labelsEN = reportLabels{
 	TrustCorroborated: "Corroborated", TrustExecutor: "Executor-verified", TrustUnverified: "Unverified",
 	TrustCorroboratedLong: "Corroborated by control-plane traffic", TrustExecutorLong: "Verified by executor",
 	TrustUnverifiedLong: "Unverified (manual review recommended)",
+	TrustContradicted: "Contradicted", TrustContradictedLong: "Negative claim contradicted by traffic log (re-test recommended)",
 	Description:         "Description", Evidence: "Reproducible evidence", Remediation: "Remediation", DiscoveredAt: "Discovered",
 	KindHost: "Hosts", KindEndpoint: "Endpoints", KindCredential: "Credentials", KindService: "Services", KindNote: "Notes",
 	MethodPlan: "Planning", MethodExec: "Execution", MethodEgress: "Egress control", MethodHuman: "Human-in-the-loop",
@@ -221,12 +226,12 @@ func (s *Server) buildReport(ctx context.Context, taskID string) (*reportData, e
 	_ = json.Unmarshal(scopeB, &rd.Scope)
 
 	if rows, err := s.pool.Query(ctx, `
-		SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, created_at
+		SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, created_at
 		FROM findings WHERE task_id=$1 ORDER BY created_at`, taskID); err == nil {
 		for rows.Next() {
 			var f reportFinding
 			if rows.Scan(&f.ID, &f.IntentID, &f.Title, &f.Severity, &f.Detail, &f.Evidence,
-				&f.Status, &f.Verified, &f.Corroborated, &f.CreatedAt) == nil {
+				&f.Status, &f.Verified, &f.Corroborated, &f.Contradicted, &f.ContradictionNote, &f.CreatedAt) == nil {
 				rd.Findings = append(rd.Findings, f)
 				rd.SevCount[strings.ToLower(f.Severity)]++
 			}
@@ -359,7 +364,11 @@ func sanitizeFilename(s string) string {
 
 // ---------- 共享小工具 ----------
 
-func trustKey(f reportFinding) string { // corroborated | executor | unverified
+func trustKey(f reportFinding) string { // contradicted | corroborated | executor | unverified
+	// ★ 反证优先: 与流量留痕矛盾的证伪结论, 无论自检/佐证状态如何都显式标红。
+	if f.Contradicted {
+		return "contradicted"
+	}
 	if f.Corroborated != nil && *f.Corroborated {
 		return "corroborated"
 	}
@@ -370,6 +379,8 @@ func trustKey(f reportFinding) string { // corroborated | executor | unverified
 }
 func trustShort(f reportFinding, L reportLabels) string {
 	switch trustKey(f) {
+	case "contradicted":
+		return L.TrustContradicted
 	case "corroborated":
 		return L.TrustCorroborated
 	case "executor":
@@ -380,6 +391,8 @@ func trustShort(f reportFinding, L reportLabels) string {
 }
 func trustLong(f reportFinding, L reportLabels) string {
 	switch trustKey(f) {
+	case "contradicted":
+		return L.TrustContradictedLong
 	case "corroborated":
 		return L.TrustCorroboratedLong
 	case "executor":
@@ -742,6 +755,7 @@ td{padding:8px 10px;border:1px solid var(--bd);vertical-align:top}
 .trust{font-size:11.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--bd);color:var(--mut);white-space:nowrap}
 .trust.ok{color:#1a7f37;border-color:#1a7f37}
 .trust.warn{color:var(--crit);border-color:var(--crit)}
+.trust.err{color:#b91c1c;border-color:#b91c1c;font-weight:600}
 pre{background:var(--soft);border:1px solid var(--bd);border-radius:6px;padding:12px;
 font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre-wrap;
 word-break:break-all;max-height:340px;overflow:auto;margin:8px 0}
@@ -865,7 +879,10 @@ font-size:13px;cursor:pointer}
 			e(L.ColNo), e(L.ColSeverity), e(L.ColTitle), e(L.ColEvidence), e(L.ColStatus))
 		for i, f := range rd.Findings {
 			cls, label := "trust warn", L.TrustUnverified
-			if trustKey(f) != "unverified" {
+			switch trustKey(f) {
+			case "contradicted":
+				cls, label = "trust err", trustShort(f, L)
+			case "corroborated", "executor":
 				cls, label = "trust ok", trustShort(f, L)
 			}
 			w(`<tr><td>%d</td><td><span class="badge b-%s">%s</span></td><td>%s</td><td><span class="%s">%s</span></td><td>%s</td></tr>`,
@@ -878,7 +895,10 @@ font-size:13px;cursor:pointer}
 	w(`<h2>3. %s</h2>`, e(L.SecFindingsDetail))
 	for i, f := range rd.Findings {
 		cls, label := "trust warn", L.TrustUnverifiedLong
-		if trustKey(f) != "unverified" {
+		switch trustKey(f) {
+		case "contradicted":
+			cls, label = "trust err", trustLong(f, L)
+		case "corroborated", "executor":
 			cls, label = "trust ok", trustLong(f, L)
 		}
 		w(`<div class="finding">
@@ -888,6 +908,9 @@ font-size:13px;cursor:pointer}
 			e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), i+1, e(f.Title), cls, e(label),
 			e(L.ColStatus), e(statusLabel(f.Status, L)), e(L.DiscoveredAt), f.CreatedAt.Format("2006-01-02 15:04:05"),
 			e(L.Description), nl2br(e(f.Detail)))
+		if f.Contradicted && f.ContradictionNote != "" {
+			w(`<p class="sub" style="color:#b91c1c"><b>⚠ %s</b>: %s</p>`, e(L.TrustContradicted), e(clipStr(f.ContradictionNote, 800)))
+		}
 		if f.Evidence != "" {
 			w(`<p><b>%s</b></p><pre>%s</pre>`, e(L.Evidence), e(clipStr(f.Evidence, 6000)))
 		}
