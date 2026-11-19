@@ -120,6 +120,11 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string) {
 		situation := s.buildSituation(ctx, taskID, scope, round)
 		decision, err := s.askPlanner(ctx, prov, title, goal, scope, situation, round, maxAllowed)
 		if err != nil {
+			// 用户 stop / 进程关停导致的 ctx 取消不是任务失败 —— 不覆盖
+			// stopPlanner 已写入的 stopped 状态(否则终态显示 failed 误导复盘)。
+			if ctx.Err() != nil {
+				return
+			}
 			s.finishTask(taskID, "failed", "planner llm error: "+err.Error())
 			return
 		}
@@ -244,6 +249,7 @@ Rules:
 - ★ PRECONDITION GATES (ADR-013): a dimension marked BLOCKED means a business precondition (tier/balance/state/reservation/ticket/eligibility) stopped the probe — this is NOT proof of safety. You MUST dispatch a "precondition-climbing" intent that satisfies the gate through NORMAL business flows (e.g. complete enough purchases to reach the required tier; drive an object through its lifecycle to the required state; obtain the legitimately-issued ticket from the workspace/preview step), THEN re-tests the blocked surface. Prefer ONE deep intent that climbs the gate AND exploits in the same session. Never declare done while gates remain unsatisfied and budget is left.
 - ★ CONTEXT PARAMETER VARIANTS (ADR-013): the situation may list query/body switches observed in frontend code or traffic (e.g. scene=…, purpose=…, receipt=…). The SAME endpoint often takes DIFFERENT validation branches per variant. Dispatch intents that replay the sensitive operation with EACH observed variant value — a negative result on the default path does NOT cover variant paths. This is generic: apply to any listed parameter, not just known ones.
 - ★ DISCOVERED ENTRIES (ADR-013): pages/routes reachable but not linked from the main UI (admin panels, consoles). Fetch their HTML/JS, extract any exposed credentials and API routes, and test the staff/admin surface with them. Do this BEFORE declaring the admin surface unexplored.
+- ★ SURFACE QUOTA (ADR-013b): the situation may list UNEXPLORED BUSINESS SURFACES — API route families referenced by the frontend but with ZERO real traffic. Each is an entire untested business domain. You MUST dispatch at least one intent per listed surface (explore its endpoints, then abuse its money/value/state flows) before declaring done. Never let a newly-unlocked surface (e.g. admin) consume ALL budget while other listed surfaces stay at zero traffic — spread intents across surfaces round by round. Keyword coverage of a dimension does NOT excuse an untouched surface.
 - ★ CONTRADICTED negatives: if the situation lists negative results contradicted by the egress traffic log, the claimed-safe endpoint may actually be vulnerable. Dispatch a re-test intent with FRESH preconditions (new account/object) before declaring done.
 - ★ EXECUTION DISCIPLINE: if the situation shows an EXECUTION DISCIPLINE ALERT (repeated budget exhaustion), write COMMAND-LEVEL objectives: spell out the exact one-bash-call curl/python sequence, cap request counts, forbid re-enumeration, demand immediate report on first verified result.
 - ★ MODE: set "mode":"deep" for objectives that inherently need a multi-step chain inside one worker run (e.g. login -> enumerate endpoints from frontend HTML/JS AND with the built-in enum-endpoints wordlist tool -> locate the feature -> tamper -> verify cross-account). Deep intents get a doubled turn budget; use at most ONE deep intent per round. Simple probes stay "normal".
@@ -325,8 +331,9 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 	var sb strings.Builder
 	sb.WriteString("== Current situation ==\n")
 
-	// 资产
-	rows, err := s.pool.Query(ctx, `SELECT kind, value, meta FROM assets WHERE task_id=$1 ORDER BY created_at LIMIT 40`, taskID)
+	// 资产(排除侦察信号类 —— 它们由 reconSituation 专门渲染, 避免挤占前 40 条
+	// 凭据/端点/笔记等接力关键资产; demo-notes 实测 173 条 gate 会淹没整个资产段)
+	rows, err := s.pool.Query(ctx, `SELECT kind, value, meta FROM assets WHERE task_id=$1 AND kind NOT IN ('gate','param-variant','entry','surface') ORDER BY created_at LIMIT 40`, taskID)
 	if err == nil {
 		sb.WriteString("Assets discovered:\n")
 		n := 0
@@ -477,7 +484,10 @@ var attackSurface = []struct {
 	// 5h 预算 3h16m 提前收敛。细分维度让长预算真正花在深度上。关键词要求
 	// "动作+对象"同时出现才算覆盖, 避免泛词(order)一带而过。
 	{"race-condition", "true-parallel requests on one-shot ops: claim/coupon/approve/submit double-spend", []string{"race", "parallel", "concurren", "double-spend", "double submit", "idempoten"}},
-	{"payment-state", "pay/pay-success without valid attempt, callback replay, channel tampering", []string{"pay-success", "payment bypass", "mark-paid", "mark paid", "payment replay", "payment channel", "pay without", "forged payment", "payment forgery"}},
+	// 关键词族含通用语义变体: "revive/flip failed→success"、"no payment proof"、
+	// "client-controlled success flag" 都是支付状态绕过的事实描述(2026-11-19
+	// demo-wealth 回归: 6 条 critical 实锤但旧关键词全不命中, 维度永远 unexplored)。
+	{"payment-state", "pay/pay-success without valid attempt, callback replay, channel tampering, failed-payment revival", []string{"pay-success", "payment bypass", "payment-state bypass", "mark-paid", "mark paid", "payment replay", "payment channel", "pay without", "forged payment", "payment forgery", "revived", "revive", "flipped to success", "failed->success", "no payment proof", "client-controlled success", "success flag"}},
 	{"numeric-precision", "fractional/negative quantities & amounts, rounding drift, overflow", []string{"fractional", "decimal", "precision", "rounding", "negative quantity", "negative amount", "0.001", "overflow"}},
 	{"upload-content", "extension-vs-content mismatch, magic bytes, filename traversal, stored payload", []string{"upload", "magic byte", "content-type mismatch", "extension check", "filename travers", "avatar", "attachment"}},
 	{"rate-limiting", "code flooding, brute-force lockout, enumeration throttling", []string{"rate limit", "rate-limit", "flood", "lockout", "throttl", "brute"}},
@@ -547,12 +557,18 @@ func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covere
 		}
 		rows.Close()
 	}
+	// ★ 语料含 findings 标题+证据摘要: 覆盖关键词(如 "payment bypass")常出现
+	// 在证据文本而非标题里(标题写 "Payment-state bypass: failed recharge
+	// revived…"), 只取标题会让已实锤的维度永远 unexplored, 扩展轮空转。
+	// evidence 截前 400 字节控制语料规模, 与意图 objective 同权重。
 	if rows, err := s.pool.Query(ctx,
-		`SELECT title FROM findings WHERE task_id=$1`, taskID); err == nil {
+		`SELECT title, left(evidence, 400) FROM findings WHERE task_id=$1`, taskID); err == nil {
 		for rows.Next() {
-			var t string
-			if rows.Scan(&t) == nil {
+			var t, ev string
+			if rows.Scan(&t, &ev) == nil {
 				corpus.WriteString(strings.ToLower(t))
+				corpus.WriteString(" ")
+				corpus.WriteString(strings.ToLower(ev))
 				corpus.WriteString(" ")
 			}
 		}
@@ -575,6 +591,13 @@ func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covere
 		} else {
 			gaps = append(gaps, a.Dim+" ("+a.Hint+")")
 		}
+	}
+	// ★ 业务面配额(ADR-013b): 前端引用但零流量的面是硬缺口 —— 即使所有
+	// 关键词维度都"covered", 只要还有整面未触达, 就不允许收敛。
+	// 背景: demo-wealth 回归中后台门解锁后预算全涌向新面, 持仓/赎回面 0 流量,
+	// 上轮已命中的赎回竞态本轮整体失明。面配额用真实流量判定, 不吃关键词。
+	for _, sf := range s.unexploredSurfaces(ctx, taskID) {
+		gaps = append(gaps, "surface:"+sf+" (ZERO traffic on this frontend-referenced business surface — dispatch an intent to explore and abuse it; NOT covered)")
 	}
 	return gaps, covered
 }

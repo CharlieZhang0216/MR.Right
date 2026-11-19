@@ -1400,6 +1400,8 @@ async function viewTaskDetail(id){
   if(tk.status==='running') connectStream(tid);
 }
 async function loadTaskCounts(tid){
+  // token 消耗随任务刷新同步更新(running 任务的 llm_usage 持续增长)
+  api(`/api/tasks/${tid}`).then(tk=>{ if(tk&&tk.id){ CUR.cache.task=tk; } }).catch(()=>{});
   const [f,ap,as,tr,acts] = await Promise.all([
     api(`/api/tasks/${tid}/findings`).catch(()=>[]),
     api('/api/approvals').catch(()=>[]),
@@ -1462,6 +1464,7 @@ function paneOverview(tk){
         <div class="v">${num(tr.length)}</div><div class="d">${t('拦截 {n}',{n:denied})}</div></div>
       <div class="kpi" style="--kc:var(--acc)"><div class="top"><span class="l">${t('资产')}</span>${ic('box')}</div>
         <div class="v">${(CUR.cache.ta||[]).length}</div><div class="d">${t('写入资产图')}</div></div>
+      ${tokenKpi(tk)}
     </div>
     ${tk.goal?`<div class="sec-t">${t('测试目标')}</div><p style="white-space:pre-wrap;line-height:1.7">${esc(tk.goal)}</p>`:''}
     ${tk.result?`<div class="sec-t">${t('平台结论')}</div>
@@ -1477,6 +1480,8 @@ function paneOverview(tk){
           <span class="bdg b-plain">${t('并发 worker')} ${budget.workers||'—'}</span>
           <span class="bdg b-plain">${t('单 worker 轮数')} ${budget.max_turns||'—'}</span>
         </div>
+        <div class="sec-t mt-4">${t('Token 消耗')}</div>
+        ${tokenBreakdown(tk)}
       </div>
       <div>
         <div class="sec-t">${t('目标主机请求分布')}</div>
@@ -1496,6 +1501,32 @@ function paneOverview(tk){
             ${trustBadge(x)}${ic('chevR','ic ic-sm')}</div>`).join('')||`<p class="dim">${t('无 critical / high 级发现')}</p>`}
       </div>`:''}
   </div>`;
+}
+function fmtTokens(n){
+  n=n||0;
+  if(n>=1e6) return (n/1e6).toFixed(2)+'M';
+  if(n>=1e3) return (n/1e3).toFixed(1)+'k';
+  return String(n);
+}
+function tokenKpi(tk){
+  const u=(tk.llm_usage&&tk.llm_usage.total)||null;
+  const total=u?(u.prompt_tokens||0)+(u.completion_tokens||0):0;
+  const calls=u?(u.calls||0):0;
+  return `<div class="kpi" style="--kc:var(--warn)"><div class="top"><span class="l">${t('Token 消耗')}</span>${ic('cpu')}</div>
+    <div class="v">${fmtTokens(total)}</div><div class="d">${t('LLM 调用 {n} 次',{n:num(calls)})}</div></div>`;
+}
+function tokenBreakdown(tk){
+  const u=tk.llm_usage||{};
+  const roles=['planner','worker'].filter(r=>u[r]);
+  if(!roles.length) return `<p class="dim">${t('暂无 LLM 调用记录')}</p>`;
+  const total=(u.total&&((u.total.prompt_tokens||0)+(u.total.completion_tokens||0)))||0;
+  return roles.map(r=>{
+    const x=u[r], sum=(x.prompt_tokens||0)+(x.completion_tokens||0);
+    const pct=total?(sum/total*100):0;
+    return `<div class="bar-row"><span class="k">${r==='planner'?t('规划器'):t('执行器')}</span>
+      <span class="tr"><span class="fl" style="width:${pct.toFixed(1)}%;background:${r==='planner'?'var(--pur)':'var(--acc)'}"></span></span>
+      <span class="n" title="${t('输入')} ${num(x.prompt_tokens||0)} / ${t('输出')} ${num(x.completion_tokens||0)}">${fmtTokens(sum)}</span></div>`;
+  }).join('')+`<div class="dim mt-2" style="font-size:var(--fs-xs)">${t('输入')} ${fmtTokens(u.total?u.total.prompt_tokens:0)} · ${t('输出')} ${fmtTokens(u.total?u.total.completion_tokens:0)} · ${t('LLM 调用 {n} 次',{n:num(u.total?u.total.calls:0)})}</div>`;
 }
 function severityBars(sev,total){
   return ['critical','high','medium','low','info'].filter(k=>sev[k]>0).map(k=>`

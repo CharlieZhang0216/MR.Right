@@ -113,9 +113,13 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 		Kind, Value, Meta string
 	}
 	var known []assetLine
+	// ★ 侦察信号类(gate/param-variant/entry/surface)按类别限额单独取,
+	// 避免数百条 gate 挤掉凭据/端点等接力关键资产(按 created_at 全量取时
+	// 早期枚举产生的 gate 洪峰会占满 LIMIT)。
 	rows, err := s.pool.Query(ctx, `
 		SELECT kind, value, coalesce(meta,'') FROM assets
-		WHERE task_id=$1 ORDER BY created_at LIMIT 60`, taskID)
+		WHERE task_id=$1 AND kind NOT IN ('gate','param-variant','entry','surface')
+		ORDER BY created_at LIMIT 40`, taskID)
 	if err == nil {
 		for rows.Next() {
 			var a assetLine
@@ -124,6 +128,22 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		rows.Close()
+	}
+	for _, sig := range []struct {
+		kind  string
+		limit int
+	}{{"gate", 12}, {"param-variant", 12}, {"entry", 6}, {"surface", 10}} {
+		if rows, err := s.pool.Query(ctx, `
+			SELECT kind, value, coalesce(meta,'') FROM assets
+			WHERE task_id=$1 AND kind=$2 ORDER BY created_at LIMIT $3`, taskID, sig.kind, sig.limit); err == nil {
+			for rows.Next() {
+				var a assetLine
+				if rows.Scan(&a.Kind, &a.Value, &a.Meta) == nil {
+					known = append(known, a)
+				}
+			}
+			rows.Close()
+		}
 	}
 	// 已报告漏洞标题: 提示 worker 不要重复劳动
 	var foundTitles []string

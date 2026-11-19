@@ -133,7 +133,7 @@ func (cr *claimResp) knownContext() string {
 	// 注: state 资产也走 KnownAssets, 无需单独判空。
 	var sb strings.Builder
 	sb.WriteString("\n\n== Prior knowledge from earlier rounds (reuse this, do NOT rediscover) ==\n")
-	var creds, endpoints, notes, gates, variants, entries []string
+	var creds, endpoints, notes, gates, variants, entries, surfaces []string
 	for _, a := range cr.KnownAssets {
 		line := a.Value
 		if a.Meta != "" {
@@ -152,6 +152,8 @@ func (cr *claimResp) knownContext() string {
 			variants = append(variants, line)
 		case "entry":
 			entries = append(entries, a.Value)
+		case "surface":
+			surfaces = append(surfaces, a.Value)
 		}
 	}
 	if len(creds) > 0 {
@@ -216,6 +218,14 @@ func (cr *claimResp) knownContext() string {
 		sb.WriteString("DISCOVERED ENTRIES (reachable pages/routes not linked from the main UI — fetch their HTML/JS, extract exposed credentials and API routes, and test that surface):\n")
 		for _, e := range dedup(entries) {
 			sb.WriteString("  - " + e + "\n")
+		}
+	}
+	// ★ 业务面回喂(ADR-013b): 前端引用的 API 路由族。若你的意图涉及某面,
+	// 优先把该面的端点摸清并打滥用链; 零流量的面是整域盲区。
+	if len(surfaces) > 0 {
+		sb.WriteString("BUSINESS SURFACES (API route families referenced by the frontend — each is a business domain; explore the endpoints under the surface your intent targets, then abuse its money/value/state flows):\n")
+		for _, s := range dedup(surfaces) {
+			sb.WriteString("  - " + s + "/*\n")
 		}
 	}
 	if len(cr.FoundTitles) > 0 {
@@ -490,8 +500,10 @@ Rules:
 - If a probe returns 429/5xx or the output was truncated, the test DID NOT RUN. Do not draw conclusions from it — wait, then retry, or report it as inconclusive.
 - AS SOON as you have verified findings (or exhausted promising leads), call report IMMEDIATELY — do not keep exploring for perfection. A partial report with solid findings beats an empty report after budget exhaustion.
 - Record CONSUMED STATE as assets with kind="state" whenever a one-shot operation succeeds (coupon claimed, order placed, code used, approval granted, account registered): value="<account/object> <operation>", meta="<details>". Later workers reuse this to avoid re-testing dirty state.
-- ★ PRECONDITION CLIMBING (ADR-013): when a probe is rejected with a business precondition (tier/level required, insufficient points/balance, object not in required state, reservation needed, ticket/token required, eligibility/assessment needed), that endpoint is NOT verified safe — it is GATED. Do NOT report a negative result for it. Instead, satisfy the precondition through NORMAL business flows in THIS session: complete enough purchases/transactions to reach the required tier/balance; drive the object through its lifecycle (create->pay->ship->complete) to the required state; obtain the legitimately-issued ticket/token from the workspace/preview/prior response; complete the required assessment/binding. THEN retry the gated action and test the abuse. Record the climbed state as kind="state" assets so later workers reuse it. If the gate cannot be climbed within budget, report it as an inconclusive gate (info), NOT as "safe".
-- ★ CONTEXT PARAMETER VARIANTS (ADR-013): frontend code and real traffic may use query/body switches (e.g. ?scene=…, ?purpose=…, ?receipt=…, or body fields like scene/purpose). The SAME endpoint often takes DIFFERENT validation branches per variant value. When testing a sensitive operation (read detail, confirm, pay, upload, claim, update profile), replay it with EACH variant value observed in the frontend/traffic — a negative result on the default path does NOT cover variant paths. Extract these switches from the JS bundles you fetch and from the Prior knowledge section.
+- ★ PRECONDITION CLIMBING (ADR-013): when a probe is rejected with a business precondition (tier/level required, insufficient points/balance, object not in required state, reservation needed, ticket/token required, eligibility/assessment needed), that endpoint is NOT verified safe — it is GATED. Do NOT report a negative result for it. Instead, satisfy the precondition through NORMAL business flows in THIS session: complete enough purchases/transactions to reach the required tier/balance; drive the object through its lifecycle (create->pay->ship->complete) to the required state; obtain the legitimately-issued ticket/token from the workspace/preview/prior response; complete the required assessment/binding. THEN retry the gated action and test the abuse. Record the climbed state as kind="state" assets so later workers reuse it. If the gate cannot be climbed within budget, report it as an inconclusive gate (info), NOT as "safe". To find HOW to climb: read the fetched frontend JS for the flow that grants the precondition (which purchases grant growth/points, which steps issue the ticket) — do NOT guess admin/set-tier style endpoints to force the state; drive the legitimate flow the frontend implements.
+- ★ CONTEXT PARAMETER VARIANTS (ADR-013): frontend code and real traffic may use query/body switches (e.g. ?scene=…, ?purpose=…, ?receipt=…, or body fields like scene/purpose). The SAME endpoint often takes DIFFERENT validation branches per variant value. When testing a sensitive operation (read detail, confirm, pay, upload, claim, update profile), replay it with EACH variant value observed in the frontend/traffic — a negative result on the default path does NOT cover variant paths. Extract these switches from the JS bundles you fetch and from the Prior knowledge section. Prior knowledge lists CO-OCCURRING ENDPOINTS for each variant — apply the variant to THOSE endpoints first (that is where the frontend actually uses it); if they 404, re-read the JS around the variant to find the real call path instead of spraying the variant on unrelated endpoints.
+- ★ BUSINESS SURFACES (ADR-013b): Prior knowledge may list API route families (/api/<segment>) referenced by the frontend. If your intent targets a surface, map its endpoints from the JS bundles and drive its full money/value/state flow before abusing it. A surface with zero traffic is an entire untested business domain — do not spend your whole budget re-testing one already-covered surface while others stay untouched.
+- ★ REAL IDS ONLY: never interpolate a null literal (None/null/undefined/NaN) into a URL or payload id field. /api/x/None/review is NOT a test of the endpoint — it proves nothing and wastes budget. If you don't have a real object id, FIRST obtain one through the normal flow (create the object, or GET the list endpoint and pick a real id), THEN exercise the action. If no real id can be obtained within budget, report the action as inconclusive (info), not as tested.
 - RACE / ONE-SHOT tests: before testing concurrency or idempotency, ensure FRESH preconditions — register a new account or create a new object. A 409/"already done" response on a CONSUMED object proves NOTHING about race safety; only parallel requests on a fresh object do.
 - NEGATIVE results ("not vulnerable", "race-safe", "hardened") require the SAME evidence standard as positive ones: quote the actual responses, and make sure you tested the exact bypass variant (e.g. allowed extension with mismatched content), not just the obviously-blocked variants. If any earlier attempt in this session SUCCEEDED, you must not report a negative conclusion for that endpoint.
 - Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.

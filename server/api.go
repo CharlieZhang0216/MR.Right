@@ -135,10 +135,30 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	// ★ token 消耗(按角色分项): 任务 dashboard 展示 planner/worker 各自
+	// 与合计的 prompt/completion token 及调用次数。数据源 llm_usage 留痕。
+	usage := map[string]any{}
+	var totalP, totalC, totalN int64
+	if rows, err := s.pool.Query(r.Context(), `
+		SELECT role, coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0), count(*)
+		FROM llm_usage WHERE task_id=$1 GROUP BY role`, id); err == nil {
+		for rows.Next() {
+			var role string
+			var p, c, n int64
+			if rows.Scan(&role, &p, &c, &n) == nil {
+				usage[role] = map[string]any{"prompt_tokens": p, "completion_tokens": c, "calls": n}
+				totalP += p
+				totalC += c
+				totalN += n
+			}
+		}
+		rows.Close()
+	}
+	usage["total"] = map[string]any{"prompt_tokens": totalP, "completion_tokens": totalC, "calls": totalN}
 	writeJSON(w, 200, map[string]any{
 		"id": id, "title": title, "goal": goal, "scope": jsonRaw(scopeB), "status": status,
 		"budget": jsonRaw(budget), "result": result, "created_at": created, "updated_at": updated,
-		"acknowledged_at": acked, "authorization": authorization,
+		"acknowledged_at": acked, "authorization": authorization, "llm_usage": usage,
 	})
 }
 

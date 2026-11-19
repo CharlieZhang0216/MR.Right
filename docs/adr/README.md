@@ -15,6 +15,7 @@
 | Phase 3 | 攻击面补盲：主动端点枚举、Evals 门禁接入 CI | ADR-011 |
 | （后续） | 外网授权目标：拓扑隔离、fail-closed scope、授权断言、语义去重 | ADR-012 |
 | （后续） | 业务门槛感知覆盖：gate/param-variant/entry 通用侦察信号、覆盖三态、隐藏入口探测 | ADR-013 |
+| （后续） | 覆盖配额与门槛生命周期：业务面配额、变体→端点共现、gate 解除与认证门分离、token 可观测 | ADR-013b/c |
 
 代码注释中已不再使用 Phase 编号，统一引用 ADR 编号（稳定的工程锚点）。
 
@@ -225,6 +226,41 @@
 **理由**：组合业务缺陷的探测瓶颈不是"模型不会打"，而是平台没给它"爬业务状态机的耐心 + 真实的覆盖反馈 + 够长的单链预算 + 完整的入口/变体视野"。把这三类信号做成从真实流量确定性提取的通用基础设施，任何新靶机无需改代码即受益；门槛语义类别是多语言关键词族而非具体文案，参数变体提取不预设名字，入口字典跨应用通用——满足"可复用、不为单一测试修复"的硬约束。
 
 **代价与边界**：门槛关键词族对全新语义类别（如未覆盖的业务前置）会漏提，需增补类别（但这是通用语义层增补，非靶机特化）；gate→维度映射是粗粒度启发式，可能把不相关维度标 blocked（偏保守，宁可多补前置不提前收敛）；参数变体提取可能带入少量非业务开关（消费侧按需过滤）；entry 字典探测增加少量侦察请求（受 max-requests 上限与 scope ACL 约束）。negative 反证闸门的 claim 级语义收紧仍为技术债（本轮未动）。
+
+---
+
+## ADR-013b · 业务面配额 + 变体→端点共现映射
+
+**状态**：已采纳（2026-11-19 三靶机回归驱动的残留盲区修复）
+
+**背景**：ADR-013 首轮三靶机回归（demo-notes/demo-wealth/notes）后仍存两类失明：① demo-wealth 的持仓/赎回/银行卡面**整体零流量**——planner 被新解锁的门槛（风险评估解锁申购）吸走全部预算，前端明明引用了这些 `/api/` 路由族却从未派单；② 参数变体只报"名字+值"，worker 拿到 `receipt=1` 后把它喷到不相关端点上全 404，真正共现的转账回执端点没测到（PRD T-01 IDOR 漏检）。
+
+**决策**（延续 ADR-013 原则：数据驱动、零靶机特化、零额外 LLM 成本）：
+- **业务面配额**：从前端 JS 提取 `/api/<segment>` 一级路由段入库为 `kind=surface` 资产；与 egress 真实流量比对得「零流量面」，三处消费——planner situation 注入 UNEXPLORED BUSINESS SURFACES 段、`coverageSplit` 把零流量面追加为**硬缺口**（关键词 covered 也不许收敛，扩展轮继续派单）、worker `knownContext` 回喂 BUSINESS SURFACES。判定依据是流量 ground truth 而非意图文本关键词。
+- **变体→端点共现**：`extractFrontendVariants` 记录匹配位置，取前 400/后 200 字节窗口内的 API 调用路径（不对称窗口兼容 `api('/x',{body:{scene:…}})` 与 `const q='?scene=…';fetch('/x'+q)` 两种写法）存入 `paramVariant.Endpoints`；模板串 `` `/api/orders/${id}/confirm` `` 完整保留动作段（`${…}`→`{id}`）。planner/worker 渲染 "co-occurs with …"，worker 规则明确：先把变体打到共现端点，404 再回读 JS，不许乱喷。
+- **资产合并**：`upsertAssetMerge` 同 dedup 键 JSON 浅合并、数组并集去重（上限 8），同名变体跨多个前端文件的值与共现端点累积不覆盖。
+
+**验证**：回归实测 demo-wealth surface 12 个面全部入库，planner reasoning 明确引用面配额优先探索 `/api/recharges`+`/api/cards`；上轮零流量的持仓/申购/赎回面全部恢复真实流量（详见回归报告）；收紧后的 receipt 变体映射直接命中「any user can read any other user's transfer receipt」IDOR（verified=true，PRD T-01）。
+
+**代价与边界**：面提取只覆盖 `/api/` 前缀约定（非此前缀的 REST 风格需增补通用模式）；拼接式路径 `'/api/x/'+id+'/pay'` 只能捕获前缀段（模板串已完整支持）；共现窗口是启发式，跨函数远距离引用会漏（偏保守，漏报共现不误报）。
+
+---
+
+## ADR-013c · gate 生命周期（解除机制）+ 认证/业务门分离 + token 可观测
+
+**状态**：已采纳（2026-11-19）
+
+**背景**：回归暴露 gate 信号是**只进不出**的：demo-notes 173 条 gate 中 169 条是 401「请先登录」，worker 登录后这些 gate 仍永久 blocked——维度永不闭合，扩展轮烧到预算耗尽；401 洪峰还淹没 planner 态势里真正需要爬的业务门。另：任务 dashboard 无法回答"这个任务烧了多少 token"，成本不可观测。
+
+**决策**：
+- **gate 解除**：同端点后续出现 2xx ⇒ `resolveGates` 写 `meta.resolved=true`；`gateStillBlocking`（纯函数，可单测）判定 `!resolved && status!=401`。`blockedDimensions` 与 situation 渲染统一走此判定——门槛是**生命周期状态**而非永久标签。
+- **认证门/业务门分离**：401 归入 AUTH GATES 段聚合显示（最多 8 条 + "and N more"），不再逐条占用态势版面；业务门按类别渲染（每类最多 10 条）。`buildSituation` 与 `internalClaim` 把侦察信号类（gate/param-variant/entry/surface）从通用资产段排除，各自限额（12/12/6/10），凭据/端点等接力关键资产不再被 gate 洪峰挤出上下文。
+- **空值字面量归一**（回归中新发现）：worker 脚本把 Python `None`/JS `undefined` 插值进 URL（`/api/admin/withdrawals/None/review`，实测占该面 66% 流量）产生伪 gate 分裂聚合、诱导 planner 无效重试。`normalizePath` 把整段全等于 `none/null/undefined/nil/nan/<nil>`（大小写不敏感）的段归一为 `{id}`；worker 系统提示新增 ★ REAL IDS ONLY 通用规则：没有真实 id 先走正常流程创建/列表获取，拿不到就报 inconclusive，不许拿空值路径当"已测试"。
+- **token 可观测**：`getTask` 聚合 `llm_usage` 按 role 分项（planner/worker）+ total 返回 `llm_usage` 字段；dashboard 概览新增 Token KPI 卡 + planner/worker 分项条形图（输入/输出/调用数），running 任务随轮询实时刷新。数据源是既有留痕表，零新增采集。
+
+**验证**：demo-wealth 28 条 gate 26 条 resolved（余 2 条均 401 不阻塞业务维度）；demo-notes 35 条 26 resolved；notes 162 条中 158 条 401 被聚合降噪、6 条 resolved。三靶机未解除业务门归零，维度闭合与扩展轮收敛恢复正常。回归中还暴露并修复：payment-state 关键词族过窄（6 条 critical 实锤但关键词全不命中→扩展轮空转 48 轮；补通用语义变体 + 覆盖语料纳入 evidence 前 400 字节后 6 轮收敛）、stop 竞态误标 failed（ctx 取消不再覆盖 stopped 状态）。详见回归报告。
+
+**代价与边界**：解除判定以「同归一化端点出现 2xx」为准——同端点不同对象/不同变体可能门况不同，2xx 即整体解除偏乐观（宁可少阻塞不空转，业务门爬升提示仍保留）；401 聚合上限外的条目只计数不展示（完整清单在资产页可查）；空值归一是整段全等匹配，`nullable-fields` 这类合法路由名不受影响。
 
 ---
 

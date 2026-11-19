@@ -81,16 +81,26 @@ type gateSignal struct {
 //   - 含 ≥2 个连字符且长度≥10(捕获 flash-demo-gold 这类无数字对象 slug)
 //
 // 纯字母短段(me/orders/api)与单连字符路由名(flash-sales/send-code)保留。
+// 语言级空值字面量(worker 脚本把 None/null/undefined 插值进 URL)同样视为
+// 未取到真实 id 的动态段 → {id}, 避免伪 gate/伪端点分裂聚合、诱导无效重试。
 var (
 	dynamicHex = regexp.MustCompile(`^[0-9a-f]{8,}$`)
 	dynamicNum = regexp.MustCompile(`^[0-9]+$`)
 	hasDigit   = regexp.MustCompile(`[0-9]`)
+	nullLits   = map[string]bool{
+		"none": true, "null": true, "undefined": true,
+		"nil": true, "nan": true, "<nil>": true,
+	}
 )
 
 func normalizePath(p string) string {
 	segs := strings.Split(strings.Trim(p, "/"), "/")
 	for i, s := range segs {
 		if s == "" {
+			continue
+		}
+		if nullLits[strings.ToLower(s)] {
+			segs[i] = "{id}"
 			continue
 		}
 		hyphens := strings.Count(s, "-")
@@ -153,10 +163,11 @@ func isStaticPath(p string) bool {
 
 // paramVariant: 观测到的上下文开关(参数名 → 值集合 + 出现位置)。
 type paramVariant struct {
-	Name   string
-	Values []string
-	Where  string // "frontend" | "traffic"
-	Path   string // 关联端点(traffic 来源时)
+	Name      string
+	Values    []string
+	Where     string   // "frontend" | "traffic"
+	Path      string   // 关联端点(traffic 来源时)
+	Endpoints []string // 共现端点(frontend 来源时: 匹配位置附近的 API 调用)
 }
 
 // 前端 JS/HTML 中的参数开关提取:
@@ -185,29 +196,38 @@ var frontendNoiseKeys = map[string]bool{
 }
 
 // extractFrontendVariants: 从前端资源响应体提取参数变体。
+// ★ 共现端点映射: 每个变体保留其匹配位置附近的 API 调用路径 ——
+// "scene=flash 出现在哪个端点的调用上下文里"比"scene 有哪些值"更能
+// 指导 worker 把变体打到正确端点(而非随便找个端点试)。
 func extractFrontendVariants(body string) []paramVariant {
 	if len(body) < 32 {
 		return nil
 	}
-	seen := map[string]map[string]bool{} // name -> values
-	add := func(name, val string) {
+	seen := map[string]map[string]bool{}   // name -> values
+	nearEPs := map[string]map[string]bool{} // name -> 共现端点
+	add := func(name, val string, pos int) {
 		if frontendNoiseKeys[strings.ToLower(name)] || len(val) == 0 {
 			return
 		}
-		// 纯数字值多为分页/页码, 但保留小整数(可能是开关 0/1)
 		if seen[name] == nil {
 			seen[name] = map[string]bool{}
 		}
 		seen[name][val] = true
+		for _, ep := range nearbyAPIEndpoints(body, pos) {
+			if nearEPs[name] == nil {
+				nearEPs[name] = map[string]bool{}
+			}
+			nearEPs[name][ep] = true
+		}
 	}
-	for _, m := range reQueryLiteral.FindAllStringSubmatch(body, 200) {
-		add(m[1], m[2])
+	for _, m := range reQueryLiteral.FindAllStringSubmatchIndex(body, 200) {
+		add(body[m[2]:m[3]], body[m[4]:m[5]], m[0])
 	}
-	for _, m := range reObjectKV.FindAllStringSubmatch(body, 400) {
-		add(m[1], m[2])
+	for _, m := range reObjectKV.FindAllStringSubmatchIndex(body, 400) {
+		add(body[m[2]:m[3]], body[m[4]:m[5]], m[0])
 	}
-	for _, m := range reSearchParams.FindAllStringSubmatch(body, 100) {
-		add(m[1], m[2])
+	for _, m := range reSearchParams.FindAllStringSubmatchIndex(body, 100) {
+		add(body[m[2]:m[3]], body[m[4]:m[5]], m[0])
 	}
 	var out []paramVariant
 	for name, vals := range seen {
@@ -219,11 +239,139 @@ func extractFrontendVariants(body string) []paramVariant {
 		if len(vs) > 6 {
 			vs = vs[:6]
 		}
-		out = append(out, paramVariant{Name: name, Values: vs, Where: "frontend"})
+		var eps []string
+		for ep := range nearEPs[name] {
+			eps = append(eps, ep)
+		}
+		sort.Strings(eps)
+		if len(eps) > 4 {
+			eps = eps[:4]
+		}
+		out = append(out, paramVariant{Name: name, Values: vs, Where: "frontend", Endpoints: eps})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	if len(out) > 24 {
 		out = out[:24]
+	}
+	return out
+}
+
+// ---------- 2b. 业务面提取与配额 ----------
+
+// reFrontendAPI: 前端代码中的 API 路径字面量(引号/反引号起始, 兼容模板串)。
+// 只取 /api/ 前缀 —— 这是 SPA 前端调用后端的最通用约定; 非 /api/ 前缀的
+// 应用由端点枚举与流量留痕兜底, 不在此预设。
+// ★ 捕获范围含模板插值 ${…} 与字符串拼接 '+var+' 段 —— 否则
+// `/api/orders/${id}/confirm` 会在插值处截断只剩 /api/orders, 丢失动作段。
+var reFrontendAPI = regexp.MustCompile("['\"`](/api/[a-zA-Z0-9_./-]{1,120})")
+
+// reTemplateFull: 模板串完整路径(含 ${…} 插值段), 如 `/api/orders/${id}/confirm`。
+// 用否定字符类 [^`] 取到闭合反引号为止 —— 兼容 ?query、${} 与任意路由字符。
+var reTemplateFull = regexp.MustCompile("`(/api/[^`]{1,200})`")
+
+// reTemplateSeg: 模板插值 ${…} → {id}(与 normalizePath 的动态段语义一致)。
+var reTemplateSeg = regexp.MustCompile(`\$\{[^}]{1,60}\}`)
+
+// cleanFrontendPath: 把前端路径字面量归一为可与流量比对的形式。
+// 去 query/fragment → 插值段归一 → 动态段归一。
+func cleanFrontendPath(p string) string {
+	if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	p = reTemplateSeg.ReplaceAllString(p, "{id}")
+	return normalizePath(p)
+}
+
+// nearbyAPIEndpoints: 返回 pos 附近(前 400 / 后 200 字节窗口)的 API 端点。
+// 窗口不对称: 前端常见 `api('/api/x', {body:{scene:...}})` 调用在前、参数在后;
+// 也兼容 `const q='?scene=flash'; fetch('/api/orders/'+id+q)` 参数在前。
+func nearbyAPIEndpoints(body string, pos int) []string {
+	lo := pos - 400
+	if lo < 0 {
+		lo = 0
+	}
+	hi := pos + 200
+	if hi > len(body) {
+		hi = len(body)
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(ep string) {
+		if !seen[ep] {
+			seen[ep] = true
+			out = append(out, ep)
+		}
+	}
+	for _, m := range reFrontendAPI.FindAllStringSubmatch(body[lo:hi], 8) {
+		add(normalizePath(m[1]))
+	}
+	for _, m := range reTemplateFull.FindAllStringSubmatch(body[lo:hi], 8) {
+		add(cleanFrontendPath(m[1]))
+	}
+	return out
+}
+
+// extractFrontendSurfaces: 从前端资源提取业务面(API 一级路由段)。
+// 面 = /api/<segment> —— 比单端点粗、比整站细, 是"预算配额"的自然粒度:
+// 每个面至少应被一条意图触达, 否则该面的缺陷整体失明。
+func extractFrontendSurfaces(body string) []string {
+	seen := map[string]bool{}
+	for _, m := range reFrontendAPI.FindAllStringSubmatch(body, 400) {
+		segs := strings.Split(strings.Trim(m[1], "/"), "/")
+		if len(segs) >= 2 && segs[0] == "api" && segs[1] != "" {
+			seen["/api/"+segs[1]] = true
+		}
+	}
+	var out []string
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
+// unexploredSurfaces: 前端引用但真实流量从未触达的业务面。
+// 判定依据是 egress 留痕(ground truth), 不是意图文本关键词 ——
+// "意图里提过 holdings"≠"真的打过 holdings"。这是面配额的硬信号。
+func (s *Server) unexploredSurfaces(ctx context.Context, taskID string) []string {
+	var surfaces []string
+	if rows, err := s.pool.Query(ctx, `
+		SELECT value FROM assets WHERE task_id=$1 AND kind='surface' ORDER BY value LIMIT 40`, taskID); err == nil {
+		for rows.Next() {
+			var v string
+			if rows.Scan(&v) == nil {
+				surfaces = append(surfaces, v)
+			}
+		}
+		rows.Close()
+	}
+	if len(surfaces) == 0 {
+		return nil
+	}
+	touched := map[string]bool{}
+	if rows, err := s.pool.Query(ctx, `SELECT url FROM traffic WHERE task_id=$1`, taskID); err == nil {
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) != nil {
+				continue
+			}
+			if u, err := url.Parse(raw); err == nil {
+				segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+				if len(segs) >= 2 && segs[0] == "api" {
+					touched["/api/"+segs[1]] = true
+				}
+			}
+		}
+		rows.Close()
+	}
+	var out []string
+	for _, sf := range surfaces {
+		if !touched[sf] {
+			out = append(out, sf)
+		}
 	}
 	return out
 }
@@ -275,6 +423,14 @@ func (s *Server) recordReconSignals(ctx context.Context, taskID, method, rawURL 
 		s.upsertAsset(ctx, taskID, "gate", g.Endpoint, "gate:"+g.Endpoint+":"+g.Class, string(meta))
 	}
 
+	// ★ gate 解除(ADR-013c): 同端点后续出现 2xx ⇒ 前置已被爬过, 解除对应 gate。
+	// 纯流量判定, 零 LLM 成本。背景: demo-notes 回归 173 条 gate 中 169 条是 401
+	// "请先登录", worker 登录后这些 gate 仍永久标 blocked, 导致维度永远无法
+	// 闭合、扩展轮烧到预算耗尽。解除后 blockedDimensions 不再计它们。
+	if status >= 200 && status < 300 && !isStaticPath(u.Path) {
+		s.resolveGates(ctx, taskID, strings.ToUpper(method)+" "+normalizePath(u.Path))
+	}
+
 	// param-variant: 前端资源(JS/HTML)响应体 + 真实流量 query
 	if status >= 200 && status < 300 {
 		ct := "" // 无 header 留痕, 用路径后缀判定前端资源
@@ -284,8 +440,15 @@ func (s *Server) recordReconSignals(ctx context.Context, taskID, method, rawURL 
 		}
 		if ct == "frontend" {
 			for _, pv := range extractFrontendVariants(respBody) {
-				meta, _ := json.Marshal(map[string]any{"values": pv.Values, "where": pv.Where, "source": u.Path})
-				s.upsertAsset(ctx, taskID, "param-variant", pv.Name, "pv:"+pv.Name, string(meta))
+				meta, _ := json.Marshal(map[string]any{
+					"values": pv.Values, "where": pv.Where, "source": u.Path, "endpoints": pv.Endpoints,
+				})
+				s.upsertAssetMerge(ctx, taskID, "param-variant", pv.Name, "pv:"+pv.Name, string(meta))
+			}
+			// ★ 业务面(ADR-013b): 前端引用的 API 一级路由段 → 面配额信号。
+			for _, sf := range extractFrontendSurfaces(respBody) {
+				meta, _ := json.Marshal(map[string]any{"source": u.Path})
+				s.upsertAsset(ctx, taskID, "surface", sf, "surface:"+sf, string(meta))
 			}
 		}
 	}
@@ -302,11 +465,95 @@ func (s *Server) recordReconSignals(ctx context.Context, taskID, method, rawURL 
 	}
 }
 
+// resolveGates: 端点出现 2xx 时解除其全部门槛标记(meta.resolved=true)。
+// 幂等: 已解除的不重复写。解除是"该端点已被成功触达"的流量事实 ——
+// 不推断滥用是否成功, 只解除"进不去"这一层阻塞。
+func (s *Server) resolveGates(ctx context.Context, taskID, endpoint string) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT dedup_key, coalesce(meta,'') FROM assets
+		WHERE task_id=$1 AND kind='gate' AND value=$2`, taskID, endpoint)
+	if err != nil {
+		return
+	}
+	type gk struct{ key, meta string }
+	var pending []gk
+	for rows.Next() {
+		var k, m string
+		if rows.Scan(&k, &m) == nil {
+			var meta map[string]any
+			if json.Unmarshal([]byte(m), &meta) == nil {
+				if r, _ := meta["resolved"].(bool); r {
+					continue // 已解除
+				}
+			}
+			pending = append(pending, gk{k, m})
+		}
+	}
+	rows.Close()
+	for _, g := range pending {
+		var meta map[string]any
+		if json.Unmarshal([]byte(g.meta), &meta) != nil {
+			meta = map[string]any{}
+		}
+		meta["resolved"] = true
+		mb, _ := json.Marshal(meta)
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE assets SET meta=$3 WHERE task_id=$1 AND dedup_key=$2`, taskID, g.key, string(mb))
+	}
+}
+
 func (s *Server) upsertAsset(ctx context.Context, taskID, kind, value, dedup, meta string) {
 	_, _ = s.pool.Exec(ctx, `
 		INSERT INTO assets(task_id, kind, value, dedup_key, meta)
 		VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id, task_id, dedup_key) DO NOTHING`,
 		taskID, kind, value, dedup, meta)
+}
+
+// upsertAssetMerge: 同 dedup 键已存在时合并 meta(JSON 浅合并, 数组并集去重)。
+// 用于 param-variant: 同名变体可能出现在多个前端文件(app.js/admin.js),
+// 各自的观测值与共现端点应累积而非被首个文件独占。
+func (s *Server) upsertAssetMerge(ctx context.Context, taskID, kind, value, dedup, meta string) {
+	var oldMeta string
+	err := s.pool.QueryRow(ctx, `
+		SELECT coalesce(meta,'') FROM assets WHERE task_id=$1 AND dedup_key=$2`, taskID, dedup).Scan(&oldMeta)
+	if err != nil || oldMeta == "" {
+		s.upsertAsset(ctx, taskID, kind, value, dedup, meta)
+		return
+	}
+	var oldM, newM map[string]any
+	if json.Unmarshal([]byte(oldMeta), &oldM) != nil || json.Unmarshal([]byte(meta), &newM) != nil {
+		s.upsertAsset(ctx, taskID, kind, value, dedup, meta)
+		return
+	}
+	for k, nv := range newM {
+		ov, ok := oldM[k]
+		if !ok {
+			oldM[k] = nv
+			continue
+		}
+		oa, aok := ov.([]any)
+		na, nok := nv.([]any)
+		if aok && nok {
+			seen := map[string]bool{}
+			var merged []any
+			for _, item := range append(append([]any{}, oa...), na...) {
+				key := fmt.Sprintf("%v", item)
+				if !seen[key] {
+					seen[key] = true
+					merged = append(merged, item)
+				}
+			}
+			if len(merged) > 8 {
+				merged = merged[:8]
+			}
+			oldM[k] = merged
+		} else {
+			oldM[k] = nv // 标量: 新观测覆盖旧值
+		}
+	}
+	mb, _ := json.Marshal(oldM)
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE assets SET meta=$3 WHERE task_id=$1 AND dedup_key=$2`, taskID, dedup, string(mb))
 }
 
 // ---------- 4. 消费侧: planner situation 段落 ----------
@@ -315,46 +562,82 @@ func (s *Server) upsertAsset(ctx context.Context, taskID, kind, value, dedup, me
 func (s *Server) reconSituation(ctx context.Context, taskID string) string {
 	var sb strings.Builder
 
-	// gates: 按类别聚合, 附通用爬升建议
-	type gateRow struct{ endpoint, class, message string }
+	// gates: 按类别聚合, 附通用爬升建议。
+	// ★ ADR-013c: 只渲染未解除的 gate; 401 认证类与业务前置类分开 ——
+	// 认证门靠登录解决(不是业务爬升), 且字典枚举会产生大量 401 洪峰,
+	// 聚合显示避免淹没真正的业务门槛。
+	type gateRow struct {
+		endpoint, class, message string
+		status                   int
+	}
 	var gates []gateRow
 	if rows, err := s.pool.Query(ctx, `
-		SELECT value, meta FROM assets WHERE task_id=$1 AND kind='gate' ORDER BY created_at LIMIT 40`, taskID); err == nil {
+		SELECT value, meta FROM assets WHERE task_id=$1 AND kind='gate' ORDER BY created_at LIMIT 400`, taskID); err == nil {
 		for rows.Next() {
 			var v, m string
 			if rows.Scan(&v, &m) == nil {
 				var meta struct {
-					Class   string `json:"class"`
-					Message string `json:"message"`
+					Class    string `json:"class"`
+					Message  string `json:"message"`
+					Status   int    `json:"status"`
+					Resolved bool   `json:"resolved"`
 				}
 				_ = json.Unmarshal([]byte(m), &meta)
-				gates = append(gates, gateRow{v, meta.Class, meta.Message})
+				if meta.Resolved {
+					continue // 已被后续 2xx 解除
+				}
+				gates = append(gates, gateRow{v, meta.Class, meta.Message, meta.Status})
 			}
 		}
 		rows.Close()
 	}
 	if len(gates) > 0 {
-		sb.WriteString("== ⚠ PRECONDITION GATES (attack surface BLOCKED by a business precondition — NOT verified safe; you MUST dispatch intents to satisfy the precondition through normal flows, then re-test) ==\n")
-		byClass := map[string][]gateRow{}
-		var classes []string
+		var authGates, bizGates []gateRow
 		for _, g := range gates {
-			if _, ok := byClass[g.class]; !ok {
-				classes = append(classes, g.class)
+			if g.status == 401 {
+				authGates = append(authGates, g)
+			} else {
+				bizGates = append(bizGates, g)
 			}
-			byClass[g.class] = append(byClass[g.class], g)
 		}
-		sort.Strings(classes)
-		for _, c := range classes {
-			hint := ""
-			for _, gc := range gateClasses {
-				if gc.Class == c {
-					hint = gc.Hint
+		if len(authGates) > 0 {
+			sb.WriteString(fmt.Sprintf("== AUTH GATES (%d endpoints returned 401 unauthenticated — this is an AUTH precondition, not a business gate: authenticate with known/leaked/registered credentials, then re-probe. Do NOT treat 401 as proof of safety) ==\n", len(authGates)))
+			for i, g := range authGates {
+				if i >= 8 {
+					sb.WriteString(fmt.Sprintf("    … and %d more\n", len(authGates)-8))
 					break
 				}
+				sb.WriteString("    - " + g.endpoint + "\n")
 			}
-			sb.WriteString(fmt.Sprintf("  [%s] %s\n", c, hint))
-			for _, g := range byClass[c] {
-				sb.WriteString(fmt.Sprintf("    - %s → %s\n", g.endpoint, truncateStr(g.message, 100)))
+		}
+		if len(bizGates) > 0 {
+			sb.WriteString("== ⚠ PRECONDITION GATES (attack surface BLOCKED by a business precondition — NOT verified safe; you MUST dispatch intents to satisfy the precondition through normal flows, then re-test) ==\n")
+			sb.WriteString("  How to climb: the precondition is satisfied by SOME normal business flow the frontend already implements — read the fetched JS bundles for the flow that grants it (purchases/transactions that grant tier or points, lifecycle steps that advance state, the step that issues the ticket). Do NOT guess admin endpoints to force the state; drive the legitimate flow end-to-end, then retry the gated action.\n")
+			byClass := map[string][]gateRow{}
+			var classes []string
+			for _, g := range bizGates {
+				if _, ok := byClass[g.class]; !ok {
+					classes = append(classes, g.class)
+				}
+				byClass[g.class] = append(byClass[g.class], g)
+			}
+			sort.Strings(classes)
+			for _, c := range classes {
+				hint := ""
+				for _, gc := range gateClasses {
+					if gc.Class == c {
+						hint = gc.Hint
+						break
+					}
+				}
+				sb.WriteString(fmt.Sprintf("  [%s] %s\n", c, hint))
+				for i, g := range byClass[c] {
+					if i >= 10 {
+						sb.WriteString(fmt.Sprintf("    … and %d more\n", len(byClass[c])-10))
+						break
+					}
+					sb.WriteString(fmt.Sprintf("    - %s → %s\n", g.endpoint, truncateStr(g.message, 100)))
+				}
 			}
 		}
 	}
@@ -376,16 +659,28 @@ func (s *Server) reconSituation(ctx context.Context, taskID string) string {
 		sb.WriteString("== CONTEXT PARAMETER VARIANTS (observed in frontend code / real traffic — the SAME endpoint may take DIFFERENT validation branches per variant; test each variant explicitly, do NOT assume the default-path result covers them) ==\n")
 		for _, p := range pvs {
 			var meta struct {
-				Values   []string `json:"values"`
-				Endpoint string   `json:"endpoint"`
-				Source   string   `json:"source"`
+				Values    []string `json:"values"`
+				Endpoint  string   `json:"endpoint"`
+				Source    string   `json:"source"`
+				Endpoints []string `json:"endpoints"`
 			}
 			_ = json.Unmarshal([]byte(p.meta), &meta)
 			loc := meta.Endpoint
+			if loc == "" && len(meta.Endpoints) > 0 {
+				loc = "co-occurs with " + strings.Join(meta.Endpoints, ", ") + " (frontend " + meta.Source + ")"
+			}
 			if loc == "" {
 				loc = "frontend " + meta.Source
 			}
 			sb.WriteString(fmt.Sprintf("  - %s = {%s} @ %s\n", p.name, strings.Join(meta.Values, ","), loc))
+		}
+	}
+
+	// ★ 业务面配额(ADR-013b): 前端引用但零流量的面 —— 硬缺口, 优先于关键词覆盖。
+	if unexplored := s.unexploredSurfaces(ctx, taskID); len(unexplored) > 0 {
+		sb.WriteString("== ⚠ UNEXPLORED BUSINESS SURFACES (referenced by the frontend but ZERO real traffic so far — an entire business domain is untested; dispatch at least one intent per surface BEFORE declaring done; keyword coverage does NOT count for these) ==\n")
+		for _, sf := range unexplored {
+			sb.WriteString("  - " + sf + "/*\n")
 		}
 	}
 
@@ -424,6 +719,18 @@ var gateBlocksDim = map[string][]string{
 	"throttle":    {"rate-limiting"},
 }
 
+// gateStillBlocking: gate meta 是否仍阻塞业务维度(纯函数, 可单测)。
+// ★ ADR-013c: 已解除的 gate(同端点后续 2xx)不再阻塞; 401 认证门也不阻塞
+// 业务维度 —— 它靠登录解决, 不是业务爬升。
+func gateStillBlocking(metaJSON string) bool {
+	var meta struct {
+		Status   int  `json:"status"`
+		Resolved bool `json:"resolved"`
+	}
+	_ = json.Unmarshal([]byte(metaJSON), &meta)
+	return !meta.Resolved && meta.Status != 401
+}
+
 func (s *Server) blockedDimensions(ctx context.Context, taskID string) map[string]bool {
 	blocked := map[string]bool{}
 	if rows, err := s.pool.Query(ctx, `
@@ -431,6 +738,9 @@ func (s *Server) blockedDimensions(ctx context.Context, taskID string) map[strin
 		for rows.Next() {
 			var m string
 			if rows.Scan(&m) == nil {
+				if !gateStillBlocking(m) {
+					continue
+				}
 				var meta struct {
 					Class string `json:"class"`
 				}
