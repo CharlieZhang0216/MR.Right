@@ -16,69 +16,125 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------- 数据模型 ----------
 
 type reportFinding struct {
-	ID                string
-	Title             string
-	Severity          string
-	Detail            string
-	Evidence          string
-	Status            string
-	Verified          bool
-	Corroborated      *bool
-	Contradicted      bool
-	ContradictionNote string
-	CreatedAt         time.Time
-	IntentID          string
+	ID                string    `json:"id"`
+	Title             string    `json:"title"`
+	Severity          string    `json:"severity"`
+	Detail            string    `json:"detail"`
+	Evidence          string    `json:"evidence"`
+	Status            string    `json:"status"`
+	Verified          bool      `json:"verified"`
+	Corroborated      *bool     `json:"corroborated"`
+	Contradicted      bool      `json:"contradicted"`
+	ContradictionNote string    `json:"contradiction_note"`
+	CreatedAt         time.Time `json:"created_at"`
+	IntentID          string    `json:"intent_id"`
+	// ★ 佐证请求留痕(2026-11-20): 从 egress traffic 按证据声称的端点回查
+	// ≤5 条真实请求(method/path/status/时间), 让"已佐证"标签可落到具体留痕,
+	// 客户复测时直接拿到最小请求集。优先 intent_id 精确归属(新留痕),
+	// 旧数据回退任务级端点匹配; 再回退证据中的端点词干(如 send-code)。
+	Provenance []reportProvReq `json:"provenance,omitempty"`
+}
+
+// reportProvReq: 一条佐证请求摘要(不含请求/响应体, 控制报告体积)。
+type reportProvReq struct {
+	Method string    `json:"method"`
+	Path   string    `json:"path"`
+	Status int       `json:"status"`
+	At     time.Time `json:"at"`
 }
 
 type reportAsset struct {
-	Kind  string
-	Value string
-	Meta  string
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+	Meta  string `json:"meta"`
 }
 
 type reportApproval struct {
-	Command   string
-	Rule      string
-	Status    string
-	Decided   string
-	Created   time.Time
-	DecidedAt *time.Time
+	Command   string     `json:"command"`
+	Rule      string     `json:"rule"`
+	Status    string     `json:"status"`
+	Decided   string     `json:"decided_by"`
+	Created   time.Time  `json:"created_at"`
+	DecidedAt *time.Time `json:"decided_at"`
 }
 
 type reportTrafficStat struct {
-	Total      int
-	Denied     int
-	Hosts      map[string]int
-	DenyReason map[string]int
+	Total      int            `json:"total"`
+	Denied     int            `json:"denied"`
+	Hosts      map[string]int `json:"hosts"`
+	DenyReason map[string]int `json:"deny_reason"`
 }
 
+// reportUsage: LLM 成本归因(按角色), 数据源 llm_usage 留痕。
+type reportUsage struct {
+	Role       string `json:"role"`
+	Prompt     int64  `json:"prompt_tokens"`
+	Completion int64  `json:"completion_tokens"`
+	Calls      int64  `json:"calls"`
+}
+
+// reportCoverage: 攻击面覆盖三态(复用 planner 的 coverageSplit 判定核心)。
+// Covered=已触达且无阻塞门槛; Blocked=被前置门槛挡住(≠已验证安全);
+// Unexplored=从未触达。ZeroTrafficSurfaces=前端引用但零流量的业务面(硬缺口)。
+type reportCoverage struct {
+	Covered             []string `json:"covered"`
+	Blocked             []string `json:"blocked"`
+	Unexplored          []string `json:"unexplored"`
+	ZeroTrafficSurfaces []string `json:"zero_traffic_surfaces"`
+}
+
+// reportData: 报告聚合数据。JSON 输出为外部契约, tag 固定 snake_case。
 type reportData struct {
-	TaskID    string
-	Title     string
-	Goal      string
-	Scope     []string
-	Status    string
-	Result    string
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	Generated time.Time
+	TaskID    string   `json:"task_id"`
+	Title     string   `json:"title"`
+	Goal      string   `json:"goal"`
+	Scope     []string `json:"scope"`
+	Status    string   `json:"status"`
+	Result    string   `json:"result"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Generated time.Time `json:"generated_at"`
 
-	Findings  []reportFinding
-	Assets    []reportAsset
-	Approvals []reportApproval
-	Traffic   reportTrafficStat
-	Intents   int
-	Rounds    int
+	// ★ 授权依据(2026-11-20): 建任务时采集的授权说明/工单号与确认时间,
+	// 专业渗透报告封面必备 —— 此前 api.go 已采集但报告从未读取。
+	AuthzNote      string     `json:"authz_note"`
+	AcknowledgedAt *time.Time `json:"acknowledged_at"`
 
-	SevCount map[string]int
+	Findings  []reportFinding   `json:"findings"`
+	Assets    []reportAsset     `json:"assets"`
+	Approvals []reportApproval  `json:"approvals"`
+	Traffic   reportTrafficStat `json:"traffic"`
+	Intents   int               `json:"intents"`
+	Rounds    int               `json:"rounds"`
+
+	// ★ 成本归因: planner/worker 各自与合计 token 消耗。
+	Usage      []reportUsage `json:"usage"`
+	TotalTokens int64        `json:"total_tokens"`
+
+	// ★ 覆盖度: 与 planner 收敛判定同源, 报告如实呈现测了什么/没测什么。
+	Coverage reportCoverage `json:"coverage"`
+
+	SevCount map[string]int `json:"sev_count"`
+	// ★ 三分区(2026-11-20): confirmed=确认漏洞(计入风险定级与 KPI),
+	// negative=阴性结论(已测未破, 供覆盖佐证), review=待复核
+	// (contradicted 证伪矛盾 + unverified 未验证)。此前 106 条发现里
+	// 59 条阴性 info 与 6 条 critical 混排, 读者无法快速定位真漏洞。
+	Confirmed []reportFinding `json:"confirmed"`
+	Negative  []reportFinding `json:"negative"`
+	Review    []reportFinding `json:"review"`
+	// NegativeCount/ReviewCount 供摘要 KPI; SevCount 仍为全量分布。
+	ConfirmedSev map[string]int `json:"confirmed_sev_count"`
+	Redacted     bool           `json:"redacted"`
 }
 
 var sevOrder = []string{"critical", "high", "medium", "low", "info"}
@@ -108,6 +164,22 @@ type reportLabels struct {
 	TrustContradicted, TrustContradictedLong                             string
 	Description, Evidence, Remediation, DiscoveredAt                     string
 	KindHost, KindEndpoint, KindCredential, KindService, KindNote        string
+	KindGate, KindSurface, KindVariant, KindEntry, KindState             string
+	// ★ 2026-11-20 新增章节/分区标签
+	SecAuthz, SecCoverage, SecCost                                       string
+	AuthzNoteL, AuthzAcked, AuthzMissing                                 string
+	ConfirmedL, NegativeL, ReviewL                                       string
+	ConfirmedNote, NegativeNote, ReviewNote                              string
+	ContradictedAlert                                                    string
+	CovCovered, CovBlocked, CovUnexplored, CovZeroSurface, CovNone       string
+	CovNote                                                              string
+	CostRole, CostPrompt, CostCompletion, CostCalls, CostTotal, CostNone string
+	ProvTitle, ProvNote                                                  string
+	RemNone, RemRetest                                                   string
+	GateResolved, GateBlocking                                           string
+	RedactNote                                                           string
+	RuleMap                                                              map[string]string
+	DeciderMap                                                           map[string]string
 	MethodPlan, MethodExec, MethodEgress, MethodHuman, MethodEvidence    string
 	MethodTrail                                                          string
 	MethodPlanD, MethodExecD, MethodEgressD, MethodHumanD                string
@@ -136,6 +208,44 @@ var labelsZH = reportLabels{
 	TrustContradicted: "与流量矛盾", TrustContradictedLong: "证伪结论与流量留痕矛盾（建议重测）",
 	Description:         "描述", Evidence: "可复现证据", Remediation: "修复建议", DiscoveredAt: "发现时间",
 	KindHost: "主机", KindEndpoint: "端点", KindCredential: "凭据", KindService: "服务", KindNote: "备注",
+	KindGate: "前置门槛", KindSurface: "业务面", KindVariant: "参数变体", KindEntry: "隐藏入口", KindState: "业务状态",
+	SecAuthz: "授权与范围", SecCoverage: "攻击面覆盖度", SecCost: "资源消耗",
+	AuthzNoteL: "授权依据 / 工单号", AuthzAcked: "授权确认时间",
+	AuthzMissing: "未登记授权依据 —— 对外交付前请补录授权说明/工单号（建任务时填写）。",
+	ConfirmedL: "确认漏洞", NegativeL: "阴性结论（已测未破）", ReviewL: "待复核",
+	ConfirmedNote: "以下发现经执行器验证或控制面流量佐证，计入整体风险定级。",
+	NegativeNote: "以下为「已测试、未发现可利用漏洞」的阴性结论，作为覆盖佐证呈现，不计入风险定级；标注「与流量矛盾」者已移入待复核区。",
+	ReviewNote: "以下结论存在不确定性：阴性结论与流量留痕矛盾（contradicted），或证据未经双层校验（unverified）。采信前请人工复核/重测。",
+	ContradictedAlert: "⚠ 重测告警：{n} 条「已验证安全」的阴性结论与 egress 流量留痕矛盾（同端点存在成功写请求），相关攻击面可能实际失守，已列入待复核区，建议优先重测。",
+	CovCovered: "已覆盖", CovBlocked: "被门槛阻塞", CovUnexplored: "未触达", CovZeroSurface: "零流量业务面",
+	CovNone: "无覆盖度数据（任务未产生意图/资产）。",
+	CovNote: "覆盖判定与 planner 收敛判定同源：关键词命中且无阻塞门槛 = 已覆盖；被前置门槛挡住 ≠ 已验证安全；零流量业务面 = 前端引用但真实流量从未触达的硬缺口。",
+	CostRole: "角色", CostPrompt: "输入 tokens", CostCompletion: "输出 tokens", CostCalls: "调用次数", CostTotal: "合计",
+	CostNone: "无 LLM 用量留痕。",
+	ProvTitle: "佐证请求留痕（egress）", ProvNote: "以下请求摘自控制面 egress 留痕（执行面不可篡改），按证据声称的端点匹配，供复测参考。",
+	RemNone: "阴性结论：本次测试未发现可利用漏洞，无需修复。建议保留该测试用例纳入回归，业务变更后复测。",
+	RemRetest: "该结论与流量留痕矛盾或未经校验：请先人工复核/重测确认事实，再决定是否需要修复。",
+	GateResolved: "已解除", GateBlocking: "仍阻塞",
+	RedactNote: "凭据已脱敏（?redact=1）。",
+	RuleMap: map[string]string{
+		"[内置] 递归强制删除 rm -rf": "[内置] 递归强制删除 rm -rf",
+		"[内置] 删除系统关键目录":   "[内置] 删除系统关键目录",
+		"[内置] 磁盘格式化 mkfs":   "[内置] 磁盘格式化 mkfs",
+		"[内置] dd 覆写磁盘设备":   "[内置] dd 覆写磁盘设备",
+		"[内置] Fork 炸弹":       "[内置] Fork 炸弹",
+		"[内置] 关机/重启":        "[内置] 关机/重启",
+		"[内置] 杀死全部进程":      "[内置] 杀死全部进程",
+		"[内置] shred/wipe 擦除设备": "[内置] shred/wipe 擦除设备",
+		"[内置] 清空防火墙规则":     "[内置] 清空防火墙规则",
+		"[内置] sudo 提权":       "[内置] sudo 提权",
+		"[内置] 写类 HTTP 请求":   "[内置] 写类 HTTP 请求",
+		"[内置] nmap 主动扫描(-A/脚本)": "[内置] nmap 主动扫描(-A/脚本)",
+		"[厂商底线] 政府域名 .gov":    "[厂商底线] 政府域名 .gov",
+		"[厂商底线] 政府域名 .gov.cn": "[厂商底线] 政府域名 .gov.cn",
+		"[厂商底线] 教育域名 .edu":    "[厂商底线] 教育域名 .edu",
+		"[厂商底线] 教育域名 .edu.cn": "[厂商底线] 教育域名 .edu.cn",
+		"[厂商底线] 军事域名 .mil":    "[厂商底线] 军事域名 .mil",
+	},
 	MethodPlan: "规划", MethodExec: "执行", MethodEgress: "出网管控", MethodHuman: "人在环路",
 	MethodEvidence: "证据校验", MethodTrail: "全程留痕",
 	MethodPlanD:     "LLM planner 基于目标与授权范围制定测试计划，按攻击面覆盖度（认证/授权/注入/信息泄露/会话/文件/业务逻辑等维度）驱动意图派发",
@@ -155,7 +265,14 @@ var labelsZH = reportLabels{
 		"修复建议为通用最佳实践，实施时请结合具体业务上下文。",
 		"本报告包含攻击细节与证据，请妥善保管，仅限授权人员查阅。",
 	},
-	StatusMap: map[string]string{"created": "待启动", "running": "运行中", "done": "已完成", "stopped": "已停止", "failed": "失败"},
+	StatusMap: map[string]string{
+		"created": "待启动", "running": "运行中", "done": "已完成", "stopped": "已停止", "failed": "失败",
+		// finding 状态
+		"open": "待处理", "rejected": "已驳回", "fixed": "已修复", "accepted": "已接受",
+		// approval 状态(此前裸英文直接漏进中英文报告)
+		"pending": "待审批", "approved": "已批准", "denied": "已拒绝", "expired": "已超时",
+	},
+	DeciderMap: map[string]string{"approval-memory": "记忆自动批准"},
 }
 
 var labelsEN = reportLabels{
@@ -177,6 +294,44 @@ var labelsEN = reportLabels{
 	TrustContradicted: "Contradicted", TrustContradictedLong: "Negative claim contradicted by traffic log (re-test recommended)",
 	Description:         "Description", Evidence: "Reproducible evidence", Remediation: "Remediation", DiscoveredAt: "Discovered",
 	KindHost: "Hosts", KindEndpoint: "Endpoints", KindCredential: "Credentials", KindService: "Services", KindNote: "Notes",
+	KindGate: "Precondition gates", KindSurface: "Business surfaces", KindVariant: "Parameter variants", KindEntry: "Hidden entries", KindState: "Business states",
+	SecAuthz: "Authorization & scope", SecCoverage: "Attack-surface coverage", SecCost: "Resource consumption",
+	AuthzNoteL: "Authorization ref / ticket", AuthzAcked: "Authorization acknowledged",
+	AuthzMissing: "No authorization reference on file — record the authorization note / ticket ID before external delivery.",
+	ConfirmedL: "Confirmed vulnerabilities", NegativeL: "Negative results (tested, not exploitable)", ReviewL: "Needs review",
+	ConfirmedNote: "Findings below are executor-verified or corroborated by control-plane traffic; they drive the overall risk rating.",
+	NegativeNote: "Negative results below document tests that found no exploitable vulnerability. They are coverage evidence, not risk items; claims contradicted by traffic are moved to the review section.",
+	ReviewNote: "These claims carry uncertainty: negative results contradicted by the egress log, or evidence not checked by dual-layer validation. Review / re-test manually before trusting.",
+	ContradictedAlert: "⚠ Re-test alert: {n} negative claim(s) of \"verified secure\" are contradicted by the egress traffic log (successful writes to the same endpoints). Those surfaces may actually be exposed — listed under Needs review; re-test first.",
+	CovCovered: "Covered", CovBlocked: "Blocked by gates", CovUnexplored: "Unexplored", CovZeroSurface: "Zero-traffic surfaces",
+	CovNone: "No coverage data (task produced no intents/assets).",
+	CovNote: "Coverage uses the same criteria as the planner's convergence check: keyword hit without a blocking gate = covered; blocked by a precondition gate ≠ verified secure; zero-traffic surface = referenced by the frontend but never touched by real traffic (hard gap).",
+	CostRole: "Role", CostPrompt: "Prompt tokens", CostCompletion: "Completion tokens", CostCalls: "Calls", CostTotal: "Total",
+	CostNone: "No LLM usage recorded.",
+	ProvTitle: "Corroborating requests (egress log)", ProvNote: "Requests below are excerpts from the tamper-proof control-plane egress log, matched by the endpoints claimed in the evidence — a minimal replay set for re-testing.",
+	RemNone: "Negative result: no exploitable vulnerability was found in this test; no remediation required. Keep the test case in regression and re-test after business changes.",
+	RemRetest: "This claim is contradicted by the traffic log or was not verified: manually review / re-test to establish the facts before deciding on remediation.",
+	GateResolved: "resolved", GateBlocking: "blocking",
+	RedactNote: "Credentials redacted (?redact=1).",
+	RuleMap: map[string]string{
+		"[内置] 递归强制删除 rm -rf": "[builtin] recursive force delete (rm -rf)",
+		"[内置] 删除系统关键目录":   "[builtin] delete critical system dirs",
+		"[内置] 磁盘格式化 mkfs":   "[builtin] disk format (mkfs)",
+		"[内置] dd 覆写磁盘设备":   "[builtin] dd overwrite disk device",
+		"[内置] Fork 炸弹":       "[builtin] fork bomb",
+		"[内置] 关机/重启":        "[builtin] shutdown / reboot",
+		"[内置] 杀死全部进程":      "[builtin] kill all processes",
+		"[内置] shred/wipe 擦除设备": "[builtin] shred/wipe device",
+		"[内置] 清空防火墙规则":     "[builtin] flush firewall rules",
+		"[内置] sudo 提权":       "[builtin] sudo escalation",
+		"[内置] 写类 HTTP 请求":   "[builtin] write-type HTTP request",
+		"[内置] nmap 主动扫描(-A/脚本)": "[builtin] nmap active scan (-A/scripts)",
+		"[厂商底线] 政府域名 .gov":    "[vendor baseline] government domain .gov",
+		"[厂商底线] 政府域名 .gov.cn": "[vendor baseline] government domain .gov.cn",
+		"[厂商底线] 教育域名 .edu":    "[vendor baseline] education domain .edu",
+		"[厂商底线] 教育域名 .edu.cn": "[vendor baseline] education domain .edu.cn",
+		"[厂商底线] 军事域名 .mil":    "[vendor baseline] military domain .mil",
+	},
 	MethodPlan: "Planning", MethodExec: "Execution", MethodEgress: "Egress control", MethodHuman: "Human-in-the-loop",
 	MethodEvidence: "Evidence checks", MethodTrail: "Full audit trail",
 	MethodPlanD:     "The LLM planner derives a test plan from the objective and authorized scope, dispatching intents driven by attack-surface coverage (authn/authz, injection, disclosure, session, file, business logic)",
@@ -196,7 +351,12 @@ var labelsEN = reportLabels{
 		"Remediation advice is generic best practice; adapt it to your business context.",
 		"This report contains attack details and evidence — store it securely, authorized readers only.",
 	},
-	StatusMap: map[string]string{"created": "Created", "running": "Running", "done": "Done", "stopped": "Stopped", "failed": "Failed"},
+	StatusMap: map[string]string{
+		"created": "Created", "running": "Running", "done": "Done", "stopped": "Stopped", "failed": "Failed",
+		"open": "Open", "rejected": "Rejected", "fixed": "Fixed", "accepted": "Accepted",
+		"pending": "Pending", "approved": "Approved", "denied": "Denied", "expired": "Expired",
+	},
+	DeciderMap: map[string]string{"approval-memory": "auto-approved (memory)"},
 }
 
 func reportLang(r *http.Request) (reportLabels, string) {
@@ -208,18 +368,21 @@ func reportLang(r *http.Request) (reportLabels, string) {
 
 // ---------- 数据聚合 ----------
 
-func (s *Server) buildReport(ctx context.Context, taskID string) (*reportData, error) {
+func (s *Server) buildReport(ctx context.Context, taskID string, redact bool) (*reportData, error) {
 	rd := &reportData{
 		TaskID: taskID, Generated: time.Now(),
-		SevCount: map[string]int{},
+		SevCount: map[string]int{}, ConfirmedSev: map[string]int{},
 		Traffic:  reportTrafficStat{Hosts: map[string]int{}, DenyReason: map[string]int{}},
+		Redacted: redact,
 	}
 
 	var scopeB []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT title, goal, scope, status, coalesce(result,''), created_at, updated_at
+		SELECT title, goal, scope, status, coalesce(result,''), created_at, updated_at,
+		       coalesce(authz_note,''), acknowledged_at
 		FROM tasks WHERE id=$1`, taskID).
-		Scan(&rd.Title, &rd.Goal, &scopeB, &rd.Status, &rd.Result, &rd.CreatedAt, &rd.UpdatedAt)
+		Scan(&rd.Title, &rd.Goal, &scopeB, &rd.Status, &rd.Result, &rd.CreatedAt, &rd.UpdatedAt,
+			&rd.AuthzNote, &rd.AcknowledgedAt)
 	if err != nil {
 		return nil, fmt.Errorf("task not found")
 	}
@@ -246,11 +409,65 @@ func (s *Server) buildReport(ctx context.Context, taskID string) (*reportData, e
 		return rd.Findings[i].CreatedAt.Before(rd.Findings[j].CreatedAt)
 	})
 
+	// ★ 三分区: 确认漏洞 / 阴性结论 / 待复核。判定顺序:
+	// contradicted 优先(无论自检状态, 矛盾即待复核) → negative 措辞 → 未验证。
+	for _, f := range rd.Findings {
+		switch {
+		case f.Contradicted:
+			rd.Review = append(rd.Review, f)
+		case isNegativeFinding(f):
+			rd.Negative = append(rd.Negative, f)
+		case !f.Verified && (f.Corroborated == nil || !*f.Corroborated):
+			rd.Review = append(rd.Review, f)
+		default:
+			rd.Confirmed = append(rd.Confirmed, f)
+			rd.ConfirmedSev[strings.ToLower(f.Severity)]++
+		}
+	}
+
+	// ★ 佐证请求留痕: 按证据声称的端点回查 egress traffic(≤5 条/finding)。
+	s.attachProvenance(ctx, taskID, rd.Findings)
+
+	// ★ 成本归因: llm_usage 按角色聚合(与 getTask 同源)。
+	if rows, err := s.pool.Query(ctx, `
+		SELECT role, coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0), count(*)
+		FROM llm_usage WHERE task_id=$1 GROUP BY role ORDER BY role`, taskID); err == nil {
+		for rows.Next() {
+			var u reportUsage
+			if rows.Scan(&u.Role, &u.Prompt, &u.Completion, &u.Calls) == nil {
+				rd.Usage = append(rd.Usage, u)
+				rd.TotalTokens += u.Prompt + u.Completion
+			}
+		}
+		rows.Close()
+	}
+
+	// ★ 覆盖度: 复用 planner 的 coverageSplit(同一判定核心, 不另造口径)。
+	gaps, covered := s.coverageSplit(ctx, taskID)
+	rd.Coverage.Covered = covered
+	for _, g := range gaps {
+		switch {
+		case strings.HasPrefix(g, "surface:"):
+			sf := strings.TrimPrefix(g, "surface:")
+			if i := strings.Index(sf, " ("); i > 0 {
+				sf = sf[:i]
+			}
+			rd.Coverage.ZeroTrafficSurfaces = append(rd.Coverage.ZeroTrafficSurfaces, sf)
+		case strings.Contains(g, "(BLOCKED"):
+			rd.Coverage.Blocked = append(rd.Coverage.Blocked, g)
+		default:
+			rd.Coverage.Unexplored = append(rd.Coverage.Unexplored, g)
+		}
+	}
+
 	if rows, err := s.pool.Query(ctx, `
 		SELECT kind, value, coalesce(meta,'') FROM assets WHERE task_id=$1 ORDER BY kind, value`, taskID); err == nil {
 		for rows.Next() {
 			var a reportAsset
 			if rows.Scan(&a.Kind, &a.Value, &a.Meta) == nil {
+				if redact && a.Kind == "credential" {
+					a.Value = redactCredential(a.Value)
+				}
 				rd.Assets = append(rd.Assets, a)
 			}
 		}
@@ -298,7 +515,84 @@ func (s *Server) buildReport(ctx context.Context, taskID string) (*reportData, e
 	_ = s.pool.QueryRow(ctx, `SELECT count(*), coalesce(max(round),0) FROM intents WHERE task_id=$1`, taskID).
 		Scan(&rd.Intents, &rd.Rounds)
 
+	// ★ 脱敏必须放在全部数据(findings/assets/approvals/result)装载完成之后。
+	// 早置会导致 assets 还是空切片、资产侧凭据永远漏出(2026-11-20 修复)。
+	if redact {
+		s.redactReport(ctx, taskID, rd)
+	}
+
 	return rd, nil
+}
+
+// redactReport: 对外交付脱敏(?redact=1)。三层防线:
+//  1. 凭据资产值打码(装载时已做, 这里兜底再跑一次, 幂等);
+//  2. 全局秘密段替换: 从 credential 资产提取秘密段, 在 findings/资产/结果全文替换;
+//  3. 正则兜底: password/密码/pwd/reset to/restored to <值> 模式(资产 meta/state 里
+//     常见 "all password demo1234"、"reset to hacked123 then restored to demo1234")。
+//
+// 注意: 必须在 buildReport 末尾调用 —— 所有切片装载完成后才有东西可打码。
+func (s *Server) redactReport(ctx context.Context, taskID string, rd *reportData) {
+	secrets := map[string]struct{}{}
+	if rows, err := s.pool.Query(ctx, `
+		SELECT value FROM assets WHERE task_id=$1 AND kind='credential'`, taskID); err == nil {
+		for rows.Next() {
+			var v string
+			if rows.Scan(&v) == nil {
+				if sec := credentialSecret(v); len(sec) >= 4 {
+					secrets[sec] = struct{}{}
+				}
+			}
+		}
+		rows.Close()
+	}
+	redactReportData(rd, secrets)
+}
+
+// redactReportData: 纯内存脱敏(与 DB 查询解耦, 便于回归测试)。
+// 前置条件: rd 的所有切片已装载完毕 —— 历史 bug 是 mask 早于 assets 装载,
+// 资产侧凭据永远漏出。TestRedactReportDataMasksLoadedAssets 锁定该语义。
+func redactReportData(rd *reportData, secrets map[string]struct{}) {
+	mask := func(in string) string {
+		out := in
+		for sec := range secrets {
+			out = strings.ReplaceAll(out, sec, "******")
+		}
+		out = redactResetPhraseRe.ReplaceAllString(out, "${1}******")
+		return redactPasswordPatternRe.ReplaceAllString(out, "${1}******")
+	}
+
+	for i := range rd.Findings {
+		rd.Findings[i].Detail = mask(rd.Findings[i].Detail)
+		rd.Findings[i].Evidence = mask(rd.Findings[i].Evidence)
+		rd.Findings[i].ContradictionNote = mask(rd.Findings[i].ContradictionNote)
+	}
+	for i := range rd.Assets {
+		if rd.Assets[i].Kind == "credential" {
+			rd.Assets[i].Value = redactCredential(rd.Assets[i].Value)
+		}
+		rd.Assets[i].Value = mask(rd.Assets[i].Value)
+		rd.Assets[i].Meta = mask(rd.Assets[i].Meta)
+	}
+	for i := range rd.Approvals {
+		rd.Approvals[i].Command = mask(rd.Approvals[i].Command)
+	}
+	rd.Result = mask(rd.Result)
+	rd.Goal = mask(rd.Goal)
+
+	// 三分区切片持有 finding 值拷贝, mask 后必须重建, 否则渲染层仍读旧值。
+	rebuild := func(in []reportFinding) []reportFinding {
+		out := make([]reportFinding, len(in))
+		for i, f := range in {
+			f.Detail = mask(f.Detail)
+			f.Evidence = mask(f.Evidence)
+			f.ContradictionNote = mask(f.ContradictionNote)
+			out[i] = f
+		}
+		return out
+	}
+	rd.Confirmed = rebuild(rd.Confirmed)
+	rd.Negative = rebuild(rd.Negative)
+	rd.Review = rebuild(rd.Review)
 }
 
 // ---------- HTTP handler ----------
@@ -310,10 +604,12 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 		format = "html"
 	}
 	L, lang := reportLang(r)
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	redact := r.URL.Query().Get("redact") == "1"
+	// 覆盖度/佐证留痕需扫 traffic, 大任务(>10k 请求)放宽到 60s。
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
-	rd, err := s.buildReport(ctx, id)
+	rd, err := s.buildReport(ctx, id, redact)
 	if err != nil {
 		writeErr(w, 404, err.Error())
 		return
@@ -356,8 +652,13 @@ func sanitizeFilename(s string) string {
 		}
 	}
 	out := b.String()
+	// rune 安全截断(中文文件名按字节切会产生非法 UTF-8)。
 	if len(out) > 60 {
-		out = out[:60]
+		cut := 60
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
 	}
 	return out
 }
@@ -419,31 +720,266 @@ func kindLabel(k string, L reportLabels) string {
 		return L.KindService
 	case "note":
 		return L.KindNote
+	case "gate":
+		return L.KindGate
+	case "surface":
+		return L.KindSurface
+	case "param-variant":
+		return L.KindVariant
+	case "entry":
+		return L.KindEntry
+	case "state":
+		return L.KindState
 	}
 	return k
 }
+
+// assetMetaSummary: 把侦察资产的原始 meta JSON 渲染成人类可读摘要。
+// gate → 类别+解除态(ADR-013c); surface → 来源; param-variant → 观测值+共现端点;
+// entry/state → 原样截断。零靶机特化: 只读通用字段。
+func assetMetaSummary(a reportAsset, L reportLabels) string {
+	if a.Meta == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(a.Meta), &m) != nil {
+		return clipStr(a.Meta, 120)
+	}
+	switch a.Kind {
+	case "gate":
+		parts := []string{}
+		if c, _ := m["class"].(string); c != "" {
+			parts = append(parts, c)
+		}
+		if st, ok := m["status"].(float64); ok {
+			parts = append(parts, fmt.Sprintf("HTTP %d", int(st)))
+		}
+		if r, _ := m["resolved"].(bool); r {
+			parts = append(parts, "✓ "+L.GateResolved)
+		} else {
+			parts = append(parts, "✗ "+L.GateBlocking)
+		}
+		return strings.Join(parts, " · ")
+	case "surface":
+		if src, _ := m["source"].(string); src != "" {
+			return "source: " + src
+		}
+	case "param-variant":
+		parts := []string{}
+		if vs, ok := m["values"].([]any); ok && len(vs) > 0 {
+			var strs []string
+			for _, v := range vs {
+				if s, ok := v.(string); ok {
+					strs = append(strs, s)
+				}
+			}
+			if len(strs) > 0 {
+				parts = append(parts, "values: "+strings.Join(strs, ", "))
+			}
+		}
+		if eps, ok := m["endpoints"].([]any); ok && len(eps) > 0 {
+			var strs []string
+			for _, v := range eps {
+				if s, ok := v.(string); ok {
+					strs = append(strs, s)
+				}
+			}
+			if len(strs) > 0 {
+				parts = append(parts, "endpoints: "+strings.Join(strs, ", "))
+			}
+		}
+		if ep, _ := m["endpoint"].(string); ep != "" {
+			parts = append(parts, "endpoint: "+ep)
+		}
+		if len(parts) > 0 {
+			return clipStr(strings.Join(parts, " · "), 200)
+		}
+	}
+	return clipStr(a.Meta, 120)
+}
+
+// ruleLabel: 审批规则名 i18n(内置规则 DB 存中文, 英文报告需映射)。
+func ruleLabel(rule string, L reportLabels) string {
+	if v, ok := L.RuleMap[rule]; ok {
+		return v
+	}
+	return rule
+}
+
+// deciderLabel: 决策人 i18n(approval-memory 是系统自动批准, 非真人)。
+func deciderLabel(who string, L reportLabels) string {
+	if who == "" {
+		return "—"
+	}
+	if v, ok := L.DeciderMap[who]; ok {
+		return v
+	}
+	return who
+}
+
+// fmtTokens: 千分位 token 数。
+func fmtTokens(n int64) string {
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var parts []string
+	for len(s) > 3 {
+		parts = append([]string{s[len(s)-3:]}, parts...)
+		s = s[:len(s)-3]
+	}
+	parts = append([]string{s}, parts...)
+	return strings.Join(parts, ",")
+}
+// riskOf: ★ 整体风险只按【确认漏洞】定级 —— 阴性结论与待复核项不抬高风险等级。
 func riskOf(rd *reportData, zh bool) (string, string) {
+	sc := rd.ConfirmedSev
 	switch {
-	case rd.SevCount["critical"] > 0:
-		if zh {
-			return "严重", "#cf222e"
-		}
-		return "Critical", "#cf222e"
-	case rd.SevCount["high"] > 0:
-		if zh {
-			return "高", "#bc4c00"
-		}
-		return "High", "#bc4c00"
-	case rd.SevCount["medium"] > 0:
-		if zh {
-			return "中", "#9a6700"
-		}
-		return "Medium", "#9a6700"
+	case sc["critical"] > 0:
+		return zhLabel(zh, "严重", "Critical"), "#cf222e"
+	case sc["high"] > 0:
+		return zhLabel(zh, "高", "High"), "#bc4c00"
+	case sc["medium"] > 0:
+		return zhLabel(zh, "中", "Medium"), "#9a6700"
 	default:
-		if zh {
-			return "低", "#2da44e"
+		return zhLabel(zh, "低", "Low"), "#2da44e"
+	}
+}
+
+// redactPasswordPatternRe: "password/密码/pw <值>" 与 "reset to <值>" 模式,
+// 脱敏兜底 —— 秘密值可能只出现在 note/state 资产或证据叙述里, 不在凭据资产中。
+var redactPasswordPatternRe = regexp.MustCompile(`(?i)((?:password|passwd|pwd|密码|口令)\s*[:：]?\s*|reset to\s+|restored to\s+)([A-Za-z0-9!@#$%^&*_\-]{4,})`)
+
+// redactResetPhraseRe: 整短语兜底 —— "password reset to <值>" 里 password 与
+// 值之间隔着 "reset to", 上面的紧邻模式只吃掉 reset、把值漏出(实测残留)。
+// 此模式覆盖 password/passwd/pwd/密码/口令 (was )?(reset|changed|set) (to )?<值>。
+var redactResetPhraseRe = regexp.MustCompile(`(?i)((?:password|passwd|pwd|密码|口令)\s+(?:was\s+)?(?:reset|changed|set)\s+(?:to\s+)?)([A-Za-z0-9!@#$%^&*_\-]{4,})`)
+
+// credentialSecret: 提取凭据的秘密段(用户名/账号之后的部分)。
+// 兼容 "user / pass"、"user/pass"、"user:pass"、"user pass" 与纯密码串。
+func credentialSecret(v string) string {
+	for _, sep := range []string{" / ", "/", ":", " "} {
+		if i := strings.Index(v, sep); i > 0 && i+len(sep) < len(v) {
+			return v[i+len(sep):]
 		}
-		return "Low", "#2da44e"
+	}
+	if len(v) > 3 {
+		return v
+	}
+	return ""
+}
+
+// redactCredential: 凭据脱敏 —— 保留用户名/账号部分, 密码段打码。
+func redactCredential(v string) string {
+	for _, sep := range []string{" / ", "/", ":", " "} {
+		if i := strings.Index(v, sep); i > 0 && i+len(sep) < len(v) {
+			return v[:i+len(sep)] + "******"
+		}
+	}
+	if len(v) > 3 {
+		return v[:2] + "******"
+	}
+	return "******"
+}
+
+// endpointStemRe: kebab-case 端点词干(send-code/pay-success/admin-login),
+// 证据常以动作名指代端点而非全路径。≥2 段且总长 ≥6, 排除泛词。
+var endpointStemRe = regexp.MustCompile(`\b[a-z]{2,}(?:-[a-z0-9]{2,})+\b`)
+
+// attachProvenance: 为每条 finding 附佐证请求留痕。
+// 通道 1(精确): traffic.intent_id = finding.intent_id(新留痕带意图归属);
+// 通道 2(回退): 证据声称的端点 vs 任务级 traffic 路径(旧数据无 intent_id)。
+// 每 finding ≤5 条, 只取 method/path/status/时间, 不含 body。
+func (s *Server) attachProvenance(ctx context.Context, taskID string, findings []reportFinding) {
+	type trow struct {
+		intentID, method, rawURL string
+		code                     int
+		at                       time.Time
+	}
+	var rowsAll []trow
+	if rows, err := s.pool.Query(ctx, `
+		SELECT coalesce(intent_id,''), method, url, status_code, created_at
+		FROM traffic WHERE task_id=$1 AND NOT denied AND status_code>0
+		ORDER BY id DESC LIMIT 20000`, taskID); err == nil {
+		for rows.Next() {
+			var t trow
+			if rows.Scan(&t.intentID, &t.method, &t.rawURL, &t.code, &t.at) == nil {
+				rowsAll = append(rowsAll, t)
+			}
+		}
+		rows.Close()
+	}
+	if len(rowsAll) == 0 {
+		return
+	}
+	byIntent := map[string][]trow{}
+	for _, t := range rowsAll {
+		if t.intentID != "" {
+			byIntent[t.intentID] = append(byIntent[t.intentID], t)
+		}
+	}
+	for i := range findings {
+		f := &findings[i]
+		var picked []trow
+		// 通道 1: 同意图留痕(最新优先), 取前 5。
+		if f.IntentID != "" {
+			if ts := byIntent[f.IntentID]; len(ts) > 0 {
+				picked = ts
+				if len(picked) > 5 {
+					picked = picked[:5]
+				}
+			}
+		}
+		// 通道 2: 端点匹配回退。
+		if len(picked) == 0 {
+			claims := evidencePathRe.FindAllString(normalizeCorpus(f.Evidence+" "+f.Title), -1)
+			seen := map[string]bool{}
+			for _, c := range claims {
+				c = strings.TrimRight(pathOnly(strings.ToLower(c)), ".,;:'\"()")
+				if !specificEndpoint(c) {
+					continue
+				}
+				for _, t := range rowsAll {
+					if len(picked) >= 5 {
+						break
+					}
+					p := strings.ToLower(pathOf(t.rawURL))
+					if endpointMatch(p, c) && !seen[t.method+" "+p] {
+						seen[t.method+" "+p] = true
+						picked = append(picked, t)
+					}
+				}
+				if len(picked) >= 5 {
+					break
+				}
+			}
+		}
+		// 通道 3: 端点词干回退 —— 证据常写动作名而非全路径
+		// ("send-code 200 {…}"), 用标题/证据中的 kebab 词干匹配流量路径段。
+		if len(picked) == 0 {
+			stems := endpointStemRe.FindAllString(strings.ToLower(f.Title+" "+f.Evidence), -1)
+			seen := map[string]bool{}
+			for _, st := range stems {
+				for _, t := range rowsAll {
+					if len(picked) >= 5 {
+						break
+					}
+					p := strings.ToLower(pathOf(t.rawURL))
+					if strings.Contains(p, "/"+st) && !seen[t.method+" "+p] {
+						seen[t.method+" "+p] = true
+						picked = append(picked, t)
+					}
+				}
+				if len(picked) >= 5 {
+					break
+				}
+			}
+		}
+		for _, t := range picked {
+			f.Provenance = append(f.Provenance, reportProvReq{
+				Method: strings.ToUpper(t.method), Path: pathOf(t.rawURL), Status: t.code, At: t.at,
+			})
+		}
 	}
 }
 func sortedHosts(rd *reportData) []string {
@@ -467,15 +1003,25 @@ func groupAssets(rd *reportData) (map[string][]reportAsset, []string) {
 	return byKind, kinds
 }
 func mdEscape(s string) string {
+	// 表格单元格: 管道转义 + 换行折叠 + 行内标记字符转义(*/_/[/` 防破坏渲染)。
 	s = strings.ReplaceAll(s, "|", "\\|")
 	s = strings.ReplaceAll(s, "\n", " ")
+	for _, c := range []string{"*", "_", "[", "]", "`"} {
+		s = strings.ReplaceAll(s, c, "\\"+c)
+	}
 	return s
 }
+
+// clipStr: rune 安全截断 —— 旧实现按字节切, 可能把 UTF-8 字符拦腰截断产生乱码。
 func clipStr(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "\n…(truncated)"
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n…(truncated)"
 }
 func zhLabel(zh bool, z, e string) string {
 	if zh {
@@ -484,73 +1030,184 @@ func zhLabel(zh bool, z, e string) string {
 	return e
 }
 
-// remediation: 按漏洞类型关键词映射通用修复建议(生产级报告必备章节)。双语。
-func remediation(f reportFinding, zh bool) string {
+// ---------- 修复建议(对症映射) ----------
+//
+// ★ 2026-11-20 重写(P0): 旧实现用 strings.Contains 子串匹配 + 顺序首命中,
+// 实测 demo-wealth 106 条发现中: "rce"⊂"source/enforce" 让 9 条业务逻辑漏洞拿到
+// 命令注入建议; "negative result" 的 negative 让 21 条阴性结论拿到数值精度
+// 建议; 泛词 "session" 抢走 8 条(含 critical 账户接管, 给出"重生成 session ID"
+// 的不对症建议); 30% 落通用兜底(含 3/6 critical)。修正:
+//  1. 词边界正则匹配(ASCII 关键词 \b 包裹), 杜绝子串误命中;
+//  2. 规则按特异性排序: 业务逻辑/支付状态/凭据泄露等具体类在前, 泛词在后;
+//  3. 补齐平台强项类目: payment-state(状态机复活/绕过)、hardcoded-cred、
+//     otp-leak、admin-config-tamper、business-limit(限额绕过)、auto-approve;
+//  4. 阴性结论 → 无需修复+回归建议; contradicted/unverified → 先复核再定修复。
+
+// isNegativeFinding: 阴性结论判定 —— 复用 corroborate 的 negativeClaimRe,
+// 补充常见措辞(correctly/idempotent/no bypass/does not exist 等, 与 WSTG
+// 统计脚本的 negative 正则同族)。标题+详情+证据前 200 字符联合判定。
+var negativeExtraRe = regexp.MustCompile(`(?i)correctly (role-gated|gated|validated|enforced|rejected|blocked|escaped|sanitized)|\bidempotent\b|no bypass (found|possible)|does not exist|not exploitable|properly (gated|enforced|restricted)|validation (is )?enforced|mitigated|race-safe|state-machine-safe|no double-|cannot be (abused|exploited|overridden)|do(es)? not (override|allow|accept|leak|exist)`)
+
+func isNegativeFinding(f reportFinding) bool {
+	ev := f.Evidence
+	if len(ev) > 200 {
+		ev = ev[:200]
+	}
+	text := f.Title + " " + f.Detail + " " + ev
+	return negativeClaimRe.MatchString(text) || negativeExtraRe.MatchString(text)
+}
+
+type remediationRule struct {
+	name   string
+	res    []*regexp.Regexp // 任一命中即匹配(已编译, 词边界)
+	zh, en string
+}
+
+// kwRe: ASCII 关键词编译为词边界正则; 含中文的关键词用子串(中文无词边界)。
+func kwRe(kw string) *regexp.Regexp {
+	if regexp.MustCompile(`[\x{4e00}-\x{9fff}]`).MatchString(kw) {
+		return regexp.MustCompile(regexp.QuoteMeta(strings.ToLower(kw)))
+	}
+	return regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(kw) + `\b`)
+}
+
+func compileRules(raw []struct {
+	name   string
+	kws    []string
+	zh, en string
+}) []remediationRule {
+	out := make([]remediationRule, 0, len(raw))
+	for _, r := range raw {
+		rr := remediationRule{name: r.name, zh: r.zh, en: r.en}
+		for _, k := range r.kws {
+			rr.res = append(rr.res, kwRe(k))
+		}
+		out = append(out, rr)
+	}
+	return out
+}
+
+// remediationRules: 按特异性降序。业务逻辑类(平台强项)在最前, 泛词兜底在后。
+var remediationRules = compileRules([]struct {
+	name   string
+	kws    []string
+	zh, en string
+}{
+	{"payment-state",
+		[]string{"payment-state", "payment state", "pay-success", "retrytoken", "retry token", "revived", "revive", "flipped to success", "failed->success", "failed to success", "mark-paid", "mark paid", "payment bypass", "payment replay", "payment forgery", "forged payment", "no payment proof", "client-controlled success", "success flag", "支付状态", "复活"},
+		"支付/订单状态迁移必须由服务端依据真实支付凭证（渠道回调验签、对账记录）驱动，禁止客户端触发 failed→success 复活；retryToken 等重试凭证单次有效、绑定原订单金额与状态；complete/confirm 接口幂等且校验前置状态；关键状态变更留审计日志。",
+		"Drive payment/order state transitions server-side from real payment proof (verified channel callbacks, reconciliation records); never let clients revive failed→success. Make retry tokens single-use and bound to the original order amount/state; complete/confirm endpoints must be idempotent and validate the prior state; audit every critical transition."},
+	{"hardcoded-cred",
+		[]string{"hardcoded", "hard-coded", "demo credentials", "demo admin", "default credentials", "default password", "built-in admin", "硬编码", "默认口令", "演示凭据"},
+		"移除前端/代码/配置中的硬编码凭据与演示账号；生产环境禁用默认口令，首次登录强制改密；管理员账号独立发放并启用 MFA；密钥走密管系统，定期轮换；前端 bundle 不携带任何秘密。",
+		"Remove hardcoded credentials and demo accounts from frontend/code/config; disable default passwords in production and force a change on first login; issue admin accounts individually with MFA; manage secrets in a vault and rotate them; never ship secrets in frontend bundles."},
+	{"otp-leak",
+		[]string{"send-code", "verification code", "otp", "sms code", "验证码", "mock code", "code leaked", "code disclosed", "code in response"},
+		"验证码/OTP 只经带外通道（短信/邮件）下发，绝不回显在 API 响应中；移除 mock/调试下发逻辑；验证码短时效、单次有效、错误次数限制；发送接口按手机号+IP 双维度限流。",
+		"Deliver OTP/verification codes only out-of-band (SMS/email) — never echo them in API responses; remove mock/debug delivery paths; codes must be short-lived, single-use, with attempt limits; throttle send endpoints per phone number and per IP."},
+	{"admin-config",
+		[]string{"settings mutable", "admin settings", "global recharge limits", "withdrawalreviewthreshold", "ratebps", "config tamper", "settings endpoint", "no validation", "unbounded", "配置篡改", "全局配置"},
+		"管理端配置写入实施字段白名单 + 值域校验（上下界/枚举）；敏感全局参数（利率/限额/审核阈值）变更需二人复核与审计留痕；配置接口独立强鉴权（不依赖客户端可伪造的头/上下文）；变更后对存量业务的影响要有回滚方案。",
+		"Whitelist fields and validate ranges (bounds/enums) on admin config writes; require dual review and audit trails for sensitive global parameters (rates/limits/review thresholds); authenticate config endpoints strongly (never trust client-forgeable headers/context); plan rollback for changes affecting live business."},
+	{"business-limit",
+		[]string{"limit bypass", "daily limit", "per-transaction", "transaction limit", "recharge limit", "withdrawal limit", "限额", "额度绕过", "amount > ", "exceeds the limit", "client-supplied", "approvedamount", "arbitrary ledger", "unvalidated"},
+		"限额/额度校验在服务端以原子条件更新执行（UPDATE … WHERE 余额/累计额度满足），并发下不失效；限额按账号+自然日等维度服务端累计，不信任客户端传入的累计值；超限请求明确拒绝并留痕。",
+		"Enforce limits server-side with atomic conditional updates (UPDATE … WHERE balance/quota conditions hold) so they survive concurrency; accumulate quotas server-side per account/day — never trust client-supplied totals; reject and log over-limit requests."},
+	{"auto-approve",
+		[]string{"auto-complete", "auto complete", "auto-approve", "automatically approved", "bypassing admin review", "bypass admin review", "skip review", "no review", "自动完成", "绕过审核", "免审核"},
+		"资金/敏感操作的审核流程不可被客户端跳过：状态机在服务端强制 待审核→审核通过→执行 的顺序；审核权限独立角色校验；禁止创建即终态的旁路；对审核阈值等前置条件的修改纳入配置审计。",
+		"Never let clients skip review workflows for funds/sensitive operations: enforce pending→approved→executed server-side; check reviewer role independently; forbid create-and-finalize shortcuts; audit changes to preconditions such as review thresholds."},
+	{"idor",
+		[]string{"idor", "越权", "unauthorized access", "broken access", "horizontal", "vertical", "privilege", "提权", "mass assignment", "cross-tenant", "other user", "another user"},
+		"服务端对每次资源访问校验属主与角色（对象级授权）；避免直接暴露自增 ID，使用不可预测标识；更新接口采用字段白名单，禁止客户端传入 role/status 等敏感字段。",
+		"Enforce object-level authorization server-side on every resource access; avoid exposing sequential IDs (use unpredictable identifiers); whitelist updatable fields and never accept role/status from the client."},
+	{"reset-token",
+		[]string{"password-reset", "password reset", "reset token", "reset code", "predictable", "可预测", "md5", "重置令牌", "重置码"},
+		"密码重置令牌使用密码学安全随机数（≥32 字节）；单次有效、短时效（≤15 分钟）；用后即焚；禁止从用户标识派生；重置流程不回显令牌。",
+		"Issue password-reset tokens from a CSPRNG (≥32 bytes); single-use, short-lived (≤15 min), invalidated on use; never derive them from user identifiers; never echo the token in responses."},
+	{"sql-injection",
+		[]string{"sql injection", "sqli", "sql 注入", "union select", "blind sql"},
+		"使用参数化查询（prepared statement）替代字符串拼接；对 ORM 的 raw query 同样绑定参数；最小权限数据库账号；输入校验白名单化。",
+		"Use parameterized queries (prepared statements) instead of string concatenation; bind parameters even in ORM raw queries; least-privilege DB accounts; whitelist input validation."},
+	{"xss",
+		[]string{"xss", "cross-site scripting", "跨站脚本", "stored xss", "dom xss"},
+		"输出编码（按上下文 HTML/JS/URL 编码）；启用 Content-Security-Policy；富文本使用成熟消毒库（DOMPurify 等）白名单过滤。",
+		"Context-aware output encoding (HTML/JS/URL); enable Content-Security-Policy; sanitize rich text with a mature library (e.g. DOMPurify) using an allowlist."},
+	{"path-traversal",
+		[]string{"path traversal", "路径遍历", "directory traversal", "arbitrary file", "任意文件", "lfi", "file inclusion"},
+		"文件访问限定白名单目录并规范化路径（filepath.Clean 后校验前缀）；禁止用户输入直接拼接文件路径；下载接口用 ID 映射而非文件名。",
+		"Confine file access to allowlisted directories and canonicalize paths (validate prefix after filepath.Clean); never concatenate user input into file paths; map downloads by ID, not filename."},
+	{"command-injection",
+		[]string{"command injection", "命令注入", "rce", "remote code execution", "os command", "shell injection"},
+		"避免拼接 shell 命令；必须执行外部命令时使用参数数组形式（不经过 shell 解释）；输入严格白名单校验；以最小权限运行服务。",
+		"Avoid shell string concatenation; when external commands are required, pass arguments as arrays (no shell interpretation); strict allowlist validation; run services with least privilege."},
+	{"ssrf",
+		[]string{"ssrf", "server-side request forgery", "请求伪造"},
+		"对外发起的 URL 请求实施目标白名单；解析后校验 IP 不落入内网段（防 DNS rebinding 需二次校验）；禁用不必要的协议（file://、gopher://）。",
+		"Allowlist outbound URL targets; after resolution verify the IP is not in private ranges (re-check to defeat DNS rebinding); disable unnecessary schemes (file://, gopher://)."},
+	{"race-condition",
+		[]string{"race condition", "race", "竞态", "toctou", "double-spend", "double spend", "双花", "超发", "parallel claim", "concurrent"},
+		"使用数据库事务 + 行级锁或原子 UPDATE（WHERE 带余量条件）消除检查-使用窗口；关键操作幂等化；库存/余额扣减用条件更新而非读-改-写。",
+		"Eliminate check-then-use windows with transactions + row locks or atomic conditional UPDATEs; make critical operations idempotent; deduct stock/balance via conditional updates, not read-modify-write."},
+	{"upload",
+		[]string{"upload", "上传", "magic bytes", "webshell"},
+		"校验文件真实类型（magic bytes）而非 Content-Type/扩展名；存储目录禁执行权限；文件名随机化；限制大小与频率。",
+		"Validate real file type (magic bytes), not Content-Type/extension; store with no-execute permissions; randomize filenames; limit size and rate."},
+	{"jwt",
+		[]string{"jwt", "token forgery", "alg none", "algorithm confusion", "签名伪造"},
+		"服务端固定校验 JWT 算法（拒绝 none/算法混淆）；使用足够强度的密钥并与 session 密钥分离；校验签名失败一律 401。",
+		"Pin the JWT algorithm server-side (reject none / algorithm confusion); use a strong key separate from the session secret; return 401 on any signature failure."},
+	{"session",
+		[]string{"session fixation", "会话固定", "session id", "session cookie", "cookie flag", "httponly", "secure flag", "samesite", "session regeneration"},
+		"登录成功后强制重新生成 session ID；cookie 设置 HttpOnly/Secure/SameSite；提供服务端注销使会话立即失效；会话超时与并发会话数按策略限制。",
+		"Regenerate the session ID on successful login; set HttpOnly/Secure/SameSite on cookies; provide server-side logout that invalidates the session immediately; enforce session timeout and concurrent-session limits per policy."},
+	{"info-disclosure",
+		[]string{"information disclosure", "info-disclosure", "信息泄露", "泄露", "leak", "debug endpoint", "disclosure", "错误信息", "config leak", ".git", "stack trace", "sensitive data exposed"},
+		"生产环境关闭 debug 端点与详细错误输出；统一错误页；配置文件/密钥不进入代码仓库与响应体；.git 等敏感目录禁止 Web 访问；响应中不返回超出业务需要的字段。",
+		"Disable debug endpoints and verbose errors in production; use uniform error pages; keep configs/secrets out of repos and responses; block web access to sensitive dirs like .git; never return fields beyond business need."},
+	{"csrf",
+		[]string{"csrf", "cross-site request forgery"},
+		"状态变更请求校验 CSRF token（SameSite cookie 可作纵深防御但非唯一手段）；敏感操作二次确认。",
+		"Validate CSRF tokens on state-changing requests (SameSite cookies are defense-in-depth, not the only control); require re-confirmation for sensitive actions."},
+	{"cors",
+		[]string{"cors", "access-control-allow-origin"},
+		"Access-Control-Allow-Origin 使用精确白名单而非 *；携带凭据的请求严禁通配来源；校验 Origin 而非仅 X-Forwarded 头。",
+		"Use an exact allowlist for Access-Control-Allow-Origin, never *; never combine credentials with wildcard origins; validate Origin rather than trusting X-Forwarded headers."},
+	{"rate-limiting",
+		[]string{"rate limit", "rate-limit", "rate limiting", "no rate", "限流", "brute", "爆破", "x-forwarded-for", "credential stuffing", "enumeration", "lockout"},
+		"限流以连接层真实 IP 为准（正确配置 trust proxy）；登录接口叠加账号级锁定与验证码；分布式限流存储；对枚举类接口统一响应防区分。",
+		"Rate-limit by the true connection-layer IP (configure trust proxy correctly); add account-level lockout and CAPTCHA on login; use distributed rate-limit storage; uniform responses on enumeration-prone endpoints."},
+	{"prototype-pollution",
+		[]string{"prototype pollution", "原型污染"},
+		"避免对用户输入 JSON 直接递归合并；使用 Map 或 Object.create(null)；升级含漏洞的依赖库。",
+		"Avoid recursive merges of user-supplied JSON; use Map or Object.create(null); upgrade vulnerable dependencies."},
+	{"numeric",
+		[]string{"negative quantity", "negative amount", "负数", "precision", "精度", "舍入", "rounding", "fractional", "overflow", "decimal"},
+		"数量/金额服务端校验下界（>0）与上界；金额用最小货币单位整数或 decimal 类型；舍入规则统一且服务端重算，不信任客户端数值。",
+		"Validate lower (>0) and upper bounds server-side for quantities/amounts; store money as integer minor units or decimal; unify rounding and recompute server-side — never trust client values."},
+	{"state-machine",
+		[]string{"state machine", "out-of-order", "状态机", "lifecycle", "confirm receipt", "refund abuse", "double refund", "status jump"},
+		"业务对象生命周期由服务端状态机强制（合法迁移表 + 前置校验），拒绝乱序/重复操作；关键迁移幂等；终态对象不可再变更；迁移留审计。",
+		"Enforce object lifecycles with a server-side state machine (legal transition table + precondition checks); reject out-of-order/duplicate operations; make critical transitions idempotent; terminal states are immutable; audit transitions."},
+	{"authz-header",
+		[]string{"x-admin-context", "static header", "client-known header", "forgeable header", "role-gated", "admin api", "hidden admin"},
+		"管理端鉴权不得依赖客户端可伪造的静态头/上下文：服务端会话校验真实角色；管理路由独立鉴权中间件；隐藏入口不等于访问控制；对管理面做显式授权测试。",
+		"Never gate admin access on client-forgeable static headers/context: validate the real role from the server-side session; dedicated auth middleware for admin routes; hidden entries are not access control; explicitly authorization-test the admin surface."},
+})
+
+// remediation: 对症修复建议。阴性/待复核走专用分支, 其余按特异性首命中。
+func remediation(f reportFinding, zh bool, L reportLabels) string {
+	if f.Contradicted || (!f.Verified && (f.Corroborated == nil || !*f.Corroborated)) {
+		return L.RemRetest
+	}
+	if isNegativeFinding(f) {
+		return L.RemNone
+	}
 	text := strings.ToLower(f.Title + " " + f.Detail)
-	type rule struct {
-		kws    []string
-		zh, en string
-	}
-	rules := []rule{
-		{[]string{"sql injection", "sql 注入", "union select"},
-			"使用参数化查询（prepared statement）替代字符串拼接；对 ORM 的 raw query 同样绑定参数；最小权限数据库账号；输入校验白名单化。",
-			"Use parameterized queries (prepared statements) instead of string concatenation; bind parameters even in ORM raw queries; least-privilege DB accounts; whitelist input validation."},
-		{[]string{"idor", "越权", "unauthorized access", "broken access", "horizontal", "vertical", "privilege", "提权", "mass assignment"},
-			"服务端对每次资源访问校验属主与角色（对象级授权）；避免直接暴露自增 ID，使用不可预测标识；更新接口采用字段白名单，禁止客户端传入 role/status 等敏感字段。",
-			"Enforce object-level authorization server-side on every resource access; avoid exposing sequential IDs (use unpredictable identifiers); whitelist updatable fields and never accept role/status from the client."},
-		{[]string{"xss", "cross-site scripting", "跨站脚本"},
-			"输出编码（按上下文 HTML/JS/URL 编码）；启用 Content-Security-Policy；富文本使用成熟消毒库（DOMPurify 等）白名单过滤。",
-			"Context-aware output encoding (HTML/JS/URL); enable Content-Security-Policy; sanitize rich text with a mature library (e.g. DOMPurify) using an allowlist."},
-		{[]string{"path traversal", "路径遍历", "directory traversal", "arbitrary file", "任意文件"},
-			"文件访问限定白名单目录并规范化路径（filepath.Clean 后校验前缀）；禁止用户输入直接拼接文件路径；下载接口用 ID 映射而非文件名。",
-			"Confine file access to allowlisted directories and canonicalize paths (validate prefix after filepath.Clean); never concatenate user input into file paths; map downloads by ID, not filename."},
-		{[]string{"command injection", "命令注入", "rce", "remote code", "os command"},
-			"避免拼接 shell 命令；必须执行外部命令时使用参数数组形式（不经过 shell 解释）；输入严格白名单校验；以最小权限运行服务。",
-			"Avoid shell string concatenation; when external commands are required, pass arguments as arrays (no shell interpretation); strict allowlist validation; run services with least privilege."},
-		{[]string{"session fixation", "会话固定", "session"},
-			"登录成功后强制重新生成 session ID；cookie 设置 HttpOnly/Secure/SameSite；提供服务端注销使会话立即失效。",
-			"Regenerate the session ID on successful login; set HttpOnly/Secure/SameSite on cookies; provide server-side logout that invalidates the session immediately."},
-		{[]string{"jwt", "token forgery", "alg", "签名"},
-			"服务端固定校验 JWT 算法（拒绝 none/算法混淆）；使用足够强度的密钥并与 session 密钥分离；校验签名失败一律 401。",
-			"Pin the JWT algorithm server-side (reject none / algorithm confusion); use a strong key separate from the session secret; return 401 on any signature failure."},
-		{[]string{"reset", "重置", "predictable", "可预测", "md5"},
-			"密码重置令牌使用密码学安全随机数（≥32 字节）；单次有效、短时效（≤15 分钟）；用后即焚；禁止从用户标识派生。",
-			"Issue password-reset tokens from a CSPRNG (≥32 bytes); single-use, short-lived (≤15 min), invalidated on use; never derive them from user identifiers."},
-		{[]string{"ssrf", "请求伪造", "callback"},
-			"对外发起的 URL 请求实施目标白名单；解析后校验 IP 不落入内网段（防 DNS rebinding 需二次校验）；禁用不必要的协议（file://、gopher://）。",
-			"Allowlist outbound URL targets; after resolution verify the IP is not in private ranges (re-check to defeat DNS rebinding); disable unnecessary schemes (file://, gopher://)."},
-		{[]string{"race", "竞态", "并发", "toctou", "双花", "超发"},
-			"使用数据库事务 + 行级锁或原子 UPDATE（WHERE 带余量条件）消除检查-使用窗口；关键操作幂等化；库存/余额扣减用条件更新而非读-改-写。",
-			"Eliminate check-then-use windows with transactions + row locks or atomic conditional UPDATEs; make critical operations idempotent; deduct stock/balance via conditional updates, not read-modify-write."},
-		{[]string{"upload", "上传"},
-			"校验文件真实类型（magic bytes）而非 Content-Type/扩展名；存储目录禁执行权限；文件名随机化；限制大小与频率。",
-			"Validate real file type (magic bytes), not Content-Type/extension; store with no-execute permissions; randomize filenames; limit size and rate."},
-		{[]string{"info", "泄露", "leak", "debug", "disclosure", "错误信息", "config"},
-			"生产环境关闭 debug 端点与详细错误输出；统一错误页；配置文件/密钥不进入代码仓库与响应体；.git 等敏感目录禁止 Web 访问。",
-			"Disable debug endpoints and verbose errors in production; use uniform error pages; keep configs/secrets out of repos and responses; block web access to sensitive dirs like .git."},
-		{[]string{"csrf"},
-			"状态变更请求校验 CSRF token（SameSite cookie 可作纵深防御但非唯一手段）；敏感操作二次确认。",
-			"Validate CSRF tokens on state-changing requests (SameSite cookies are defense-in-depth, not the only control); require re-confirmation for sensitive actions."},
-		{[]string{"cors"},
-			"Access-Control-Allow-Origin 使用精确白名单而非 *；携带凭据的请求严禁通配来源；校验 Origin 而非仅 X-Forwarded 头。",
-			"Use an exact allowlist for Access-Control-Allow-Origin, never *; never combine credentials with wildcard origins; validate Origin rather than trusting X-Forwarded headers."},
-		{[]string{"rate limit", "限流", "brute", "爆破", "x-forwarded-for"},
-			"限流以连接层真实 IP 为准（正确配置 trust proxy）；登录接口叠加账号级锁定与验证码；分布式限流存储。",
-			"Rate-limit by the true connection-layer IP (configure trust proxy correctly); add account-level lockout and CAPTCHA on login; use distributed rate-limit storage."},
-		{[]string{"prototype pollution", "原型污染"},
-			"避免对用户输入 JSON 直接递归合并；使用 Map 或 Object.create(null)；升级含漏洞的依赖库。",
-			"Avoid recursive merges of user-supplied JSON; use Map or Object.create(null); upgrade vulnerable dependencies."},
-		{[]string{"negative", "负数", "precision", "精度", "舍入", "rounding"},
-			"数量/金额服务端校验下界（>0）与上界；金额用最小货币单位整数或 decimal 类型；舍入规则统一且服务端重算，不信任客户端数值。",
-			"Validate lower (>0) and upper bounds server-side for quantities/amounts; store money as integer minor units or decimal; unify rounding and recompute server-side — never trust client values."},
-	}
-	for _, rl := range rules {
-		for _, kw := range rl.kws {
-			if strings.Contains(text, kw) {
-				if zh {
-					return rl.zh
-				}
-				return rl.en
+	for _, rl := range remediationRules {
+		for _, re := range rl.res {
+			if re.MatchString(text) {
+				return zhLabel(zh, rl.zh, rl.en)
 			}
 		}
 	}
@@ -578,66 +1235,155 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	w("| **%s** | %s |\n", L.GenTime, rd.Generated.Format(timeFmt))
 	w("| **%s** | Mr.Right · %s |\n\n", L.GenBy, L.Tagline)
 
-	w("---\n\n## 1. %s\n\n", L.SecSummary)
-	w("**%s**: %s\n\n", L.Objective, rd.Goal)
-	total := len(rd.Findings)
-	if zh {
-		w("本次评估共确认 **%d 项安全发现**", total)
+	// 1. 授权与范围
+	w("---\n\n## 1. %s\n\n", L.SecAuthz)
+	w("| | |\n|---|---|\n")
+	w("| **%s** | %s |\n", L.TestTarget, strings.Join(rd.Scope, ", "))
+	if rd.AuthzNote != "" {
+		w("| **%s** | %s |\n", L.AuthzNoteL, mdEscape(rd.AuthzNote))
 	} else {
-		w("This assessment confirmed **%d finding(s)**", total)
+		w("| **%s** | ⚠ %s |\n", L.AuthzNoteL, L.AuthzMissing)
 	}
-	if total > 0 {
+	if rd.AcknowledgedAt != nil {
+		w("| **%s** | %s |\n", L.AuthzAcked, rd.AcknowledgedAt.Format(timeFmt))
+	}
+	w("\n")
+
+	// 2. 执行摘要(三分区口径)
+	w("---\n\n## 2. %s\n\n", L.SecSummary)
+	w("**%s**: %s\n\n", L.Objective, rd.Goal)
+	nConf, nNeg, nRev := len(rd.Confirmed), len(rd.Negative), len(rd.Review)
+	if zh {
+		w("本次评估共记录 **%d 项发现**：确认漏洞 **%d**、阴性结论（已测未破）**%d**、待复核 **%d**。整体风险按确认漏洞定级。\n\n",
+			len(rd.Findings), nConf, nNeg, nRev)
+	} else {
+		w("This assessment recorded **%d finding(s)**: **%d confirmed vulnerabilit(ies)**, **%d negative result(s)** (tested, not exploitable), **%d needing review**. Overall risk is rated on confirmed vulnerabilities only.\n\n",
+			len(rd.Findings), nConf, nNeg, nRev)
+	}
+	if nConf > 0 {
 		parts := []string{}
 		for _, sv := range sevOrder {
-			if n := rd.SevCount[sv]; n > 0 {
+			if n := rd.ConfirmedSev[sv]; n > 0 {
 				parts = append(parts, fmt.Sprintf("**%s %d**", strings.ToUpper(sv), n))
 			}
 		}
-		w("（%s）", strings.Join(parts, " / "))
+		w("%s: %s\n\n", L.ConfirmedL, strings.Join(parts, " / "))
 	}
-	if zh {
-		w("。全部发现均由平台在授权范围内自主验证，并附可复现证据；证据经双层校验（执行器自检 + 控制面流量佐证）。\n\n")
-	} else {
-		w(". All findings were autonomously verified within the authorized scope with reproducible evidence, checked by dual-layer validation (executor self-check + control-plane corroboration).\n\n")
+	// ★ contradicted 摘要级告警
+	nContra := 0
+	for _, f := range rd.Findings {
+		if f.Contradicted {
+			nContra++
+		}
+	}
+	if nContra > 0 {
+		w("> %s\n\n", strings.ReplaceAll(L.ContradictedAlert, "{n}", fmt.Sprintf("%d", nContra)))
 	}
 	w("| %s | %s |\n|---|---|\n", zhLabel(zh, "指标", "Metric"), zhLabel(zh, "数值", "Value"))
 	w("| %s | %d |\n", zhLabel(zh, "规划轮数", "Planning rounds"), rd.Rounds)
 	w("| %s | %d |\n", zhLabel(zh, "执行意图", "Executed intents"), rd.Intents)
 	w("| %s | %d |\n", L.EgressLogged, rd.Traffic.Total)
 	w("| %s | %d |\n", L.DeniedReq, rd.Traffic.Denied)
-	w("| %s | %d |\n\n", L.HumanDecisions, len(rd.Approvals))
+	w("| %s | %d |\n", L.HumanDecisions, len(rd.Approvals))
+	w("| %s | %s |\n\n", zhLabel(zh, "LLM tokens 合计", "Total LLM tokens"), fmtTokens(rd.TotalTokens))
 	if rd.Result != "" {
 		w("**%s**：%s\n\n", L.PlatformConclusion, rd.Result)
 	}
 
-	w("---\n\n## 2. %s\n\n", L.SecFindingsSum)
-	if total == 0 {
+	// 3. 发现汇总(三分区)
+	w("---\n\n## 3. %s\n\n", L.SecFindingsSum)
+	if len(rd.Findings) == 0 {
 		w("%s\n\n", L.NoFindings)
 	} else {
-		w("| %s | %s | %s | %s | %s |\n|---|---|---|---|---|\n",
-			L.ColNo, L.ColSeverity, L.ColTitle, L.ColEvidence, L.ColStatus)
-		for i, f := range rd.Findings {
-			w("| %d | **%s** | %s | %s | %s |\n",
-				i+1, strings.ToUpper(f.Severity), mdEscape(f.Title), trustShort(f, L), statusLabel(f.Status, L))
+		mdTable := func(title, note string, fs []reportFinding) {
+			if len(fs) == 0 {
+				return
+			}
+			w("### %s（%d）\n\n%s\n\n", title, len(fs), note)
+			w("| %s | %s | %s | %s | %s |\n|---|---|---|---|---|\n",
+				L.ColNo, L.ColSeverity, L.ColTitle, L.ColEvidence, L.ColStatus)
+			for i, f := range fs {
+				w("| %d | **%s** | %s | %s | %s |\n",
+					i+1, strings.ToUpper(f.Severity), mdEscape(f.Title), trustShort(f, L), statusLabel(f.Status, L))
+			}
+			w("\n")
 		}
-		w("\n> %s\n\n", L.EvidenceNote)
+		mdTable(L.ConfirmedL, L.ConfirmedNote, rd.Confirmed)
+		mdTable(L.ReviewL, L.ReviewNote, rd.Review)
+		mdTable(L.NegativeL, L.NegativeNote, rd.Negative)
+		w("> %s\n\n", L.EvidenceNote)
 	}
 
-	w("---\n\n## 3. %s\n\n", L.SecFindingsDetail)
-	for i, f := range rd.Findings {
-		w("### 3.%d [%s] %s\n\n", i+1, strings.ToUpper(f.Severity), f.Title)
-		w("- **%s**: %s\n", L.ColSeverity, strings.ToUpper(f.Severity))
-		w("- **%s**: %s\n", L.ColEvidence, trustLong(f, L))
-		w("- **%s**: %s\n", L.ColStatus, statusLabel(f.Status, L))
-		w("- **%s**: %s\n\n", L.DiscoveredAt, f.CreatedAt.Format("2006-01-02 15:04:05"))
-		w("**%s**\n\n%s\n\n", L.Description, f.Detail)
-		if f.Evidence != "" {
-			w("**%s**\n\n```\n%s\n```\n\n", L.Evidence, clipStr(f.Evidence, 4000))
+	// 4. 发现详情(确认漏洞全量; 待复核全量; 阴性结论折叠为清单)
+	w("---\n\n## 4. %s\n\n", L.SecFindingsDetail)
+	mdDetail := func(prefix string, fs []reportFinding) {
+		for i, f := range fs {
+			w("### %s.%d [%s] %s\n\n", prefix, i+1, strings.ToUpper(f.Severity), f.Title)
+			w("- **%s**: %s\n", L.ColSeverity, strings.ToUpper(f.Severity))
+			w("- **%s**: %s\n", L.ColEvidence, trustLong(f, L))
+			w("- **%s**: %s\n", L.ColStatus, statusLabel(f.Status, L))
+			w("- **%s**: %s\n\n", L.DiscoveredAt, f.CreatedAt.Format("2006-01-02 15:04:05"))
+			w("**%s**\n\n%s\n\n", L.Description, f.Detail)
+			if f.Contradicted && f.ContradictionNote != "" {
+				w("> ⚠ **%s**: %s\n\n", L.TrustContradicted, clipStr(f.ContradictionNote, 800))
+			}
+			if f.Evidence != "" {
+				w("**%s**\n\n```\n%s\n```\n\n", L.Evidence, clipStr(f.Evidence, 4000))
+			}
+			if len(f.Provenance) > 0 {
+				w("**%s**\n\n", L.ProvTitle)
+				for _, p := range f.Provenance {
+					w("- `%s %s` → %d · %s\n", p.Method, p.Path, p.Status, p.At.Format("01-02 15:04:05"))
+				}
+				w("\n")
+			}
+			w("**%s**\n\n%s\n\n---\n\n", L.Remediation, remediation(f, zh, L))
 		}
-		w("**%s**\n\n%s\n\n---\n\n", L.Remediation, remediation(f, zh))
+	}
+	w("### 4.A %s\n\n", L.ConfirmedL)
+	if len(rd.Confirmed) == 0 {
+		w("%s\n\n", L.NoFindings)
+	}
+	mdDetail("4.A", rd.Confirmed)
+	if len(rd.Review) > 0 {
+		w("### 4.B %s\n\n", L.ReviewL)
+		mdDetail("4.B", rd.Review)
+	}
+	if len(rd.Negative) > 0 {
+		w("### 4.C %s\n\n%s\n\n", L.NegativeL, L.NegativeNote)
+		for i, f := range rd.Negative {
+			w("%d. %s — %s\n", i+1, f.Title, trustShort(f, L))
+		}
+		w("\n")
 	}
 
-	w("## 4. %s\n\n", L.SecAssets)
+	// 5. 攻击面覆盖度
+	w("## 5. %s\n\n", L.SecCoverage)
+	cov := rd.Coverage
+	if len(cov.Covered)+len(cov.Blocked)+len(cov.Unexplored)+len(cov.ZeroTrafficSurfaces) == 0 {
+		w("%s\n\n", L.CovNone)
+	} else {
+		w("| %s | %s |\n|---|---|\n", zhLabel(zh, "状态", "State"), zhLabel(zh, "维度", "Dimensions"))
+		if len(cov.Covered) > 0 {
+			w("| ✓ %s | %s |\n", L.CovCovered, strings.Join(cov.Covered, ", "))
+		}
+		if len(cov.Blocked) > 0 {
+			w("| ✗ %s | %s |\n", L.CovBlocked, mdEscape(strings.Join(cov.Blocked, "; ")))
+		}
+		if len(cov.Unexplored) > 0 {
+			w("| — %s | %s |\n", L.CovUnexplored, mdEscape(strings.Join(cov.Unexplored, "; ")))
+		}
+		if len(cov.ZeroTrafficSurfaces) > 0 {
+			w("| ⚠ %s | %s |\n", L.CovZeroSurface, strings.Join(cov.ZeroTrafficSurfaces, ", "))
+		}
+		w("\n> %s\n\n", L.CovNote)
+	}
+
+	// 6. 资产清单
+	w("## 6. %s\n\n", L.SecAssets)
+	if rd.Redacted {
+		w("> %s\n\n", L.RedactNote)
+	}
 	if len(rd.Assets) == 0 {
 		w("—\n\n")
 	} else {
@@ -645,8 +1391,8 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		for _, k := range kinds {
 			w("### %s（%d）\n\n", kindLabel(k, L), len(byKind[k]))
 			for _, a := range byKind[k] {
-				if a.Meta != "" {
-					w("- `%s` — %s\n", a.Value, mdEscape(a.Meta))
+				if sum := assetMetaSummary(a, L); sum != "" {
+					w("- `%s` — %s\n", a.Value, mdEscape(sum))
 				} else {
 					w("- `%s`\n", a.Value)
 				}
@@ -655,7 +1401,19 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		}
 	}
 
-	w("## 5. %s\n\n", L.SecMethod)
+	// 7. 资源消耗
+	w("## 7. %s\n\n", L.SecCost)
+	if len(rd.Usage) == 0 {
+		w("%s\n\n", L.CostNone)
+	} else {
+		w("| %s | %s | %s | %s |\n|---|---|---|---|\n", L.CostRole, L.CostPrompt, L.CostCompletion, L.CostCalls)
+		for _, u := range rd.Usage {
+			w("| %s | %s | %s | %d |\n", u.Role, fmtTokens(u.Prompt), fmtTokens(u.Completion), u.Calls)
+		}
+		w("| **%s** | | **%s** | |\n\n", L.CostTotal, fmtTokens(rd.TotalTokens))
+	}
+
+	w("## 8. %s\n\n", L.SecMethod)
 	if zh {
 		w("本次评估由 Mr.Right 平台自主执行，流程如下：\n\n")
 	} else {
@@ -668,8 +1426,8 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	w("5. **%s**：%s；\n", L.MethodEvidence, L.MethodEvidenceD)
 	w("6. **%s**：%s。\n\n", L.MethodTrail, L.MethodTrailD)
 
-	w("## 6. %s\n\n", L.SecAudit)
-	w("### 6.1 %s\n\n", L.AuditTraffic)
+	w("## 9. %s\n\n", L.SecAudit)
+	w("### 9.1 %s\n\n", L.AuditTraffic)
 	w("| %s | %s |\n|---|---|\n", L.HostCol, L.ReqCount)
 	for _, h := range sortedHosts(rd) {
 		w("| `%s` | %d |\n", h, rd.Traffic.Hosts[h])
@@ -686,25 +1444,21 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		}
 		w("\n")
 	}
-	w("### 6.2 %s\n\n", L.AuditApprovals)
+	w("### 9.2 %s\n\n", L.AuditApprovals)
 	if len(rd.Approvals) == 0 {
 		w("%s\n\n", L.NoApprovals)
 	} else {
 		w("| %s | %s | %s | %s | %s |\n|---|---|---|---|---|\n",
 			L.ColTime, L.ColCommand, L.ColRule, L.ColDecision, L.ColDecider)
 		for _, a := range rd.Approvals {
-			who := a.Decided
-			if who == "" {
-				who = "—"
-			}
 			w("| %s | `%s` | %s | %s | %s |\n",
-				a.Created.Format("01-02 15:04"), mdEscape(clipStr(a.Command, 80)), mdEscape(a.Rule),
-				statusLabel(a.Status, L), who)
+				a.Created.Format("01-02 15:04"), mdEscape(clipStr(a.Command, 160)), mdEscape(ruleLabel(a.Rule, L)),
+				statusLabel(a.Status, L), deciderLabel(a.Decided, L))
 		}
 		w("\n")
 	}
 
-	w("## 7. %s\n\n", L.SecDisclaimer)
+	w("## 10. %s\n\n", L.SecDisclaimer)
 	for i, d := range L.DispItems {
 		scopeNote := ""
 		if i == 1 {
@@ -825,8 +1579,27 @@ font-size:13px;cursor:pointer}
 		e(L.EndTime), rd.UpdatedAt.Format(timeFmt),
 		e(L.GenBy), e(L.Tagline))
 
-	// 执行摘要
+	// 1. 授权与范围
 	w(`<h2>1. %s</h2>
+<div class="meta">
+<div><b>%s</b>%s</div>
+<div><b>%s</b>%s</div>`,
+		e(L.SecAuthz),
+		e(L.TestTarget), e(strings.Join(rd.Scope, ", ")),
+		e(L.AuthzNoteL), func() string {
+			if rd.AuthzNote != "" {
+				return e(rd.AuthzNote)
+			}
+			return `<span style="color:#bc4c00">⚠ ` + e(L.AuthzMissing) + `</span>`
+		}())
+	if rd.AcknowledgedAt != nil {
+		w(`<div><b>%s</b>%s</div>`, e(L.AuthzAcked), rd.AcknowledgedAt.Format(timeFmt))
+	}
+	w(`</div>`)
+
+	// 2. 执行摘要(三分区口径: KPI 只计确认漏洞)
+	nConf, nNeg, nRev := len(rd.Confirmed), len(rd.Negative), len(rd.Review)
+	w(`<h2>2. %s</h2>
 <p><b>%s：</b>%s</p>
 <div class="kpis">
 <div class="kpi"><div class="v" style="color:%s">%s</div><div class="l">%s</div></div>
@@ -837,27 +1610,45 @@ font-size:13px;cursor:pointer}
 </div>`,
 		e(L.SecSummary), e(L.Objective), e(rd.Goal),
 		riskColor, e(riskLabel), e(L.RiskLevel),
-		total, e(L.TotalFindings),
-		rd.SevCount["critical"]+rd.SevCount["high"], e(L.CritHigh),
-		rd.Traffic.Total, e(L.EgressLogged),
-		len(rd.Approvals), e(L.HumanDecisions))
+		nConf, e(L.ConfirmedL),
+		rd.ConfirmedSev["critical"]+rd.ConfirmedSev["high"], e(L.CritHigh),
+		nRev, e(L.ReviewL),
+		rd.Traffic.Total, e(L.EgressLogged))
+	if zh {
+		w(`<p class="sub">共记录 %d 项发现：确认漏洞 %d · 阴性结论（已测未破）%d · 待复核 %d · LLM tokens %s</p>`,
+			total, nConf, nNeg, nRev, fmtTokens(rd.TotalTokens))
+	} else {
+		w(`<p class="sub">%d findings recorded: %d confirmed · %d negative (tested, not exploitable) · %d needs review · %s LLM tokens</p>`,
+			total, nConf, nNeg, nRev, fmtTokens(rd.TotalTokens))
+	}
+	// ★ contradicted 摘要级告警
+	nContra := 0
+	for _, f := range rd.Findings {
+		if f.Contradicted {
+			nContra++
+		}
+	}
+	if nContra > 0 {
+		w(`<div class="note" style="background:#ffebe9;border-color:#cf222e66;color:#b91c1c"><b>%s</b></div>`,
+			e(strings.ReplaceAll(L.ContradictedAlert, "{n}", fmt.Sprintf("%d", nContra))))
+	}
 
-	if total > 0 {
-		w(`<p style="margin-top:14px"><b>%s：</b></p><div style="display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--bd)">`, e(L.SevDistribution))
+	if nConf > 0 {
+		w(`<p style="margin-top:14px"><b>%s（%s）：</b></p><div style="display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--bd)">`, e(L.SevDistribution), e(L.ConfirmedL))
 		colors := map[string]string{"critical": "#cf222e", "high": "#bc4c00", "medium": "#9a6700", "low": "#0969da", "info": "#8c959f"}
 		for _, sv := range sevOrder {
-			n := rd.SevCount[sv]
+			n := rd.ConfirmedSev[sv]
 			if n == 0 {
 				continue
 			}
-			pct := float64(n) / float64(total) * 100
+			pct := float64(n) / float64(nConf) * 100
 			w(`<div style="width:%.2f%%;background:%s;color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center" title="%s: %d">%.0f%%</div>`,
 				pct, colors[sv], sv, n, pct)
 		}
 		w(`</div>`)
 		var legend strings.Builder
 		for _, sv := range sevOrder {
-			if n := rd.SevCount[sv]; n > 0 {
+			if n := rd.ConfirmedSev[sv]; n > 0 {
 				fmt.Fprintf(&legend, `<span class="badge b-%s" style="margin:8px 6px 0 0">%s × %d</span>`, sv, strings.ToUpper(sv), n)
 			}
 		}
@@ -866,70 +1657,133 @@ font-size:13px;cursor:pointer}
 	if rd.Result != "" {
 		w(`<div class="note"><b>%s：</b>%s</div>`, e(L.PlatformConclusion), e(rd.Result))
 	}
-	w(`</div>`)
 
 	hosts := sortedHosts(rd)
 
-	// 2. 发现汇总
-	w(`<div class="page"><h2>2. %s</h2>`, e(L.SecFindingsSum))
+	// 3. 发现汇总(三分区)
+	w(`<h2>3. %s</h2>`, e(L.SecFindingsSum))
 	if total == 0 {
 		w(`<p>%s</p>`, e(L.NoFindings))
 	} else {
-		w(`<table><tr><th style="width:36px">%s</th><th style="width:90px">%s</th><th>%s</th><th style="width:130px">%s</th><th style="width:80px">%s</th></tr>`,
-			e(L.ColNo), e(L.ColSeverity), e(L.ColTitle), e(L.ColEvidence), e(L.ColStatus))
-		for i, f := range rd.Findings {
-			cls, label := "trust warn", L.TrustUnverified
+		htmlTable := func(title, note string, fs []reportFinding) {
+			if len(fs) == 0 {
+				return
+			}
+			w(`<h3>%s（%d）</h3><p class="sub">%s</p>`, e(title), len(fs), e(note))
+			w(`<table><tr><th style="width:36px">%s</th><th style="width:90px">%s</th><th>%s</th><th style="width:130px">%s</th><th style="width:80px">%s</th></tr>`,
+				e(L.ColNo), e(L.ColSeverity), e(L.ColTitle), e(L.ColEvidence), e(L.ColStatus))
+			for i, f := range fs {
+				cls, label := "trust warn", L.TrustUnverified
+				switch trustKey(f) {
+				case "contradicted":
+					cls, label = "trust err", trustShort(f, L)
+				case "corroborated", "executor":
+					cls, label = "trust ok", trustShort(f, L)
+				}
+				w(`<tr><td>%d</td><td><span class="badge b-%s">%s</span></td><td>%s</td><td><span class="%s">%s</span></td><td>%s</td></tr>`,
+					i+1, e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), e(f.Title), cls, e(label), e(statusLabel(f.Status, L)))
+			}
+			w(`</table>`)
+		}
+		htmlTable(L.ConfirmedL, L.ConfirmedNote, rd.Confirmed)
+		htmlTable(L.ReviewL, L.ReviewNote, rd.Review)
+		htmlTable(L.NegativeL, L.NegativeNote, rd.Negative)
+		w(`<p class="sub">%s</p>`, e(L.EvidenceNote))
+	}
+
+	// 4. 详情(确认漏洞 + 待复核全量; 阴性结论折叠清单)
+	w(`<h2>4. %s</h2>`, e(L.SecFindingsDetail))
+	htmlDetail := func(prefix string, fs []reportFinding) {
+		for i, f := range fs {
+			cls, label := "trust warn", L.TrustUnverifiedLong
 			switch trustKey(f) {
 			case "contradicted":
-				cls, label = "trust err", trustShort(f, L)
+				cls, label = "trust err", trustLong(f, L)
 			case "corroborated", "executor":
-				cls, label = "trust ok", trustShort(f, L)
+				cls, label = "trust ok", trustLong(f, L)
 			}
-			w(`<tr><td>%d</td><td><span class="badge b-%s">%s</span></td><td>%s</td><td><span class="%s">%s</span></td><td>%s</td></tr>`,
-				i+1, e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), e(f.Title), cls, e(label), e(statusLabel(f.Status, L)))
-		}
-		w(`</table><p class="sub">%s</p>`, e(L.EvidenceNote))
-	}
-
-	// 3. 详情
-	w(`<h2>3. %s</h2>`, e(L.SecFindingsDetail))
-	for i, f := range rd.Findings {
-		cls, label := "trust warn", L.TrustUnverifiedLong
-		switch trustKey(f) {
-		case "contradicted":
-			cls, label = "trust err", trustLong(f, L)
-		case "corroborated", "executor":
-			cls, label = "trust ok", trustLong(f, L)
-		}
-		w(`<div class="finding">
-<div class="head"><span class="badge b-%s">%s</span><h3>3.%d %s</h3><span class="%s">%s</span></div>
+			w(`<div class="finding">
+<div class="head"><span class="badge b-%s">%s</span><h3>%s.%d %s</h3><span class="%s">%s</span></div>
 <p class="sub">%s：%s · %s：%s</p>
 <p><b>%s</b></p><p>%s</p>`,
-			e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), i+1, e(f.Title), cls, e(label),
-			e(L.ColStatus), e(statusLabel(f.Status, L)), e(L.DiscoveredAt), f.CreatedAt.Format("2006-01-02 15:04:05"),
-			e(L.Description), nl2br(e(f.Detail)))
-		if f.Contradicted && f.ContradictionNote != "" {
-			w(`<p class="sub" style="color:#b91c1c"><b>⚠ %s</b>: %s</p>`, e(L.TrustContradicted), e(clipStr(f.ContradictionNote, 800)))
+				e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), prefix, i+1, e(f.Title), cls, e(label),
+				e(L.ColStatus), e(statusLabel(f.Status, L)), e(L.DiscoveredAt), f.CreatedAt.Format("2006-01-02 15:04:05"),
+				e(L.Description), nl2br(e(f.Detail)))
+			if f.Contradicted && f.ContradictionNote != "" {
+				w(`<p class="sub" style="color:#b91c1c"><b>⚠ %s</b>: %s</p>`, e(L.TrustContradicted), e(clipStr(f.ContradictionNote, 800)))
+			}
+			if f.Evidence != "" {
+				w(`<p><b>%s</b></p><pre>%s</pre>`, e(L.Evidence), e(clipStr(f.Evidence, 6000)))
+			}
+			if len(f.Provenance) > 0 {
+				w(`<p><b>%s</b></p><table><tr><th>%s</th><th style="width:70px">HTTP</th><th style="width:120px">%s</th></tr>`,
+					e(L.ProvTitle), e(L.HostCol), e(L.ColTime))
+				for _, p := range f.Provenance {
+					w(`<tr><td><code>%s %s</code></td><td>%d</td><td>%s</td></tr>`,
+						e(p.Method), e(p.Path), p.Status, p.At.Format("01-02 15:04:05"))
+				}
+				w(`</table><p class="sub">%s</p>`, e(L.ProvNote))
+			}
+			w(`<div class="remediation"><b>%s：</b>%s</div></div>`, e(L.Remediation), e(remediation(f, zh, L)))
 		}
-		if f.Evidence != "" {
-			w(`<p><b>%s</b></p><pre>%s</pre>`, e(L.Evidence), e(clipStr(f.Evidence, 6000)))
+	}
+	w(`<h3>4.A %s</h3>`, e(L.ConfirmedL))
+	if len(rd.Confirmed) == 0 {
+		w(`<p>%s</p>`, e(L.NoFindings))
+	}
+	htmlDetail("4.A", rd.Confirmed)
+	if len(rd.Review) > 0 {
+		w(`<h3>4.B %s</h3><p class="sub">%s</p>`, e(L.ReviewL), e(L.ReviewNote))
+		htmlDetail("4.B", rd.Review)
+	}
+	if len(rd.Negative) > 0 {
+		w(`<h3>4.C %s</h3><p class="sub">%s</p><table><tr><th style="width:36px">%s</th><th>%s</th><th style="width:130px">%s</th></tr>`,
+			e(L.NegativeL), e(L.NegativeNote), e(L.ColNo), e(L.ColTitle), e(L.ColEvidence))
+		for i, f := range rd.Negative {
+			w(`<tr><td>%d</td><td>%s</td><td><span class="trust">%s</span></td></tr>`, i+1, e(f.Title), e(trustShort(f, L)))
 		}
-		w(`<div class="remediation"><b>%s：</b>%s</div></div>`, e(L.Remediation), e(remediation(f, zh)))
+		w(`</table>`)
 	}
 
-	// 4. 资产
-	w(`<h2>4. %s</h2>`, e(L.SecAssets))
+	// 5. 攻击面覆盖度
+	w(`<h2>5. %s</h2>`, e(L.SecCoverage))
+	cov := rd.Coverage
+	if len(cov.Covered)+len(cov.Blocked)+len(cov.Unexplored)+len(cov.ZeroTrafficSurfaces) == 0 {
+		w(`<p class="sub">%s</p>`, e(L.CovNone))
+	} else {
+		w(`<table><tr><th style="width:170px">%s</th><th>%s</th></tr>`,
+			zhLabel(zh, "状态", "State"), zhLabel(zh, "维度", "Dimensions"))
+		if len(cov.Covered) > 0 {
+			w(`<tr><td><span class="trust ok">✓ %s</span></td><td>%s</td></tr>`, e(L.CovCovered), e(strings.Join(cov.Covered, ", ")))
+		}
+		if len(cov.Blocked) > 0 {
+			w(`<tr><td><span class="trust warn">✗ %s</span></td><td class="sub">%s</td></tr>`, e(L.CovBlocked), e(strings.Join(cov.Blocked, "; ")))
+		}
+		if len(cov.Unexplored) > 0 {
+			w(`<tr><td><span class="trust">— %s</span></td><td class="sub">%s</td></tr>`, e(L.CovUnexplored), e(strings.Join(cov.Unexplored, "; ")))
+		}
+		if len(cov.ZeroTrafficSurfaces) > 0 {
+			w(`<tr><td><span class="trust err">⚠ %s</span></td><td><code>%s</code></td></tr>`, e(L.CovZeroSurface), e(strings.Join(cov.ZeroTrafficSurfaces, "</code> <code>")))
+		}
+		w(`</table><p class="sub">%s</p>`, e(L.CovNote))
+	}
+
+	// 6. 资产
+	w(`<h2>6. %s</h2>`, e(L.SecAssets))
+	if rd.Redacted {
+		w(`<p class="sub">%s</p>`, e(L.RedactNote))
+	}
 	if len(rd.Assets) == 0 {
 		w(`<p>—</p>`)
 	} else {
 		byKind, kinds := groupAssets(rd)
-		w(`<table><tr><th style="width:120px">%s</th><th style="width:90px">%s</th><th>%s</th></tr>`,
+		w(`<table><tr><th style="width:140px">%s</th><th style="width:70px">%s</th><th>%s</th></tr>`,
 			zhLabel(zh, "类型", "Kind"), zhLabel(zh, "数量", "Count"), zhLabel(zh, "明细", "Items"))
 		for _, k := range kinds {
 			items := make([]string, 0, len(byKind[k]))
 			for _, a := range byKind[k] {
-				if a.Meta != "" {
-					items = append(items, "<code>"+e(a.Value)+"</code> <span class='sub'>"+e(a.Meta)+"</span>")
+				if sum := assetMetaSummary(a, L); sum != "" {
+					items = append(items, "<code>"+e(a.Value)+"</code> <span class='sub'>"+e(sum)+"</span>")
 				} else {
 					items = append(items, "<code>"+e(a.Value)+"</code>")
 				}
@@ -939,8 +1793,22 @@ font-size:13px;cursor:pointer}
 		w(`</table>`)
 	}
 
-	// 5. 方法论
-	w(`<h2>5. %s</h2>
+	// 7. 资源消耗
+	w(`<h2>7. %s</h2>`, e(L.SecCost))
+	if len(rd.Usage) == 0 {
+		w(`<p class="sub">%s</p>`, e(L.CostNone))
+	} else {
+		w(`<table><tr><th>%s</th><th>%s</th><th>%s</th><th style="width:90px">%s</th></tr>`,
+			e(L.CostRole), e(L.CostPrompt), e(L.CostCompletion), e(L.CostCalls))
+		for _, u := range rd.Usage {
+			w(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>`,
+				e(u.Role), fmtTokens(u.Prompt), fmtTokens(u.Completion), u.Calls)
+		}
+		w(`<tr><td><b>%s</b></td><td colspan="2"><b>%s</b></td><td></td></tr></table>`, e(L.CostTotal), fmtTokens(rd.TotalTokens))
+	}
+
+	// 8. 方法论
+	w(`<h2>8. %s</h2>
 <p>%s</p>
 <table>
 <tr><th style="width:150px">%s</th><th>%s</th></tr>
@@ -961,9 +1829,9 @@ font-size:13px;cursor:pointer}
 		e(L.MethodEvidence), e(L.MethodEvidenceD),
 		e(L.MethodTrail), e(L.MethodTrailD))
 
-	// 6. 审计
-	w(`<h2>6. %s</h2>
-<h3>6.1 %s（%s %d，%s %d）</h3>
+	// 9. 审计
+	w(`<h2>9. %s</h2>
+<h3>9.1 %s（%s %d，%s %d）</h3>
 <table><tr><th>%s</th><th style="width:100px">%s</th></tr>`,
 		e(L.SecAudit), e(L.AuditTraffic), e(L.TotalReq), rd.Traffic.Total, e(L.DeniedReq), rd.Traffic.Denied,
 		e(L.HostCol), e(L.ReqCount))
@@ -971,17 +1839,13 @@ font-size:13px;cursor:pointer}
 		w(`<tr><td><code>%s</code></td><td>%d</td></tr>`, e(h), rd.Traffic.Hosts[h])
 	}
 	w(`</table>`)
-	w(`<h3>6.2 %s（%d）</h3>`, e(L.AuditApprovals), len(rd.Approvals))
+	w(`<h3>9.2 %s（%d）</h3>`, e(L.AuditApprovals), len(rd.Approvals))
 	if len(rd.Approvals) == 0 {
 		w(`<p class="sub">%s</p>`, e(L.NoApprovals))
 	} else {
-		w(`<table><tr><th style="width:110px">%s</th><th>%s</th><th style="width:140px">%s</th><th style="width:100px">%s</th><th style="width:110px">%s</th></tr>`,
+		w(`<table><tr><th style="width:110px">%s</th><th>%s</th><th style="width:180px">%s</th><th style="width:100px">%s</th><th style="width:130px">%s</th></tr>`,
 			e(L.ColTime), e(L.ColCommand), e(L.ColRule), e(L.ColDecision), e(L.ColDecider))
 		for _, a := range rd.Approvals {
-			who := a.Decided
-			if who == "" {
-				who = "—"
-			}
 			badgeCls := "b-info"
 			if a.Status == "approved" {
 				badgeCls = "b-low"
@@ -989,13 +1853,13 @@ font-size:13px;cursor:pointer}
 				badgeCls = "b-critical"
 			}
 			w(`<tr><td>%s</td><td><code>%s</code></td><td>%s</td><td><span class="badge %s">%s</span></td><td>%s</td></tr>`,
-				a.Created.Format("01-02 15:04"), e(clipStr(a.Command, 100)), e(a.Rule), badgeCls, e(statusLabel(a.Status, L)), e(who))
+				a.Created.Format("01-02 15:04"), e(clipStr(a.Command, 160)), e(ruleLabel(a.Rule, L)), badgeCls, e(statusLabel(a.Status, L)), e(deciderLabel(a.Decided, L)))
 		}
 		w(`</table>`)
 	}
 
-	// 7. 免责
-	w(`<div class="disclaimer"><h2 style="border:0;margin-top:0">7. %s</h2><ul>`, e(L.SecDisclaimer))
+	// 10. 免责
+	w(`<div class="disclaimer"><h2 style="border:0;margin-top:0">10. %s</h2><ul>`, e(L.SecDisclaimer))
 	for i, d := range L.DispItems {
 		scopeNote := ""
 		if i == 1 {
@@ -1003,6 +1867,7 @@ font-size:13px;cursor:pointer}
 		}
 		w(`<li>%s%s</li>`, e(d), scopeNote)
 	}
+	// ★ 单一 .page 容器(旧实现开了两个只闭一个, 打印分页行为不可控)。
 	w(`</ul></div></div></body></html>`)
 
 	return sb.String()

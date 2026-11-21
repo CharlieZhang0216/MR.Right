@@ -16,6 +16,7 @@
 | （后续） | 外网授权目标：拓扑隔离、fail-closed scope、授权断言、语义去重 | ADR-012 |
 | （后续） | 业务门槛感知覆盖：gate/param-variant/entry 通用侦察信号、覆盖三态、隐藏入口探测 | ADR-013 |
 | （后续） | 覆盖配额与门槛生命周期：业务面配额、变体→端点共现、gate 解除与认证门分离、token 可观测 | ADR-013b/c |
+| （后续） | 交付级报告：发现三分区、对症修复库、授权/成本/覆盖三段、证据溯源、脱敏导出、跨任务汇总 | ADR-014 |
 
 代码注释中已不再使用 Phase 编号，统一引用 ADR 编号（稳定的工程锚点）。
 
@@ -261,6 +262,28 @@
 **验证**：demo-wealth 28 条 gate 26 条 resolved（余 2 条均 401 不阻塞业务维度）；demo-notes 35 条 26 resolved；notes 162 条中 158 条 401 被聚合降噪、6 条 resolved。三靶机未解除业务门归零，维度闭合与扩展轮收敛恢复正常。回归中还暴露并修复：payment-state 关键词族过窄（6 条 critical 实锤但关键词全不命中→扩展轮空转 48 轮；补通用语义变体 + 覆盖语料纳入 evidence 前 400 字节后 6 轮收敛）、stop 竞态误标 failed（ctx 取消不再覆盖 stopped 状态）。详见回归报告。
 
 **代价与边界**：解除判定以「同归一化端点出现 2xx」为准——同端点不同对象/不同变体可能门况不同，2xx 即整体解除偏乐观（宁可少阻塞不空转，业务门爬升提示仍保留）；401 聚合上限外的条目只计数不展示（完整清单在资产页可查）；空值归一是整段全等匹配，`nullable-fields` 这类合法路由名不受影响。
+
+---
+
+## ADR-014 · 交付级测试报告：三分区 + 对症修复库 + 溯源/脱敏/汇总
+
+**状态**：已采纳（2026-11-20 实施，2026-11-22 脱敏收尾）
+
+**背景**：对 demo-wealth 任务（106 findings）实测旧报告模块，暴露三类交付缺陷：① 59 条阴性 info 与 6 条 critical 实锤混排，风险定级被阴性稀释，读者无法定位真漏洞；② 修复建议是关键词子串匹配——`rce`⊂`enforce`/`source`、`negative`⊂`negative result` 等误配，兜底率 30%，critical 账户接管拿到泛化 session 建议；③ 报告缺授权依据（api.go 已采集 `authz_note` 但从未读取）、成本归因、覆盖度呈现，"已佐证"标签落不到具体请求，对外交付无法脱敏凭据。
+
+**决策**：
+- **发现三分区**：`confirmed`（执行器验证或流量佐证，计入风险定级/KPI）/ `negative`（已测未破，覆盖佐证不计风险）/ `review`（contradicted 优先 + unverified）。判定顺序 contradicted → isNegativeFinding → 未验证 → confirmed；`riskOf` 改按 `ConfirmedSev`。报告重排为 10 章（授权与范围/执行摘要/发现汇总/详情三节/覆盖度/资产/资源消耗/方法论/审计/免责）。
+- **对症修复库**：`kwRe()` 把 ASCII 关键词编译为词边界正则（含中文退化为 QuoteMeta 子串），25 类规则按特异性降序（业务逻辑类在前、泛词在后），新增 payment-state/hardcoded-cred/otp-leak/admin-config/business-limit/auto-approve 等 6 类业务规则；阴性走 RemNone、待复核走 RemRetest。规则表是数据不是 if-else，新漏洞类只需加一行。
+- **覆盖度复用**：报告直接调 planner 的 `coverageSplit`（同一判定核心不另造口径），gaps 拆为 ZeroTrafficSurfaces / Blocked / Unexplored 三态如实呈现"测了什么/没测什么"。
+- **成本归因**：`llm_usage` 按 role 聚合（与 getTask/dashboard 同源），零新增采集。
+- **证据溯源三通道**：① `traffic.intent_id` 精确归属（schema 增列 + runner step 事件维护 `activeIntents` 时间窗，并行多意图取最近开始者）→ ② 证据声称端点匹配 → ③ kebab 词干（`send-code`）匹配路径段（旧数据证据写动作名而非全路径）。每 finding ≤5 条，仅 method/path/status/at 不含 body。
+- **脱敏 `?redact=1`**：credential 资产打码 + 秘密段全文替换 + 正则兜底（password/密码/pwd/reset to/restored to，含 "password reset to <值>" 隔词形态整短语兜底）。**mask 必须在全部切片装载后执行**（`redactReportData` 纯函数与 DB 解耦，回归测试锁定顺序语义）；三分区值拷贝同步重建。
+- **跨任务汇总**：`GET /api/reports/overview?format=md|html|json&lang=&status=`，`buildReportLite` 轻量聚合（跳过资产/审批/佐证），每任务行 + 合计 + 覆盖维度并集。
+- **双语纯净**：RuleMap（17 条内置/厂商规则名）+ StatusMap/DeciderMap 补全，平台文案层英文报告 CJK 零残留（靶机响应证据中的中文属原始证据合理保留）。
+
+**验证**：demo-wealth 106 条 → confirmed 55 / negative 46 / review 5；修复兜底率 30%→9%，三类子串误配全消除；tokens 12,973,569 与 dashboard 一致；覆盖 15/15 维度；佐证留痕 44/106（词干通道把旧数据从 0 提升）；脱敏导出 demo1234/hacked123 零残留、非脱敏 39/1 处原值不受影响；overview 44 个 done 任务聚合 confirmed 517 / C-H 288 / tokens 69.5M；五路导出 + overview 全部 HTTP 200；server 包 19 个报告测试全绿（含脱敏顺序回归、词边界、rune 安全、英文无 CJK、HTML 单页容器）。
+
+**代价与边界**：intent 归属对旧数据是启发式（时间窗 + 端点匹配），并行意图下可能误归属——新留痕带 intent_id 后精确；脱敏是"已知秘密段 + 模式"双通道，未知形态凭据（如随机 token 无上下文词）不保证覆盖，对外交付仍建议人工抽检；overview 的 buildReportLite 每任务仍扫 findings/traffic 计数，任务数上千时需物化视图（当前 44 任务 0.24s）。
 
 ---
 

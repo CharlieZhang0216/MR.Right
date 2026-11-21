@@ -217,3 +217,11 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS contradiction_note text    NOT NUL
 -- 注: 列名不用 authorization(PostgreSQL 保留字)。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS acknowledged_at timestamptz;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS authz_note      text NOT NULL DEFAULT '';
+
+-- ============ 迁移: 流量意图归属 (2026-11-20 报告证据溯源) ============
+-- traffic.intent_id: 该请求发生时任务正在执行的意图(时间窗归属)。
+-- runner 在意图开始/结束时上报 step, server 据此维护活动意图集;
+-- internalTraffic 入库时按 created_at 落在哪个意图的执行窗内归属。
+-- 旧数据为 ''(报告佐证留痕回退到任务级端点匹配)。
+ALTER TABLE traffic ADD COLUMN IF NOT EXISTS intent_id text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS traffic_intent_idx ON traffic(task_id, intent_id) WHERE intent_id <> '';

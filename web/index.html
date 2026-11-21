@@ -654,11 +654,12 @@ async function api(path, opt={}){
   if(!r.ok){ throw Object.assign(new Error((data&&data.error)||`HTTP ${r.status}`), {status:r.status, data}); }
   return data;
 }
-async function downloadReport(taskId, format, btn){
+async function downloadReport(taskId, format, btn, redact){
   const label = {md:'Markdown', html:'HTML', json:'JSON'}[format];
   if(btn) btn.disabled=true;
   try{
-    const r = await fetch(`/api/tasks/${taskId}/report?format=${format}&lang=${LANG}`, {headers:{'Authorization':'Bearer '+TOKEN}});
+    const rq = redact ? '&redact=1' : '';
+    const r = await fetch(`/api/tasks/${taskId}/report?format=${format}&lang=${LANG}${rq}`, {headers:{'Authorization':'Bearer '+TOKEN}});
     if(!r.ok) throw new Error(`HTTP ${r.status}`);
     const cd = r.headers.get('Content-Disposition')||'';
     const m = cd.match(/filename="?([^"]+)"?/);
@@ -669,6 +670,23 @@ async function downloadReport(taskId, format, btn){
     a.href=url; a.download=fname; document.body.appendChild(a); a.click();
     setTimeout(()=>{ URL.revokeObjectURL(url); a.remove(); }, 1000);
     toast(t('报告已下载（{label}）',{label}),'ok');
+  }catch(e){ toast(t('导出失败：{msg}',{msg:e.message}),'err'); }
+  finally{ if(btn) btn.disabled=false; }
+}
+async function downloadOverview(format, btn){
+  if(btn) btn.disabled=true;
+  try{
+    const r = await fetch(`/api/reports/overview?format=${format}&lang=${LANG}`, {headers:{'Authorization':'Bearer '+TOKEN}});
+    if(!r.ok) throw new Error(`HTTP ${r.status}`);
+    const cd = r.headers.get('Content-Disposition')||'';
+    const m = cd.match(/filename="?([^"]+)"?/);
+    const fname = m ? m[1] : `MrRight-Overview.${format}`;
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href=url; a.download=fname; document.body.appendChild(a); a.click();
+    setTimeout(()=>{ URL.revokeObjectURL(url); a.remove(); }, 1000);
+    toast(t('报告已下载（{label}）',{label:t('全部任务汇总')}),'ok');
   }catch(e){ toast(t('导出失败：{msg}',{msg:e.message}),'err'); }
   finally{ if(btn) btn.disabled=false; }
 }
@@ -1115,6 +1133,7 @@ const TASK_FILTER = {q:'', status:''};
 async function viewTasks(){
   setTitle(t('任务'));
   setActions(`<button class="btn" onclick="viewTasks()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>
+    <button class="btn" onclick="downloadOverview('html',this)">${ic('file','ic ic-sm')}${t('汇总报告')}</button>
     <button class="btn btn-primary" onclick="openNewTaskModal()">${ic('plus','ic ic-sm')}${t('新建任务')}</button>`);
   let tasks; try{ tasks = await api('/api/tasks'); }catch(e){ tasks=[]; }
   CUR.cache.tasks = tasks||[];
@@ -1178,6 +1197,7 @@ function renderTaskRows(){
               <button class="menu-i" onclick="downloadReport('${tk.id}','html',this)">${ic('file','ic ic-sm')}HTML${t('（可打印 PDF）')}</button>
               <button class="menu-i" onclick="downloadReport('${tk.id}','md',this)">${ic('doc','ic ic-sm')}Markdown</button>
               <button class="menu-i" onclick="downloadReport('${tk.id}','json',this)">${ic('braces','ic ic-sm')}JSON</button>
+              <button class="menu-i" onclick="downloadReport('${tk.id}','html',this,true)">${ic('shield','ic ic-sm')}${t('脱敏导出（凭据打码）')}</button>
               <div class="menu-sep"></div>
               <button class="menu-i danger" onclick="delTask('${tk.id}')">${ic('trash','ic ic-sm')}${t('删除任务')}</button>
             </div>
@@ -1364,6 +1384,7 @@ async function viewTaskDetail(id){
         <button class="menu-i" onclick="downloadReport('${tid}','html',this)">${ic('file','ic ic-sm')}HTML <span class="dim" style="margin-left:auto">${t('可打印为 PDF')}</span></button>
         <button class="menu-i" onclick="downloadReport('${tid}','md',this)">${ic('doc','ic ic-sm')}Markdown</button>
         <button class="menu-i" onclick="downloadReport('${tid}','json',this)">${ic('braces','ic ic-sm')}JSON</button>
+        <button class="menu-i" onclick="downloadReport('${tid}','html',this,true)">${ic('shield','ic ic-sm')}${t('脱敏导出（凭据打码）')}</button>
       </div>
     </div>
     ${tk.status==='running'

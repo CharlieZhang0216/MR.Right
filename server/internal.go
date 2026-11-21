@@ -286,8 +286,52 @@ func (s *Server) internalStep(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// ★ 活动意图时间窗维护(报告证据溯源): runner 的 worker started/finished
+	// 系统 step 是意图执行边界的权威信号。据此把后续 traffic 归属到意图。
+	if req.Kind == "system" && req.IntentID != "" && req.TaskID != "" {
+		var p struct {
+			Msg string `json:"msg"`
+		}
+		_ = json.Unmarshal(payload, &p)
+		s.mu.Lock()
+		switch p.Msg {
+		case "worker started":
+			if s.activeIntents[req.TaskID] == nil {
+				s.activeIntents[req.TaskID] = map[string]time.Time{}
+			}
+			s.activeIntents[req.TaskID][req.IntentID] = time.Now()
+		case "worker finished":
+			if m := s.activeIntents[req.TaskID]; m != nil {
+				delete(m, req.IntentID)
+				if len(m) == 0 {
+					delete(s.activeIntents, req.TaskID)
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
 	s.sseHub.publish(req.TaskID)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// intentForTraffic: 把一条流量归属到当时正在执行的意图。
+// 单意图(常态)精确; 并行多意图取最近开始者(启发式, 报告佐证仅取 ≤5 条样本,
+// 误差可接受); 无活动意图返回 ''(报告回退任务级端点匹配)。
+func (s *Server) intentForTraffic(taskID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.activeIntents[taskID]
+	if len(m) == 0 {
+		return ""
+	}
+	var best string
+	var bestT time.Time
+	for id, t := range m {
+		if best == "" || t.After(bestT) {
+			best, bestT = id, t
+		}
+	}
+	return best
 }
 
 // ---------- 写回(资产/漏洞) ----------
@@ -425,11 +469,13 @@ func (s *Server) internalTraffic(w http.ResponseWriter, r *http.Request) {
 	if taskID == "" {
 		_ = s.pool.QueryRow(ctx, `SELECT id FROM tasks WHERE status='running' ORDER BY updated_at DESC LIMIT 1`).Scan(&taskID)
 	}
+	// ★ 意图归属(报告证据溯源): 按活动意图时间窗启发式归属; 无则 ''。
+	intentID := s.intentForTraffic(taskID)
 	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO traffic(task_id, host, method, url, status_code, denied, deny_reason, req_body, resp_body, duration_ms)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		INSERT INTO traffic(task_id, host, method, url, status_code, denied, deny_reason, req_body, resp_body, duration_ms, intent_id)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		taskID, req.Host, req.Method, req.URL, req.StatusCode, req.Denied, req.DenyReason,
-		truncBody(req.ReqBody), truncRespBody(req.URL, req.RespBody), req.DurationMs); err != nil {
+		truncBody(req.ReqBody), truncRespBody(req.URL, req.RespBody), req.DurationMs, intentID); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

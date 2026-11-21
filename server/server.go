@@ -33,6 +33,10 @@ type Server struct {
 	mu        sync.Mutex
 	planners  map[string]context.CancelFunc // taskID -> planner 停止
 	sandboxes map[string]string             // taskID -> runner 容器名
+	// ★ 活动意图时间窗(2026-11-20 报告证据溯源): taskID -> intentID -> 开始时间。
+	// runner step("worker started"/"worker finished") 维护; internalTraffic
+	// 入库时把请求归属到当时正在执行的意图(并行多意图取最近开始者, 启发式)。
+	activeIntents map[string]map[string]time.Time
 
 	sseHub *SSEHub
 }
@@ -71,6 +75,7 @@ func New(cfg Config) (*Server, error) {
 		cfg: cfg, pool: pool, jwtKey: key,
 		planners:  map[string]context.CancelFunc{},
 		sandboxes: map[string]string{},
+		activeIntents: map[string]map[string]time.Time{},
 		sseHub:    NewSSEHub(),
 	}
 	go s.sseHub.run()
