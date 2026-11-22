@@ -409,21 +409,7 @@ func (s *Server) buildReport(ctx context.Context, taskID string, redact bool) (*
 		return rd.Findings[i].CreatedAt.Before(rd.Findings[j].CreatedAt)
 	})
 
-	// ★ 三分区: 确认漏洞 / 阴性结论 / 待复核。判定顺序:
-	// contradicted 优先(无论自检状态, 矛盾即待复核) → negative 措辞 → 未验证。
-	for _, f := range rd.Findings {
-		switch {
-		case f.Contradicted:
-			rd.Review = append(rd.Review, f)
-		case isNegativeFinding(f):
-			rd.Negative = append(rd.Negative, f)
-		case !f.Verified && (f.Corroborated == nil || !*f.Corroborated):
-			rd.Review = append(rd.Review, f)
-		default:
-			rd.Confirmed = append(rd.Confirmed, f)
-			rd.ConfirmedSev[strings.ToLower(f.Severity)]++
-		}
-	}
+	partitionFindings(rd)
 
 	// ★ 佐证请求留痕: 按证据声称的端点回查 egress traffic(≤5 条/finding)。
 	s.attachProvenance(ctx, taskID, rd.Findings)
@@ -1046,7 +1032,14 @@ func zhLabel(zh bool, z, e string) string {
 // isNegativeFinding: 阴性结论判定 —— 复用 corroborate 的 negativeClaimRe,
 // 补充常见措辞(correctly/idempotent/no bypass/does not exist 等, 与 WSTG
 // 统计脚本的 negative 正则同族)。标题+详情+证据前 200 字符联合判定。
-var negativeExtraRe = regexp.MustCompile(`(?i)correctly (role-gated|gated|validated|enforced|rejected|blocked|escaped|sanitized)|\bidempotent\b|no bypass (found|possible)|does not exist|not exploitable|properly (gated|enforced|restricted)|validation (is )?enforced|mitigated|race-safe|state-machine-safe|no double-|cannot be (abused|exploited|overridden)|do(es)? not (override|allow|accept|leak|exist)`)
+// 2026-11-22 补: worker 惯用 "(negative)" 尾注、"not present"、"absent"、
+// "probes negative" —— 实测 demo-wealth 5 条 info 阴性因此漏进 confirmed 分区。
+var negativeExtraRe = regexp.MustCompile(`(?i)correctly (role-gated|gated|validated|enforced|rejected|blocked|escaped|sanitized)|\bidempotent\b|no bypass (found|possible)|does not exist|not exploitable|properly (gated|enforced|restricted)|validation (is )?enforced|mitigated|race-safe|state-machine-safe|no double-|cannot be (abused|exploited|overridden)|do(es)? not (override|allow|accept|leak|exist)|\(negative\)|not present|\babsent\b|probes? (were |are |was )?negative|tests? (were |was )?negative|no (sql ?injection|sqli|traversal|xss|ssrf) (found|detected|present)`)
+
+// isInconclusiveFinding: 未定论判定 —— worker 明确写 inconclusive / blocked by
+// gate / unreachable 的条目, 既不是确认漏洞也不是阴性结论, 应进待复核区。
+// 只认显式措辞, 不做语义推断(宁可保守留在原分区)。
+var inconclusiveRe = regexp.MustCompile(`(?i)\binconclusive\b|testing blocked|blocked by .{0,60}(gate|validation|precondition)|workflow unreachable|could not (verify|confirm|reach|test)|unable to (verify|confirm|reach|test)`)
 
 func isNegativeFinding(f reportFinding) bool {
 	ev := f.Evidence
@@ -1055,6 +1048,40 @@ func isNegativeFinding(f reportFinding) bool {
 	}
 	text := f.Title + " " + f.Detail + " " + ev
 	return negativeClaimRe.MatchString(text) || negativeExtraRe.MatchString(text)
+}
+
+// isInconclusiveFinding: 标题+详情前 300 字符判定(证据里的 inconclusive 常是
+// 引用其他结论, 只看 worker 自己的断言层, 降低误伤)。
+func isInconclusiveFinding(f reportFinding) bool {
+	d := f.Detail
+	if len(d) > 300 {
+		d = d[:300]
+	}
+	return inconclusiveRe.MatchString(f.Title + " " + d)
+}
+
+// partitionFindings: 三分区唯一判定入口(buildReport 与 buildReportLite 共用,
+// 保证单任务报告与跨任务汇总口径一致)。判定顺序:
+// contradicted 优先(矛盾即待复核) → negative 措辞(明确"已测未破"压过
+// inconclusive 的历史引用) → inconclusive 未定论 → 未验证 → confirmed。
+func partitionFindings(rd *reportData) {
+	rd.Confirmed, rd.Negative, rd.Review = nil, nil, nil
+	rd.ConfirmedSev = map[string]int{}
+	for _, f := range rd.Findings {
+		switch {
+		case f.Contradicted:
+			rd.Review = append(rd.Review, f)
+		case isNegativeFinding(f):
+			rd.Negative = append(rd.Negative, f)
+		case isInconclusiveFinding(f):
+			rd.Review = append(rd.Review, f)
+		case !f.Verified && (f.Corroborated == nil || !*f.Corroborated):
+			rd.Review = append(rd.Review, f)
+		default:
+			rd.Confirmed = append(rd.Confirmed, f)
+			rd.ConfirmedSev[strings.ToLower(f.Severity)]++
+		}
+	}
 }
 
 type remediationRule struct {
@@ -1197,7 +1224,7 @@ var remediationRules = compileRules([]struct {
 
 // remediation: 对症修复建议。阴性/待复核走专用分支, 其余按特异性首命中。
 func remediation(f reportFinding, zh bool, L reportLabels) string {
-	if f.Contradicted || (!f.Verified && (f.Corroborated == nil || !*f.Corroborated)) {
+	if f.Contradicted || isInconclusiveFinding(f) || (!f.Verified && (f.Corroborated == nil || !*f.Corroborated)) {
 		return L.RemRetest
 	}
 	if isNegativeFinding(f) {

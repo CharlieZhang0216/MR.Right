@@ -135,19 +135,7 @@ func (s *Server) buildReportLite(ctx context.Context, taskID string) (*reportDat
 		}
 		rows.Close()
 	}
-	for _, f := range rd.Findings {
-		switch {
-		case f.Contradicted:
-			rd.Review = append(rd.Review, f)
-		case isNegativeFinding(f):
-			rd.Negative = append(rd.Negative, f)
-		case !f.Verified && (f.Corroborated == nil || !*f.Corroborated):
-			rd.Review = append(rd.Review, f)
-		default:
-			rd.Confirmed = append(rd.Confirmed, f)
-			rd.ConfirmedSev[strings.ToLower(f.Severity)]++
-		}
-	}
+	partitionFindings(rd) // 与单任务报告同一判定入口, 口径一致
 	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic WHERE task_id=$1`, taskID).Scan(&rd.Traffic.Total)
 	_ = s.pool.QueryRow(ctx, `SELECT count(*), coalesce(max(round),0) FROM intents WHERE task_id=$1`, taskID).
 		Scan(&rd.Intents, &rd.Rounds)

@@ -89,6 +89,16 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 			},
 			wantHas: "复核",
 		},
+		{
+			// inconclusive 即使 verified 也先复核, 不给对症修复(未定论≠实锤)
+			name: "inconclusive_goes_retest",
+			f: reportFinding{
+				Title: "Recharge complete-variant bypass testing inconclusive (card creation gate)",
+				Detail: "Blocked by card creation gate; could not verify the complete variant.",
+				Verified: true,
+			},
+			wantHas: "复核",
+		},
 	}
 	L := labelsZH
 	for _, c := range cases {
@@ -129,6 +139,10 @@ func TestIsNegativeFinding(t *testing.T) {
 		"Validation enforced on all amount fields",
 		"No bypass found after 40 attempts",
 		"Hidden endpoint does not exist",
+		// 2026-11-22: worker 惯用尾注/措辞, 曾漏进 confirmed(demo-wealth 实测 5 条)
+		"SQL injection not present on products/transactions/transfers params (negative)",
+		"Path traversal endpoints absent (negative)",
+		"Time-based SQLi probes negative on products/transactions/transfers/risk",
 	}
 	for _, ti := range neg {
 		if !isNegativeFinding(reportFinding{Title: ti}) {
@@ -157,23 +171,16 @@ func TestPartitionAndRisk(t *testing.T) {
 			{Title: "Admin API correctly role-gated (negative result)", Severity: "info", Verified: true},
 			{Title: "Race-safe claim", Severity: "info", Verified: true, Contradicted: true},
 			{Title: "Unverified guess", Severity: "high", Verified: false},
+			// inconclusive 未定论: 即使 verified 也进待复核, 不算确认漏洞
+			{Title: "Recharge complete-variant bypass testing inconclusive (card creation gate)", Severity: "info", Verified: true},
+			// 阴性措辞压过详情里对历史 inconclusive 的引用
+			{Title: "Withdrawal review approve is idempotent/race-safe (negative result)", Severity: "info", Verified: true,
+				Detail: "Previously the fund-review workbench was 'inconclusive'. Now reachable; approve is idempotent."},
 		},
 	}
-	for _, f := range rd.Findings {
-		switch {
-		case f.Contradicted:
-			rd.Review = append(rd.Review, f)
-		case isNegativeFinding(f):
-			rd.Negative = append(rd.Negative, f)
-		case !f.Verified && (f.Corroborated == nil || !*f.Corroborated):
-			rd.Review = append(rd.Review, f)
-		default:
-			rd.Confirmed = append(rd.Confirmed, f)
-			rd.ConfirmedSev[strings.ToLower(f.Severity)]++
-		}
-	}
-	if len(rd.Confirmed) != 1 || len(rd.Negative) != 1 || len(rd.Review) != 2 {
-		t.Fatalf("partition: conf=%d neg=%d rev=%d, want 1/1/2", len(rd.Confirmed), len(rd.Negative), len(rd.Review))
+	partitionFindings(rd)
+	if len(rd.Confirmed) != 1 || len(rd.Negative) != 2 || len(rd.Review) != 3 {
+		t.Fatalf("partition: conf=%d neg=%d rev=%d, want 1/2/3", len(rd.Confirmed), len(rd.Negative), len(rd.Review))
 	}
 	// 风险只按确认漏洞: 1 critical → 严重; 待复核的 high 不抬级。
 	label, _ := riskOf(rd, true)
