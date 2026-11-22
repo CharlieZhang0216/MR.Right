@@ -285,6 +285,8 @@
 
 **代价与边界**：intent 归属对旧数据是启发式（时间窗 + 端点匹配），并行意图下可能误归属——新留痕带 intent_id 后精确；脱敏是"已知秘密段 + 模式"双通道，未知形态凭据（如随机 token 无上下文词）不保证覆盖，对外交付仍建议人工抽检；overview 的 buildReportLite 每任务仍扫 findings/traffic 计数，任务数上千时需物化视图（当前 44 任务 0.24s）。
 
+**增补（2026-11-22）· 三分区判定收紧**：复验发现 confirmed 分区混入 5 条 info 阴性/未定论——worker 惯用 `(negative)` 尾注、`not present`、`absent`、`probes negative` 不在阴性正则里；`inconclusive`/`blocked by gate`/`workflow unreachable` 此前无判定分支。修复：① negativeExtraRe 补上述措辞；② 新增 `isInconclusiveFinding`（只认显式措辞不做语义推断，标题+详情前 300 字符，避免证据里引用历史结论误伤），归待复核；③ 判定顺序 negative 优先——明确"已测未破"压过详情里对历史 inconclusive 的引用；④ `partitionFindings` 抽为唯一判定入口，buildReport 与 buildReportLite 共用（此前 overview 复制 switch 会口径漂移）；⑤ remediation 对 inconclusive 走 RemRetest。实测 demo-wealth 55/46/5 → **48/49/9**（confirmed_sev 5c/26h/10m/3l/4i，c/h 实锤零损失）；overview 41 done：486/174/69。
+
 ---
 
 ## Phase 0/1/2 已知偏差与技术债（后续偿还）
