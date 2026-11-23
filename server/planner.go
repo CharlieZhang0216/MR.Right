@@ -143,6 +143,24 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 		}
 	}
 
+	// ★ ADR-016 Phase B 计划编译: 模型 → 测试矩阵(模块×维度) + 派生轮数。
+	// 预算软上限: 派生值只抬高不压低用户显式预算; 建模轮已消耗的额度
+	// 由派生公式补偿(公式含建模轮), 大目标不再被拍脑袋 max_rounds 卡死。
+	if m := s.loadAppModel(ctx, taskID); m != nil {
+		if p := compileTestPlan(m, b); p != nil {
+			s.saveTestPlan(ctx, taskID, p)
+			if p.DerivedRounds > b.MaxRounds {
+				s.logActivity(ctx, taskID, "", "system", map[string]any{
+					"msg": "round budget derived from application model",
+					"original": b.MaxRounds, "derived": p.DerivedRounds,
+					"cells": len(p.Cells), "modeling_rounds": p.ModelingRounds,
+				})
+				b.MaxRounds = p.DerivedRounds
+				maxAllowed = b.MaxRounds + extend
+			}
+		}
+	}
+
 	for round := startRound; round <= maxAllowed; round++ {
 		select {
 		case <-ctx.Done():
@@ -150,9 +168,15 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 		default:
 		}
 
-		// 扩展轮准入检查: 覆盖已闭合就不再烧预算
+		// ★ ADR-016: 每轮刷新矩阵格子状态(真实触达证据, 幂等)。
+		s.refreshPlanStatus(ctx, taskID)
+
+		// 扩展轮准入检查: 覆盖已闭合就不再烧预算。
+		// ★ ADR-016: 矩阵未测格也是硬缺口 —— 抽象维度全绿但整模块未触达
+		// 时不允许收敛(acme-portal 归因根因④的结构性修复)。
 		if round > b.MaxRounds {
 			gaps := s.coverageGaps(ctx, taskID)
+			gaps = append(gaps, s.planGaps(ctx, taskID)...)
 			if len(gaps) == 0 {
 				s.finishTask(taskID, "done", fmt.Sprintf("coverage frontier closed after %d rounds; no unexplored attack surface remains", round-1))
 				return
@@ -291,6 +315,7 @@ Rules:
 - Prefer 1-2 focused intents per round over many vague ones.
 - Do not repeat intents that already ran with the same objective+target (check history).
 - ★ APPLICATION MODEL (ADR-016): the situation may include an APPLICATION MODEL built by a read-only business-modeling phase (modules, roles, flows/state machines, capability gaps). It is the AUTHORITATIVE map of the target — derive intents from it: every module is a business domain that must be tested; every flow/state machine invites out-of-order transitions, replay and cross-step abuse; every entity operation invites authorization and tamper tests. Roles marked access=missing and listed capability gaps are UNTESTABLE surfaces — do NOT burn rounds guessing credentials for them and do NOT report them as safe; note them as gaps. Do NOT declare done while model modules remain untested and budget is left.
+- ★ COMPILED TEST PLAN (ADR-016): the situation may include a module × dimension matrix (authz=horizontal/vertical access control, tamper=write-op field tampering, logic=business-flow abuse incl. state machine/race/numeric). UNTESTED cells are your dispatch queue: spread intents across modules round by round — never deep-dive one module while other modules have zero tested cells. GAP cells are untestable (no credentials): skip them, never report them as safe. Prefer ONE deep intent that walks a full business flow (from the model's flows section) and abuses its transitions, over many shallow probes.
 - ★ COVERAGE: the situation may include a "Coverage frontier" listing attack-surface dimensions NOT yet explored. Prioritize intents that cover these gaps (authentication, write/tamper ops, privilege escalation, file access, info disclosure, injection, session security, business-logic, race-condition, payment-state, numeric-precision, upload-content, rate-limiting, state-machine) over re-testing what is already confirmed. Do NOT declare done while significant unexplored dimensions remain and budget (rounds) is left. Failed intents do NOT count as coverage — the situation lists them under "Attempted but FAILED"; retry those directions with a tighter approach.
 - ★ PRECONDITION GATES (ADR-013): a dimension marked BLOCKED means a business precondition (tier/balance/state/reservation/ticket/eligibility) stopped the probe — this is NOT proof of safety. You MUST dispatch a "precondition-climbing" intent that satisfies the gate through NORMAL business flows (e.g. complete enough purchases to reach the required tier; drive an object through its lifecycle to the required state; obtain the legitimately-issued ticket from the workspace/preview step), THEN re-tests the blocked surface. Prefer ONE deep intent that climbs the gate AND exploits in the same session. Never declare done while gates remain unsatisfied and budget is left.
 - ★ CONTEXT PARAMETER VARIANTS (ADR-013): the situation may list query/body switches observed in frontend code or traffic (e.g. scene=…, purpose=…, receipt=…). The SAME endpoint often takes DIFFERENT validation branches per variant. Dispatch intents that replay the sensitive operation with EACH observed variant value — a negative result on the default path does NOT cover variant paths. This is generic: apply to any listed parameter, not just known ones.
@@ -441,6 +466,10 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 	// ★ ADR-016 应用模型(权威事实): Phase A 产物优先于抽象维度清单。
 	if ms := s.modelSituation(ctx, taskID); ms != "" {
 		sb.WriteString(ms)
+	}
+	// ★ ADR-016 编译测试矩阵: 未测格=派单方向, gap 格=禁止浪费预算。
+	if ps := s.planSituation(ctx, taskID); ps != "" {
+		sb.WriteString(ps)
 	}
 
 	// ★ frontier 覆盖驱动(ADR-010): 对照标准 Web 攻击面清单, 标出"尚未被任何意图触及"的维度。

@@ -1,0 +1,336 @@
+package server
+
+// testplan.go —— ADR-016 Phase B 计划编译与覆盖矩阵。
+//
+// scope 双层语义:
+//   授权边界(tasks.scope): 不可扩, 只有用户可改, 编译产物永远 ⊆ 它。
+//   测试计划(test_plans):  可编译 —— 由应用模型 × LLM 能力边界生成,
+//     控制台可见可审; 缺凭据/缺能力的格子标 gap 而非 negative。
+//
+// 覆盖双口径:
+//   模块口径: 模型每个模块是否被真实触达(流量路径 + 意图/发现语料),
+//     替代"15 个抽象维度关键词全绿"的自欺口径。
+//   维度口径: 既有 attackSurface 关键词判定(保留, 报告并列呈现)。
+//
+// 预算派生(软上限): 轮数 ≈ 模块数 / workers × 每模块均轮 + 建模轮,
+// 只抬高不压低用户显式预算; planner 仍可用既有 extend 机制申请延长。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+)
+
+// ---------- 测试矩阵 ----------
+
+type planCell struct {
+	Module string `json:"module"`
+	Dim    string `json:"dim"`
+	Status string `json:"status"` // pending|tested|gap
+	Reason string `json:"reason,omitempty"`
+}
+
+type testPlan struct {
+	Cells          []planCell `json:"cells"`
+	DerivedRounds  int        `json:"derived_rounds"`
+	ModelingRounds int        `json:"modeling_rounds"`
+	Gaps           []string   `json:"gaps"`
+}
+
+// cellDims: 每模块必测维度(通用, 零靶机特化)。
+// authz=水平/垂直越权; tamper=写操作篡改; logic=业务流滥用(状态机/竞态/数值)。
+var cellDims = []string{"authz", "tamper", "logic"}
+
+// compileTestPlan: 从应用模型编译测试矩阵。
+// gap 判定(确定性): 模块全部角色 access=missing → 整模块格标 gap
+// (LLM 变不出凭据, 不浪费轮次撞 403, 也不许报 negative)。
+func compileTestPlan(m *appModel, b budget) *testPlan {
+	if m == nil || len(m.Modules) == 0 {
+		return nil
+	}
+	missing := map[string]bool{}
+	reachable := 0
+	for _, r := range m.Roles {
+		if strings.EqualFold(r.Access, "reachable") {
+			reachable++
+		} else {
+			missing[strings.ToLower(r.Name)] = true
+		}
+	}
+	p := &testPlan{Gaps: append([]string{}, m.Gaps...)}
+	for _, mod := range m.Modules {
+		gap := false
+		if len(mod.Roles) > 0 {
+			gap = true
+			for _, rn := range mod.Roles {
+				if !missing[strings.ToLower(rn)] {
+					gap = false
+					break
+				}
+			}
+		} else if reachable == 0 {
+			gap = true // 无任何可用凭据且模块未标角色 → 不可测
+		}
+		for _, d := range cellDims {
+			c := planCell{Module: mod.Name, Dim: d, Status: "pending"}
+			if gap {
+				c.Status = "gap"
+				c.Reason = "no reachable role credentials for this module"
+			}
+			p.Cells = append(p.Cells, c)
+		}
+	}
+	// 预算派生(软上限): 每模块约 2 轮(3 格 / workers 并发), 加建模轮。
+	workers := b.Workers
+	if workers < 1 {
+		workers = 1
+	}
+	testable := 0
+	for _, c := range p.Cells {
+		if c.Status != "gap" {
+			testable++
+		}
+	}
+	p.DerivedRounds = (testable/workers + 1) * 2
+	if p.DerivedRounds < b.MaxRounds {
+		p.DerivedRounds = b.MaxRounds // 只抬高不压低
+	}
+	if p.DerivedRounds > 40 {
+		p.DerivedRounds = 40 // 防模型爆炸(异常大模型)烧穿预算
+	}
+	p.ModelingRounds = modelingCap(b)
+	return p
+}
+
+// ---------- 覆盖判定(双口径) ----------
+
+// moduleCoverage: 模型模块 × 真实触达。触达证据两路:
+//   1) egress 流量路径前缀命中模块 base_path(ground truth);
+//   2) 渗透意图 objective / 发现标题语料含模块名或 base_path(兜底:
+//      HTTPS CONNECT 留痕只有 host:443 无路径, 见 ADR-015c 已知限制)。
+// 返回(已触达模块, 未触达模块, gap 模块)。
+func (s *Server) moduleCoverage(ctx context.Context, taskID string) (touched, untouched, gapMods []string) {
+	m := s.loadAppModel(ctx, taskID)
+	if m == nil || len(m.Modules) == 0 {
+		return nil, nil, nil
+	}
+	// 语料: 渗透意图(排除建模轮) + 发现标题
+	var corpus strings.Builder
+	if rows, err := s.pool.Query(ctx,
+		`SELECT objective FROM intents WHERE task_id=$1 AND status='done' AND mode<>'model'`, taskID); err == nil {
+		for rows.Next() {
+			var o string
+			if rows.Scan(&o) == nil {
+				corpus.WriteString(strings.ToLower(o) + " ")
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := s.pool.Query(ctx,
+		`SELECT title FROM findings WHERE task_id=$1`, taskID); err == nil {
+		for rows.Next() {
+			var t string
+			if rows.Scan(&t) == nil {
+				corpus.WriteString(strings.ToLower(t) + " ")
+			}
+		}
+		rows.Close()
+	}
+	text := corpus.String()
+	// 流量路径集合
+	var paths []string
+	if rows, err := s.pool.Query(ctx, `SELECT url FROM traffic WHERE task_id=$1`, taskID); err == nil {
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) == nil {
+				if u, err := url.Parse(raw); err == nil && u.Path != "" {
+					paths = append(paths, strings.ToLower(u.Path))
+				}
+			}
+		}
+		rows.Close()
+	}
+	// gap 模块: 全部角色 missing
+	missing := map[string]bool{}
+	reachable := 0
+	for _, r := range m.Roles {
+		if strings.EqualFold(r.Access, "reachable") {
+			reachable++
+		} else {
+			missing[strings.ToLower(r.Name)] = true
+		}
+	}
+	for _, mod := range m.Modules {
+		isGap := false
+		if len(mod.Roles) > 0 {
+			isGap = true
+			for _, rn := range mod.Roles {
+				if !missing[strings.ToLower(rn)] {
+					isGap = false
+					break
+				}
+			}
+		} else if reachable == 0 {
+			isGap = true
+		}
+		if isGap {
+			gapMods = append(gapMods, mod.Name)
+			continue
+		}
+		hit := strings.Contains(text, strings.ToLower(mod.Name))
+		if !hit && mod.BasePath != "" {
+			bp := strings.ToLower(strings.TrimSuffix(mod.BasePath, "/"))
+			hit = strings.Contains(text, bp)
+			if !hit {
+				for _, p := range paths {
+					if p == bp || strings.HasPrefix(p, bp+"/") {
+						hit = true
+						break
+					}
+				}
+			}
+		}
+		if hit {
+			touched = append(touched, mod.Name)
+		} else {
+			untouched = append(untouched, mod.Name)
+		}
+	}
+	sort.Strings(touched)
+	sort.Strings(untouched)
+	sort.Strings(gapMods)
+	return
+}
+
+// ---------- 持久化与刷新 ----------
+
+func (s *Server) saveTestPlan(ctx context.Context, taskID string, p *testPlan) {
+	pb, err := json.Marshal(p)
+	if err != nil {
+		return
+	}
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO test_plans(task_id, plan) VALUES($1,$2)
+		ON CONFLICT(task_id) DO UPDATE SET plan=$2, updated_at=now()`, taskID, pb)
+}
+
+func (s *Server) loadTestPlan(ctx context.Context, taskID string) *testPlan {
+	var pb []byte
+	if err := s.pool.QueryRow(ctx, `SELECT plan FROM test_plans WHERE task_id=$1`, taskID).Scan(&pb); err != nil {
+		return nil
+	}
+	var p testPlan
+	if json.Unmarshal(pb, &p) != nil {
+		return nil
+	}
+	return &p
+}
+
+// refreshPlanStatus: 用真实触达证据刷新矩阵格子状态(pending→tested)。
+// gap 格不变(凭据缺口不是测出来的); 每轮 planner 决策前调用, 幂等。
+func (s *Server) refreshPlanStatus(ctx context.Context, taskID string) {
+	p := s.loadTestPlan(ctx, taskID)
+	if p == nil {
+		return
+	}
+	touched, _, _ := s.moduleCoverage(ctx, taskID)
+	tm := map[string]bool{}
+	for _, t := range touched {
+		tm[strings.ToLower(t)] = true
+	}
+	changed := false
+	for i := range p.Cells {
+		c := &p.Cells[i]
+		if c.Status == "pending" && tm[strings.ToLower(c.Module)] {
+			c.Status = "tested"
+			changed = true
+		}
+	}
+	if changed {
+		s.saveTestPlan(ctx, taskID, p)
+	}
+}
+
+// ---------- planner 消费 ----------
+
+// planSituation: 测试矩阵渲染成 planner 段落 —— 未测格是派单方向,
+// gap 格显式禁止浪费预算/报 negative。
+func (s *Server) planSituation(ctx context.Context, taskID string) string {
+	p := s.loadTestPlan(ctx, taskID)
+	if p == nil || len(p.Cells) == 0 {
+		return ""
+	}
+	var pending, tested, gaps []string
+	for _, c := range p.Cells {
+		switch c.Status {
+		case "tested":
+			tested = append(tested, c.Module+"/"+c.Dim)
+		case "gap":
+			gaps = append(gaps, c.Module+"/"+c.Dim)
+		default:
+			pending = append(pending, c.Module+"/"+c.Dim)
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString("== COMPILED TEST PLAN (module × dimension matrix — the real scope derived from the application model) ==\n")
+	sb.WriteString(fmt.Sprintf("Tested cells: %d/%d. Derived round budget: %d.\n", len(tested), len(p.Cells), p.DerivedRounds))
+	if len(pending) > 0 {
+		sb.WriteString("★ UNTESTED cells (dispatch intents against these BEFORE declaring done; spread across modules, do not deep-dive one module while others stay untested):\n")
+		for i, c := range pending {
+			if i >= 30 {
+				sb.WriteString(fmt.Sprintf("  … and %d more\n", len(pending)-30))
+				break
+			}
+			sb.WriteString("  - " + c + "\n")
+		}
+	}
+	if len(gaps) > 0 {
+		sb.WriteString("GAP cells (no reachable credentials — UNTESTABLE, do NOT burn rounds on them, do NOT report them as safe; list them as gaps in the final summary):\n")
+		for i, c := range gaps {
+			if i >= 12 {
+				sb.WriteString(fmt.Sprintf("  … and %d more\n", len(gaps)-12))
+				break
+			}
+			sb.WriteString("  - " + c + "\n")
+		}
+	}
+	return sb.String()
+}
+
+// planGaps: 未测格 + gap 格(扩展轮准入与 done-gate 用)。
+func (s *Server) planGaps(ctx context.Context, taskID string) []string {
+	p := s.loadTestPlan(ctx, taskID)
+	if p == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range p.Cells {
+		if c.Status == "pending" {
+			out = append(out, c.Module+"/"+c.Dim)
+		}
+	}
+	return out
+}
+
+// ---------- 控制台 API ----------
+
+// getTestPlan: GET /api/tasks/{id}/plan —— 编译产物可见可审。
+func (s *Server) getTestPlan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	p := s.loadTestPlan(r.Context(), id)
+	if p == nil {
+		writeJSON(w, 200, map[string]any{"has_plan": false})
+		return
+	}
+	touched, untouched, gapMods := s.moduleCoverage(r.Context(), id)
+	writeJSON(w, 200, map[string]any{
+		"has_plan": true, "plan": p,
+		"module_coverage": map[string]any{
+			"touched": touched, "untouched": untouched, "gap": gapMods,
+		},
+	})
+}

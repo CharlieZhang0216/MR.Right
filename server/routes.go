@@ -52,6 +52,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/findings", s.requireAuth(s.taskFindings))
 	mux.HandleFunc("GET /api/tasks/{id}/report", s.requireAuth(s.exportReport))
 	mux.HandleFunc("GET /api/tasks/{id}/model", s.requireAuth(s.getAppModel))
+	mux.HandleFunc("GET /api/tasks/{id}/plan", s.requireAuth(s.getTestPlan))
 	mux.HandleFunc("GET /api/reports/overview", s.requireAuth(s.exportOverview))
 	mux.HandleFunc("GET /api/findings", s.requireAuth(s.listFindings))
 	mux.HandleFunc("PATCH /api/findings/{id}", s.requireAuth(s.patchFinding))

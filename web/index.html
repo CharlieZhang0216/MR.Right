@@ -1375,6 +1375,7 @@ const TASK_TABS = [
   {id:'traffic', label:'流量', icon:'globe'},
   {id:'approvals', label:'审批', icon:'hand'},
   {id:'intents', label:'意图', icon:'layers'},
+  {id:'model', label:'应用模型', icon:'box'},
 ];
 async function viewTaskDetail(id){
   const tid = id || CUR.taskId;
@@ -1432,13 +1433,16 @@ async function viewTaskDetail(id){
 async function loadTaskCounts(tid){
   // token 消耗随任务刷新同步更新(running 任务的 llm_usage 持续增长)
   api(`/api/tasks/${tid}`).then(tk=>{ if(tk&&tk.id){ CUR.cache.task=tk; } }).catch(()=>{});
-  const [f,ap,as,tr,acts] = await Promise.all([
+  const [f,ap,as,tr,acts,mdl,pln] = await Promise.all([
     api(`/api/tasks/${tid}/findings`).catch(()=>[]),
     api('/api/approvals').catch(()=>[]),
     api(`/api/tasks/${tid}/assets`).catch(()=>[]),
     api(`/api/traffic?task_id=${tid}`).catch(()=>({items:[]})),
-    api(`/api/tasks/${tid}/activity`).catch(()=>[])]);
+    api(`/api/tasks/${tid}/activity`).catch(()=>[]),
+    api(`/api/tasks/${tid}/model`).catch(()=>({has_model:false})),
+    api(`/api/tasks/${tid}/plan`).catch(()=>({has_plan:false}))]);
   CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=(tr&&tr.items)||[]; CUR.cache.tmeta=tr||{}; CUR.cache.tacts=acts;
+  CUR.cache.tmodel=mdl||{has_model:false}; CUR.cache.tplan=pln||{has_plan:false};
   CUR.cache.tappr=(ap||[]).filter(x=>x.task_id===tid);
   CUR.cache.intents=extractIntents(acts);
   const set=(k,v)=>{ const el=$(`.n[data-tn="${k}"]`); if(el){ el.textContent=v; el.classList.toggle('hidden',!v); } };
@@ -1466,7 +1470,7 @@ function renderTaskPane(){
   const pane=$('#task-pane'); if(!pane) return;
   const tk=CUR.cache.task; if(!tk) return;
   const R={overview:paneOverview, activity:paneActivity, findings:paneFindings, assets:paneAssets,
-    traffic:paneTraffic, approvals:paneApprovals, intents:paneIntents};
+    traffic:paneTraffic, approvals:paneApprovals, intents:paneIntents, model:paneModel};
   // 防御: 单个 pane 渲染异常不允许白屏整个任务详情(滚动升级/脏数据兜底)
   try{
     pane.innerHTML=(R[CUR.taskTab]||paneOverview)(tk);
@@ -1540,6 +1544,71 @@ function paneOverview(tk){
             ${sevBadge(x.severity)}<span class="strong" style="flex:1;min-width:180px">${esc(x.title)}</span>
             ${trustBadge(x)}${ic('chevR','ic ic-sm')}</div>`).join('')||`<p class="dim">${t('无 critical / high 级发现')}</p>`}
       </div>`:''}
+  </div>`;
+}
+// ★ ADR-016 应用模型 + 编译测试计划(scope 双层语义: 授权边界不可扩, 测试计划可见可审)
+function paneModel(tk){
+  const md=CUR.cache.tmodel||{}, pl=CUR.cache.tplan||{};
+  if(!md.has_model && !pl.has_plan){
+    return `<div class="card-b">${emptyState('box', t('暂无应用模型'),
+      t('该任务未启用两阶段规划（budget.modeling=off），或建模阶段尚未产出模型。'))}</div>`;
+  }
+  const m=md.model||{};
+  const mods=m.modules||[], roles=m.roles||[], flows=m.flows||[], ents=m.entities||[], gaps=m.gaps||[];
+  const mc=pl.module_coverage||{};
+  const touched=new Set(mc.touched||[]), gapSet=new Set(mc.gap||[]);
+  const cells=(pl.plan&&pl.plan.cells)||[];
+  const testedN=cells.filter(c=>c.status==='tested').length;
+  const gapN=cells.filter(c=>c.status==='gap').length;
+  const derived=(pl.plan&&pl.plan.derived_rounds)||0;
+  const modBadge=(name)=>{
+    if(gapSet.has(name)) return `<span class="bdg b-warn">${t('缺凭据')}</span>`;
+    if(touched.has(name)) return `<span class="bdg b-ok">${t('已触达')}</span>`;
+    return `<span class="bdg b-plain">${t('未触达')}</span>`;
+  };
+  return `<div class="card-b">
+    <div class="sec-t">${t('应用模型（Phase A 业务建模产物）')}</div>
+    ${m.summary?`<p style="line-height:1.7">${esc(m.summary)}</p>`:''}
+    <div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
+      <span class="bdg b-plain">${t('模块')} ${mods.length}</span>
+      <span class="bdg b-plain">${t('角色')} ${roles.length}</span>
+      <span class="bdg b-plain">${t('业务流')} ${flows.length}</span>
+      <span class="bdg b-plain">${t('实体')} ${ents.length}</span>
+      <span class="bdg ${md.complete?'b-ok':'b-warn'}">${md.complete?t('建模闸门已过'):t('建模未完成')}</span>
+    </div>
+    ${mods.length?`<div class="sec-t">${t('业务模块')}</div>
+      <div class="col" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
+      ${mods.map(mod=>`<div style="padding:9px var(--sp-3);background:var(--bg-2);border:1px solid var(--bd);border-radius:var(--r-md)">
+        <div class="row wrap" style="gap:var(--sp-2)">
+          <span class="strong">${esc(mod.name)}</span>
+          <span class="mono dim">${esc(mod.base_path||'')}</span>
+          ${modBadge(mod.name)}
+          <span class="dim">${t('端点')} ${(mod.endpoints||[]).length} · ${t('角色')} ${(mod.roles||[]).join('/')||'—'}</span>
+        </div>
+        ${(mod.endpoints||[]).length?`<div class="mono dim" style="font-size:12px;margin-top:4px">${(mod.endpoints||[]).slice(0,8).map(esc).join(' · ')}${(mod.endpoints||[]).length>8?' …':''}</div>`:''}
+      </div>`).join('')}</div>`:''}
+    ${roles.length?`<div class="sec-t">${t('角色矩阵')}</div>
+      <div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
+      ${roles.map(r=>`<span class="bdg ${r.access==='reachable'?'b-ok':'b-warn'}">${esc(r.name)} · ${r.access==='reachable'?t('可用'):t('缺凭据')}${r.credentials?' · '+esc(r.credentials):''}</span>`).join('')}</div>`:''}
+    ${flows.length?`<div class="sec-t">${t('业务流 / 状态机')}</div>
+      <div class="col" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
+      ${flows.map(f=>`<div style="padding:9px var(--sp-3);background:var(--bg-2);border:1px solid var(--bd);border-radius:var(--r-md)">
+        <span class="strong">${esc(f.name)}</span>
+        <div class="mono dim" style="font-size:12px;margin-top:4px">${(f.steps||[]).map(esc).join(' → ')}</div>
+        ${(f.states||[]).length?`<div class="dim" style="font-size:12px">${t('状态')}: ${(f.states||[]).map(esc).join(', ')}</div>`:''}
+      </div>`).join('')}</div>`:''}
+    ${gaps.length?`<div class="sec-t">${t('能力缺口（不可测 ≠ 安全）')}</div>
+      <div class="alert al-warn">${ic('alert')}<div>${gaps.map(g=>`<div>${esc(g)}</div>`).join('')}</div></div>`:''}
+    ${pl.has_plan?`<div class="sec-t mt-4">${t('编译测试计划（Phase B）')}</div>
+      <div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
+        <span class="bdg b-plain">${t('矩阵进度')} ${testedN}/${cells.length}</span>
+        <span class="bdg b-plain">${t('派生轮数')} ${derived}</span>
+        ${gapN?`<span class="bdg b-warn">${t('缺口格')} ${gapN}</span>`:''}
+      </div>
+      ${cells.length?`<table class="tb"><thead><tr><th>${t('模块')}</th><th>${t('维度')}</th><th>${t('状态')}</th></tr></thead><tbody>
+        ${cells.map(c=>`<tr><td>${esc(c.module)}</td><td class="mono">${esc(c.dim)}</td>
+          <td>${c.status==='tested'?`<span class="bdg b-ok">${t('已测')}</span>`:c.status==='gap'?`<span class="bdg b-warn" title="${esc(c.reason||'')}">${t('缺口')}</span>`:`<span class="bdg b-plain">${t('待测')}</span>`}</td></tr>`).join('')}
+      </tbody></table>`:''}`:''}
   </div>`;
 }
 function fmtTokens(n){

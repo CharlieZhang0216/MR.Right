@@ -238,6 +238,24 @@ CREATE TABLE IF NOT EXISTS app_models (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- Phase B 编译产物: 测试矩阵(模块×维度) + 派生轮数。授权边界不可扩,
+-- 测试计划可编译可见可审(scope 双层语义)。
+CREATE TABLE IF NOT EXISTS test_plans (
+  task_id    text PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  plan       jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE test_plans ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='test_plans' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON test_plans
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
 ALTER TABLE app_models ENABLE ROW LEVEL SECURITY;
 DO $$
 BEGIN

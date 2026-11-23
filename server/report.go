@@ -91,6 +91,13 @@ type reportCoverage struct {
 	Blocked             []string `json:"blocked"`
 	Unexplored          []string `json:"unexplored"`
 	ZeroTrafficSurfaces []string `json:"zero_traffic_surfaces"`
+	// ★ ADR-016 模块口径(与维度口径并列): 对应用模型计算的真实触达。
+	// 维度关键词全绿但整模块未触达时, 报告如实呈现模块缺口 —— 不再自欺。
+	ModulesTouched   []string `json:"modules_touched,omitempty"`
+	ModulesUntouched []string `json:"modules_untouched,omitempty"`
+	ModulesGap       []string `json:"modules_gap,omitempty"`
+	TestPlanCells    int      `json:"test_plan_cells,omitempty"`
+	TestPlanTested   int      `json:"test_plan_tested,omitempty"`
 }
 
 // reportData: 报告聚合数据。JSON 输出为外部契约, tag 固定 snake_case。
@@ -173,6 +180,7 @@ type reportLabels struct {
 	ContradictedAlert                                                    string
 	CovCovered, CovBlocked, CovUnexplored, CovZeroSurface, CovNone       string
 	CovNote                                                              string
+	CovModTouched, CovModUntouched, CovModGap, CovPlan, CovModNote       string
 	CostRole, CostPrompt, CostCompletion, CostCalls, CostTotal, CostNone string
 	ProvTitle, ProvNote                                                  string
 	RemNone, RemRetest                                                   string
@@ -220,6 +228,8 @@ var labelsZH = reportLabels{
 	CovCovered: "已覆盖", CovBlocked: "被门槛阻塞", CovUnexplored: "未触达", CovZeroSurface: "零流量业务面",
 	CovNone: "无覆盖度数据（任务未产生意图/资产）。",
 	CovNote: "覆盖判定与 planner 收敛判定同源：关键词命中且无阻塞门槛 = 已覆盖；被前置门槛挡住 ≠ 已验证安全；零流量业务面 = 前端引用但真实流量从未触达的硬缺口。",
+	CovModTouched: "已触达模块", CovModUntouched: "未触达模块", CovModGap: "不可测模块（缺凭据）",
+	CovPlan: "测试矩阵进度", CovModNote: "模块口径对应用模型计算（ADR-016）：真实流量/意图触达才算覆盖；缺凭据模块标缺口而非安全结论。",
 	CostRole: "角色", CostPrompt: "输入 tokens", CostCompletion: "输出 tokens", CostCalls: "调用次数", CostTotal: "合计",
 	CostNone: "无 LLM 用量留痕。",
 	ProvTitle: "佐证请求留痕（egress）", ProvNote: "以下请求摘自控制面 egress 留痕（执行面不可篡改），按证据声称的端点匹配，供复测参考。",
@@ -306,6 +316,8 @@ var labelsEN = reportLabels{
 	CovCovered: "Covered", CovBlocked: "Blocked by gates", CovUnexplored: "Unexplored", CovZeroSurface: "Zero-traffic surfaces",
 	CovNone: "No coverage data (task produced no intents/assets).",
 	CovNote: "Coverage uses the same criteria as the planner's convergence check: keyword hit without a blocking gate = covered; blocked by a precondition gate ≠ verified secure; zero-traffic surface = referenced by the frontend but never touched by real traffic (hard gap).",
+	CovModTouched: "Modules touched", CovModUntouched: "Modules untouched", CovModGap: "Untestable modules (missing credentials)",
+	CovPlan: "Test-matrix progress", CovModNote: "Module coverage is computed against the application model (ADR-016): only real traffic/intent contact counts; modules without credentials are gaps, not safety conclusions.",
 	CostRole: "Role", CostPrompt: "Prompt tokens", CostCompletion: "Completion tokens", CostCalls: "Calls", CostTotal: "Total",
 	CostNone: "No LLM usage recorded.",
 	ProvTitle: "Corroborating requests (egress log)", ProvNote: "Requests below are excerpts from the tamper-proof control-plane egress log, matched by the endpoints claimed in the evidence — a minimal replay set for re-testing.",
@@ -443,6 +455,16 @@ func (s *Server) buildReport(ctx context.Context, taskID string, redact bool) (*
 			rd.Coverage.Blocked = append(rd.Coverage.Blocked, g)
 		default:
 			rd.Coverage.Unexplored = append(rd.Coverage.Unexplored, g)
+		}
+	}
+	// ★ ADR-016 模块口径覆盖: 对应用模型计算(无模型的任务保持旧口径)。
+	rd.Coverage.ModulesTouched, rd.Coverage.ModulesUntouched, rd.Coverage.ModulesGap = s.moduleCoverage(ctx, taskID)
+	if p := s.loadTestPlan(ctx, taskID); p != nil {
+		rd.Coverage.TestPlanCells = len(p.Cells)
+		for _, c := range p.Cells {
+			if c.Status == "tested" {
+				rd.Coverage.TestPlanTested++
+			}
 		}
 	}
 
@@ -1403,7 +1425,23 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		if len(cov.ZeroTrafficSurfaces) > 0 {
 			w("| ⚠ %s | %s |\n", L.CovZeroSurface, strings.Join(cov.ZeroTrafficSurfaces, ", "))
 		}
+		// ★ ADR-016 模块口径(与维度口径并列呈现)
+		if len(cov.ModulesTouched) > 0 {
+			w("| ✓ %s | %s |\n", L.CovModTouched, strings.Join(cov.ModulesTouched, ", "))
+		}
+		if len(cov.ModulesUntouched) > 0 {
+			w("| — %s | %s |\n", L.CovModUntouched, strings.Join(cov.ModulesUntouched, ", "))
+		}
+		if len(cov.ModulesGap) > 0 {
+			w("| ⚠ %s | %s |\n", L.CovModGap, strings.Join(cov.ModulesGap, ", "))
+		}
+		if cov.TestPlanCells > 0 {
+			w("| ◔ %s | %d/%d |\n", L.CovPlan, cov.TestPlanTested, cov.TestPlanCells)
+		}
 		w("\n> %s\n\n", L.CovNote)
+		if len(cov.ModulesTouched)+len(cov.ModulesUntouched)+len(cov.ModulesGap) > 0 {
+			w("> %s\n\n", L.CovModNote)
+		}
 	}
 
 	// 6. 资产清单
@@ -1792,7 +1830,23 @@ font-size:13px;cursor:pointer}
 		if len(cov.ZeroTrafficSurfaces) > 0 {
 			w(`<tr><td><span class="trust err">⚠ %s</span></td><td><code>%s</code></td></tr>`, e(L.CovZeroSurface), e(strings.Join(cov.ZeroTrafficSurfaces, "</code> <code>")))
 		}
+		// ★ ADR-016 模块口径(与维度口径并列呈现)
+		if len(cov.ModulesTouched) > 0 {
+			w(`<tr><td><span class="trust ok">✓ %s</span></td><td>%s</td></tr>`, e(L.CovModTouched), e(strings.Join(cov.ModulesTouched, ", ")))
+		}
+		if len(cov.ModulesUntouched) > 0 {
+			w(`<tr><td><span class="trust">— %s</span></td><td class="sub">%s</td></tr>`, e(L.CovModUntouched), e(strings.Join(cov.ModulesUntouched, ", ")))
+		}
+		if len(cov.ModulesGap) > 0 {
+			w(`<tr><td><span class="trust warn">⚠ %s</span></td><td class="sub">%s</td></tr>`, e(L.CovModGap), e(strings.Join(cov.ModulesGap, ", ")))
+		}
+		if cov.TestPlanCells > 0 {
+			w(`<tr><td><span class="trust">◔ %s</span></td><td>%d/%d</td></tr>`, e(L.CovPlan), cov.TestPlanTested, cov.TestPlanCells)
+		}
 		w(`</table><p class="sub">%s</p>`, e(L.CovNote))
+		if len(cov.ModulesTouched)+len(cov.ModulesUntouched)+len(cov.ModulesGap) > 0 {
+			w(`<p class="sub">%s</p>`, e(L.CovModNote))
+		}
 	}
 
 	// 6. 资产
