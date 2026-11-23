@@ -88,8 +88,13 @@ build_images() {
 up() {
   build_images
   # docker.sock GID: 容器内 server(非 root)经 group_add 获得 socket 访问权。
-  # OrbStack 映射进容器后为 root:root(0); Linux 原生 socket 通常是 docker 组。
-  export MRRIGHT_DOCKER_GID="${MRRIGHT_DOCKER_GID:-$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock 2>/dev/null || echo 0)}"
+  # ★ 必须探测「容器内视角」的 GID: OrbStack 把宿主 socket(staff/gid 各异)映射进
+  #   容器后属主可能变 root:root(0), 宿主 stat 的 GID 与容器内不一致会导致
+  #   permission denied → "docker not available" 全部意图失败。
+  if [ -z "$MRRIGHT_DOCKER_GID" ]; then
+    MRRIGHT_DOCKER_GID=$(docker run --rm -v "${MRRIGHT_DOCKER_SOCK:-/var/run/docker.sock}:/sock:ro" debian:stable-slim stat -c '%g' /sock 2>/dev/null || echo 0)
+  fi
+  export MRRIGHT_DOCKER_GID
   # 默认只绑 127.0.0.1: 控制面持有 LLM key 与 JWT 签名密钥, 不应默认暴露到局域网。
   # 需要远程访问时设 MRRIGHT_LISTEN_ADDR (如 0.0.0.0:8790), 并自行加 TLS/前置认证(见 SECURITY.md)。
   export MRRIGHT_LISTEN_ADDR="${MRRIGHT_LISTEN_ADDR:-127.0.0.1:8790}"
