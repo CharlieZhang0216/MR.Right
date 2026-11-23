@@ -338,13 +338,9 @@ func (s *Server) intentForTraffic(taskID string) string {
 
 func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 	req, err := decode[struct {
-		TaskID   string `json:"task_id"`
-		IntentID string `json:"intent_id"`
-		Assets   []struct {
-			Kind  string `json:"kind"`
-			Value string `json:"value"`
-			Meta  string `json:"meta"`
-		} `json:"assets"`
+		TaskID   string    `json:"task_id"`
+		IntentID string    `json:"intent_id"`
+		Assets   []wbAsset `json:"assets"`
 		Findings []struct {
 			Title    string `json:"title"`
 			Severity string `json:"severity"`
@@ -408,6 +404,8 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 			dedupFindings++
 		}
 	}
+	// ★ ADR-016: 建模 worker 的 model-* 资产确定性聚合进应用模型。
+	s.mergeModelAssets(ctx, req.TaskID, req.Assets)
 	s.logActivity(ctx, req.TaskID, req.IntentID, "writeback", map[string]any{
 		"assets": addedAssets, "findings": addedFindings, "findings_deduped": dedupFindings,
 	})

@@ -53,6 +53,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			Workers      int `json:"workers"`
 			MaxTurns     int `json:"max_turns"`
 			ExtendRounds int `json:"extend_rounds"` // ADR-010 动态扩展轮(0=默认2, 负数=禁用)
+			Modeling     string `json:"modeling"`    // ADR-016 Phase A 建模("off"=禁用, 默认启用)
 		} `json:"budget"`
 		Start         bool   `json:"start"`
 		Acknowledged  bool   `json:"acknowledged"`  // 外部目标授权断言(必勾)

@@ -1,0 +1,537 @@
+package server
+
+// appmodel.go —— ADR-016 应用模型驱动规划(两阶段范式)。
+//
+// 范式: 抽象维度驱动 → 应用模型驱动。
+//   Phase A(建模): 以测试工程师视角只读探查目标, 产出结构化应用模型
+//     (业务实体/角色/流程状态机/模块入口/权限门), 落库 app_models。
+//   Phase B(编译): 从模型编译测试矩阵(模块×维度), 派生轮数预算(Step 2)。
+//   Phase C(执行): 按矩阵派单渗透; 发现新面回写模型增量重规划(Step 3)。
+//
+// 设计原则:
+//   - 建模闸门是质量闸而非工作量闸: 小目标模型天然小, 1-2 轮过闸零额外开销;
+//     大目标(多模块/多角色)才需要多轮建模。开销随目标复杂度自适应。
+//   - 模型是权威事实: 覆盖度对模型计算(Step 2), 不再用抽象关键词自欺。
+//   - 授权边界不可扩: 模型与编译产物永远 ⊆ 用户 scope; 建模目标经
+//     targetInScope 硬校验, 与渗透意图同一套 core/scope 语义。
+//   - 可复用: 模型按任务落库, resume 不重建; 显式 budget.modeling=off 回退
+//     旧范式(滚动升级/回归对照用)。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+
+	"github.com/charliezhang0216/mr.right/core/llm"
+)
+
+// ---------- 模型 schema ----------
+
+type appModel struct {
+	Summary  string           `json:"summary"`
+	Entities []modelEntity    `json:"entities"`
+	Roles    []modelRole      `json:"roles"`
+	Flows    []modelFlow      `json:"flows"`
+	Modules  []modelModule    `json:"modules"`
+	Gaps     []string         `json:"gaps"` // 能力/凭据缺口(缺 admin 凭据等), 显式标注而非 negative
+	Notes    []string         `json:"notes"`
+}
+
+type modelEntity struct {
+	Name       string   `json:"name"`
+	Fields     []string `json:"fields"`     // 敏感/关键业务字段
+	Operations []string `json:"operations"` // 可执行动作(create/merge/approve/…)
+}
+
+type modelRole struct {
+	Name        string `json:"name"`
+	Access      string `json:"access"` // reachable|missing —— missing=无凭据, 编译期标 gap
+	Credentials string `json:"credentials"`
+}
+
+type modelFlow struct {
+	Name   string   `json:"name"`
+	Steps  []string `json:"steps"`
+	States []string `json:"states"` // 对象生命周期状态集
+}
+
+type modelModule struct {
+	Name      string   `json:"name"`      // 业务模块名(如 orders/export)
+	BasePath  string   `json:"base_path"` // 路由前缀(/orders, /api/export)
+	Endpoints []string `json:"endpoints"`
+	Roles     []string `json:"roles"` // 可触达角色
+	UIVisible bool     `json:"ui_visible"`
+}
+
+// ---------- 建模决策契约 ----------
+
+type modelDecision struct {
+	Model    appModel
+	Complete bool
+	Next     []plannerIntent // complete=false 时下一步建模探查意图
+	Reason   string
+	usage    llm.Usage
+}
+
+const modelerSystem = `You are the application modeler of Mr.Right, an autonomous penetration-testing platform operating ONLY against explicitly authorized targets.
+Phase A of a two-phase paradigm: BEFORE any penetration testing, build a structured model of the target application from a TEST ENGINEER's perspective — what the business does, not how to break it yet.
+
+Your job each round: read the situation (traffic-derived reconnaissance, worker observations, current model draft) and EITHER:
+(a) dispatch 1-2 modeling intents (read-only exploration) to fill model gaps, OR
+(b) declare the model complete.
+
+Modeling intents MUST be read-only reconnaissance:
+- Authenticate with provided credentials; fetch EVERY navigation link, dropdown menu entry and page (harvest ALL hrefs from HTML — hidden entries like /graphql often sit in "More" dropdowns).
+- Fetch frontend JS bundles; extract route tables, form actions, fetch()/axios URLs, role checks.
+- Run enum-endpoints WITH credentials against the ROOT prefix (no --prefix) AND each observed prefix; run entry-probe. If probes return mostly 401/302, re-run WITH --token/--cookie — unauthenticated probes prove nothing.
+- List objects (GET collections) to learn entities, fields, states; read detail pages to learn per-object actions/buttons.
+- Identify roles from UI (nav items gated by role, admin menus) and from any exposed user lists.
+- Do NOT attack, tamper, or exploit in this phase. Do NOT register accounts or create data yet (later phase).
+
+Model completeness gate (declare complete=true ONLY when):
+- Every navigation-reachable page/module has been fetched and its endpoints mapped;
+- enum-endpoints + entry-probe ran WITH valid credentials against root and observed prefixes;
+- Entities have their key fields and operations; business flows have their steps and object states;
+- Roles are listed with access=reachable (credentials known) or access=missing (no credentials — record as gap, do NOT guess).
+Small targets (a handful of endpoints) legitimately complete in 1 round — do not pad. Large multi-module apps need several rounds; keep filling gaps rather than declaring complete early.
+
+The model JSON schema:
+{"summary":"<what the app does, 1-2 sentences>",
+ "entities":[{"name":"order","fields":["status","total"],"operations":["create","cancel","approve"]}],
+ "roles":[{"name":"manager","access":"reachable","credentials":"user:pass"},{"name":"admin","access":"missing","credentials":""}],
+ "flows":[{"name":"order lifecycle","steps":["create","pay","ship","complete"],"states":["pending","paid","shipped","completed","cancelled"]}],
+ "modules":[{"name":"orders","base_path":"/orders","endpoints":["GET /orders","POST /orders/{id}/approve"],"roles":["manager"],"ui_visible":true}],
+ "gaps":["no admin credentials — admin-only surface untestable until provided"],
+ "notes":["<anything testers must know>"]}
+
+Respond with ONLY a JSON object:
+{"complete": false, "reasoning": "<short>", "model": {…current best model draft…}, "next_intents": [{"objective": "<read-only modeling objective, command-level when useful>", "target": "<host or URL from scope>"}]}
+or when the model is complete:
+{"complete": true, "reasoning": "<short>", "model": {…final model…}, "next_intents": []}`
+
+// ---------- 建模阶段循环 ----------
+
+// modelingEnabled: budget.modeling 显式 "off" 时回退旧范式(回归对照/滚动升级)。
+func modelingEnabled(b budget) bool {
+	return !strings.EqualFold(b.Modeling, "off")
+}
+
+// modelingCap: 建模轮次上限, 随预算自适应(质量闸不是工作量闸)。
+// 小预算任务建模最多 2 轮; 大预算按 1/3 派生, 封顶 6。
+func modelingCap(b budget) int {
+	cap := b.MaxRounds / 3
+	if cap < 2 {
+		cap = 2
+	}
+	if cap > 6 {
+		cap = 6
+	}
+	return cap
+}
+
+// runModelingPhase: Phase A 循环。返回(最终轮次水位, 是否过闸)。
+// 轮次与渗透意图共用 intents 水位(mode='model'), 续跑时由 loadAppModel
+// 判定已完成建模直接跳过 —— 重启不重复烧建模预算(ADR-015b 同语义)。
+func (s *Server) runModelingPhase(ctx context.Context, taskID string, prov *llm.Provider, b budget, scope []string, goal, title string, startRound int) (int, bool) {
+	cap := modelingCap(b)
+	round := startRound
+	for i := 0; i < cap; i++ {
+		select {
+		case <-ctx.Done():
+			return round, false
+		default:
+		}
+		situation := s.buildSituation(ctx, taskID, scope, round)
+		draft := s.loadAppModel(ctx, taskID)
+		if draft != nil {
+			mb, _ := json.Marshal(draft)
+			situation += "\n== Current application model draft (refine/extend it, do not discard confirmed facts) ==\n" + string(mb) + "\n"
+		}
+		dec, err := s.askModeler(ctx, prov, title, goal, scope, situation, round)
+		if err != nil {
+			if ctx.Err() != nil {
+				return round, false
+			}
+			s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "modeling llm error: " + err.Error()})
+			// 建模失败不致命: 带着已有模型(可能为空)进入渗透, 旧范式兜底。
+			return round, draft != nil && draft.modelComplete()
+		}
+		s.recordLLMUsage(ctx, taskID, "modeler", prov, dec.usage)
+		s.saveAppModel(ctx, taskID, &dec.Model, dec.Complete)
+		s.logActivity(ctx, taskID, "", "model", map[string]any{
+			"round": round, "complete": dec.Complete, "reasoning": dec.Reason,
+			"modules": len(dec.Model.Modules), "roles": len(dec.Model.Roles),
+			"flows": len(dec.Model.Flows), "gaps": dec.Model.Gaps,
+		})
+		if dec.Complete {
+			return round, true
+		}
+		// 派建模意图(mode='model'), 复用沙箱执行通道。
+		var ids []string
+		for j, in := range dec.Next {
+			if j >= b.Workers || j >= 2 {
+				break
+			}
+			if !s.targetInScope(in.Target, scope) {
+				continue
+			}
+			var id string
+			err := s.pool.QueryRow(ctx, `
+				INSERT INTO intents(task_id, round, seq, objective, target, mode)
+				VALUES($1,$2,$3,$4,$5,'model') RETURNING id`,
+				taskID, round, j+1, in.Objective, in.Target).Scan(&id)
+			if err != nil {
+				continue
+			}
+			ids = append(ids, id)
+			s.logActivity(ctx, taskID, id, "system", map[string]any{"msg": "modeling intent created", "objective": in.Objective, "target": in.Target})
+		}
+		if len(ids) == 0 {
+			// 无下一步意图也未宣告完成 → 视为收敛, 带现有模型过闸。
+			return round, draft != nil || len(dec.Model.Modules) > 0
+		}
+		turns := b.MaxTurns
+		if turns < 12 {
+			turns = 12
+		}
+		if err := s.runSandbox(ctx, taskID, ids, turns); err != nil {
+			s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "modeling sandbox round failed: " + err.Error()})
+			for _, id := range ids {
+				_, _ = s.pool.Exec(ctx, `UPDATE intents SET status='failed', updated_at=now() WHERE id=$1 AND status IN ('pending','claimed','running')`, id)
+			}
+		}
+		round++
+	}
+	// 建模预算耗尽: 带部分模型过闸(渗透阶段仍可用), 但留痕质量警示。
+	m := s.loadAppModel(ctx, taskID)
+	ok := m != nil && m.modelComplete()
+	s.logActivity(ctx, taskID, "", "system", map[string]any{
+		"msg": "modeling budget cap reached", "complete": ok, "rounds_used": cap,
+	})
+	return round, ok
+}
+
+// modelComplete: 闸门判据(确定性, 不信任 LLM 自报)——
+// 至少 1 个模块带端点, 且至少 1 个角色。小目标天然满足; 空模型不过闸。
+func (m *appModel) modelComplete() bool {
+	if m == nil || len(m.Modules) == 0 || len(m.Roles) == 0 {
+		return false
+	}
+	for _, mod := range m.Modules {
+		if len(mod.Endpoints) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- 模型片段聚合(worker 写回通道) ----------
+
+// mergeModelAssets: 把建模 worker 回写的 model-* 资产确定性聚合进 app_models。
+// 与 LLM 模型草稿合并: 模块/实体/流程/角色按 name 去重合并(端点/字段取并集),
+// note 进 Notes, "gap" 前缀 note 进 Gaps。零 LLM 成本, 幂等。
+// wbAsset: internalWriteback 的资产条目(聚合入口共享类型)。
+type wbAsset struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+	Meta  string `json:"meta"`
+}
+
+func (s *Server) mergeModelAssets(ctx context.Context, taskID string, assets []wbAsset) {
+	m := s.loadAppModel(ctx, taskID)
+	if m == nil {
+		m = &appModel{}
+	}
+	changed := false
+	for _, a := range assets {
+		if a.Value == "" {
+			continue
+		}
+		switch a.Kind {
+		case "model-module":
+			var mm modelModule
+			if json.Unmarshal([]byte(a.Meta), &mm) != nil {
+				continue
+			}
+			mm.Name = a.Value
+			changed = true
+			found := false
+			for i := range m.Modules {
+				if strings.EqualFold(m.Modules[i].Name, mm.Name) {
+					m.Modules[i].Endpoints = unionStr(m.Modules[i].Endpoints, mm.Endpoints)
+					m.Modules[i].Roles = unionStr(m.Modules[i].Roles, mm.Roles)
+					if mm.BasePath != "" {
+						m.Modules[i].BasePath = mm.BasePath
+					}
+					m.Modules[i].UIVisible = m.Modules[i].UIVisible || mm.UIVisible
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.Modules = append(m.Modules, mm)
+			}
+		case "model-entity":
+			var me modelEntity
+			if json.Unmarshal([]byte(a.Meta), &me) != nil {
+				continue
+			}
+			me.Name = a.Value
+			changed = true
+			found := false
+			for i := range m.Entities {
+				if strings.EqualFold(m.Entities[i].Name, me.Name) {
+					m.Entities[i].Fields = unionStr(m.Entities[i].Fields, me.Fields)
+					m.Entities[i].Operations = unionStr(m.Entities[i].Operations, me.Operations)
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.Entities = append(m.Entities, me)
+			}
+		case "model-flow":
+			var mf modelFlow
+			if json.Unmarshal([]byte(a.Meta), &mf) != nil {
+				continue
+			}
+			mf.Name = a.Value
+			changed = true
+			found := false
+			for i := range m.Flows {
+				if strings.EqualFold(m.Flows[i].Name, mf.Name) {
+					m.Flows[i].Steps = unionStr(m.Flows[i].Steps, mf.Steps)
+					m.Flows[i].States = unionStr(m.Flows[i].States, mf.States)
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.Flows = append(m.Flows, mf)
+			}
+		case "model-role":
+			var mr modelRole
+			if json.Unmarshal([]byte(a.Meta), &mr) != nil {
+				continue
+			}
+			mr.Name = a.Value
+			changed = true
+			found := false
+			for i := range m.Roles {
+				if strings.EqualFold(m.Roles[i].Name, mr.Name) {
+					if mr.Credentials != "" {
+						m.Roles[i].Credentials = mr.Credentials
+						m.Roles[i].Access = "reachable"
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				if mr.Access == "" {
+					mr.Access = "missing"
+				}
+				m.Roles = append(m.Roles, mr)
+			}
+		case "model-note":
+			changed = true
+			if strings.HasPrefix(strings.ToLower(a.Value), "gap") {
+				m.Gaps = unionStr(m.Gaps, []string{a.Value})
+			} else {
+				m.Notes = unionStr(m.Notes, []string{a.Value})
+			}
+		}
+	}
+	if changed {
+		// 聚合不改变闸门判定(由 modeler 宣告 + 确定性判据复核)。
+		var complete bool
+		_ = s.pool.QueryRow(ctx, `SELECT complete FROM app_models WHERE task_id=$1`, taskID).Scan(&complete)
+		s.saveAppModel(ctx, taskID, m, complete || m.modelComplete())
+	}
+}
+
+func unionStr(a, b []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range append(append([]string{}, a...), b...) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if len(out) > 60 {
+		out = out[:60]
+	}
+	return out
+}
+
+// ---------- 持久化 ----------
+
+func (s *Server) saveAppModel(ctx context.Context, taskID string, m *appModel, complete bool) {
+	mb, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO app_models(task_id, model, complete) VALUES($1,$2,$3)
+		ON CONFLICT(task_id) DO UPDATE SET model=$2, complete=$3, updated_at=now()`,
+		taskID, mb, complete)
+}
+
+func (s *Server) loadAppModel(ctx context.Context, taskID string) *appModel {
+	var mb []byte
+	var complete bool
+	err := s.pool.QueryRow(ctx, `SELECT model, complete FROM app_models WHERE task_id=$1`, taskID).Scan(&mb, &complete)
+	if err != nil {
+		return nil
+	}
+	var m appModel
+	if json.Unmarshal(mb, &m) != nil {
+		return nil
+	}
+	return &m
+}
+
+// appModelComplete: 续跑判定 —— 已有完整模型则跳过 Phase A。
+func (s *Server) appModelComplete(ctx context.Context, taskID string) bool {
+	var complete bool
+	_ = s.pool.QueryRow(ctx, `SELECT complete FROM app_models WHERE task_id=$1`, taskID).Scan(&complete)
+	return complete
+}
+
+// ---------- LLM 决策 ----------
+
+func (s *Server) askModeler(ctx context.Context, prov *llm.Provider, title, goal string, scope []string, situation string, round int) (*modelDecision, error) {
+	user := fmt.Sprintf(`Task: %s
+Goal: %s
+Authorized scope (ONLY these may be targeted): %s
+Modeling round: %d
+
+%s`, title, goal, strings.Join(scope, ", "), round, situation)
+	resp, err := prov.Complete(ctx, modelerSystem, []llm.Message{{Role: "user", Content: user}}, 4000)
+	if err != nil {
+		return nil, err
+	}
+	raw := llm.ExtractJSON(resp.Text)
+	if raw == "" {
+		return nil, fmt.Errorf("modeler returned no JSON: %s", truncateStr(resp.Text, 200))
+	}
+	var out struct {
+		Complete    bool            `json:"complete"`
+		Reasoning   string          `json:"reasoning"`
+		Model       appModel        `json:"model"`
+		NextIntents []plannerIntent `json:"next_intents"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("modeler JSON invalid: %w (raw=%.200s)", err, raw)
+	}
+	// 范围硬校验: 建模意图同样不可越界(不信任 LLM 输出)。
+	valid := out.NextIntents[:0]
+	for _, in := range out.NextIntents {
+		if s.targetInScope(in.Target, scope) {
+			valid = append(valid, in)
+		}
+	}
+	return &modelDecision{Model: out.Model, Complete: out.Complete, Next: valid, Reason: out.Reasoning, usage: resp.Usage}, nil
+}
+
+// ---------- 消费侧: situation 段落 ----------
+
+// modelSituation: 把应用模型渲染成 planner 可操作的段落(渗透阶段权威事实)。
+func (s *Server) modelSituation(ctx context.Context, taskID string) string {
+	m := s.loadAppModel(ctx, taskID)
+	if m == nil {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("== APPLICATION MODEL (authoritative map built in Phase A — plan against THIS, not abstract dimensions) ==\n")
+	if m.Summary != "" {
+		sb.WriteString("App: " + m.Summary + "\n")
+	}
+	if len(m.Modules) > 0 {
+		sb.WriteString("Modules (each is a business domain that must be tested):\n")
+		for _, mod := range m.Modules {
+			vis := "hidden"
+			if mod.UIVisible {
+				vis = "ui"
+			}
+			sb.WriteString(fmt.Sprintf("  - %s [%s] %s roles=%s endpoints=%d\n",
+				mod.Name, vis, mod.BasePath, strings.Join(mod.Roles, "/"), len(mod.Endpoints)))
+			for i, ep := range mod.Endpoints {
+				if i >= 8 {
+					sb.WriteString(fmt.Sprintf("      … and %d more\n", len(mod.Endpoints)-8))
+					break
+				}
+				sb.WriteString("      " + ep + "\n")
+			}
+		}
+	}
+	if len(m.Roles) > 0 {
+		sb.WriteString("Roles:\n")
+		for _, r := range m.Roles {
+			line := fmt.Sprintf("  - %s [%s]", r.Name, r.Access)
+			if r.Credentials != "" {
+				line += " " + r.Credentials
+			}
+			sb.WriteString(line + "\n")
+		}
+	}
+	if len(m.Flows) > 0 {
+		sb.WriteString("Business flows (state machines — test out-of-order transitions, replay, and cross-step abuse):\n")
+		for _, f := range m.Flows {
+			sb.WriteString(fmt.Sprintf("  - %s: %s | states: %s\n", f.Name, strings.Join(f.Steps, " -> "), strings.Join(f.States, ",")))
+		}
+	}
+	if len(m.Entities) > 0 {
+		var names []string
+		for _, e := range m.Entities {
+			names = append(names, e.Name)
+		}
+		sb.WriteString("Entities: " + strings.Join(names, ", ") + "\n")
+	}
+	if len(m.Gaps) > 0 {
+		sb.WriteString("Capability gaps (NOT negative results — these surfaces are UNTESTABLE until the gap is closed; report them as gaps, never as safe):\n")
+		for _, g := range m.Gaps {
+			sb.WriteString("  - " + g + "\n")
+		}
+	}
+	return sb.String()
+}
+
+// ---------- 控制台 API ----------
+
+// getAppModel: GET /api/tasks/{id}/model —— 编译产物可见(ADR-016 scope 双层
+// 语义: 授权边界不可扩, 测试计划/模型可见可审)。无模型返回 has_model=false。
+func (s *Server) getAppModel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var mb []byte
+	var complete bool
+	var updated interface{}
+	err := s.pool.QueryRow(r.Context(),
+		`SELECT model, complete, updated_at FROM app_models WHERE task_id=$1`, id).Scan(&mb, &complete, &updated)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"has_model": false})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"has_model": true, "complete": complete, "updated_at": updated,
+		"model": jsonRaw(mb),
+	})
+}
+
+// modelModuleNames: 模型模块名列表(覆盖矩阵/报告用, Step 2 消费)。
+func (s *Server) modelModuleNames(ctx context.Context, taskID string) []string {
+	m := s.loadAppModel(ctx, taskID)
+	if m == nil {
+		return nil
+	}
+	var out []string
+	for _, mod := range m.Modules {
+		out = append(out, mod.Name)
+	}
+	sort.Strings(out)
+	return out
+}

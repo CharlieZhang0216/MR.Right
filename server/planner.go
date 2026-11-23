@@ -25,6 +25,9 @@ type budget struct {
 	// 背景: 早期实测中多步业务逻辑漏洞漏检多为"预算深度"问题——planner 已
 	// 派了 session/business-logic 意图但轮次耗尽, 深链验证没机会执行。
 	ExtendRounds int `json:"extend_rounds"`
+	// ★ ADR-016 两阶段范式: "off" 显式禁用 Phase A 业务建模(回退旧范式,
+	// 回归对照/滚动升级用); 空/其他值默认启用。
+	Modeling string `json:"modeling"`
 }
 
 func (s *Server) startPlanner(taskID string) {
@@ -122,6 +125,24 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 	if startRound < 1 {
 		startRound = 1
 	}
+
+	// ★ ADR-016 Phase A 业务建模: 渗透前先以测试工程师视角建应用模型。
+	// 建模轮与渗透轮共用 intents 水位(mode='model'); 续跑时已有完整模型
+	// 直接跳过(重启不重烧建模预算)。建模轮计入总预算 —— 派生预算(Step 2)
+	// 会按模型规模补偿; 显式 budget.modeling=off 回退旧范式。
+	if modelingEnabled(b) && !s.appModelComplete(ctx, taskID) {
+		next, ok := s.runModelingPhase(ctx, taskID, prov, b, scope, goal, title, startRound)
+		if ctx.Err() != nil {
+			return
+		}
+		s.logActivity(ctx, taskID, "", "system", map[string]any{
+			"msg": "phase A modeling finished", "gate_passed": ok, "next_round": next,
+		})
+		if next > startRound {
+			startRound = next
+		}
+	}
+
 	for round := startRound; round <= maxAllowed; round++ {
 		select {
 		case <-ctx.Done():
@@ -269,6 +290,7 @@ Rules:
 - Only dispatch intents whose target is within the authorized scope list.
 - Prefer 1-2 focused intents per round over many vague ones.
 - Do not repeat intents that already ran with the same objective+target (check history).
+- ★ APPLICATION MODEL (ADR-016): the situation may include an APPLICATION MODEL built by a read-only business-modeling phase (modules, roles, flows/state machines, capability gaps). It is the AUTHORITATIVE map of the target — derive intents from it: every module is a business domain that must be tested; every flow/state machine invites out-of-order transitions, replay and cross-step abuse; every entity operation invites authorization and tamper tests. Roles marked access=missing and listed capability gaps are UNTESTABLE surfaces — do NOT burn rounds guessing credentials for them and do NOT report them as safe; note them as gaps. Do NOT declare done while model modules remain untested and budget is left.
 - ★ COVERAGE: the situation may include a "Coverage frontier" listing attack-surface dimensions NOT yet explored. Prioritize intents that cover these gaps (authentication, write/tamper ops, privilege escalation, file access, info disclosure, injection, session security, business-logic, race-condition, payment-state, numeric-precision, upload-content, rate-limiting, state-machine) over re-testing what is already confirmed. Do NOT declare done while significant unexplored dimensions remain and budget (rounds) is left. Failed intents do NOT count as coverage — the situation lists them under "Attempted but FAILED"; retry those directions with a tighter approach.
 - ★ PRECONDITION GATES (ADR-013): a dimension marked BLOCKED means a business precondition (tier/balance/state/reservation/ticket/eligibility) stopped the probe — this is NOT proof of safety. You MUST dispatch a "precondition-climbing" intent that satisfies the gate through NORMAL business flows (e.g. complete enough purchases to reach the required tier; drive an object through its lifecycle to the required state; obtain the legitimately-issued ticket from the workspace/preview step), THEN re-tests the blocked surface. Prefer ONE deep intent that climbs the gate AND exploits in the same session. Never declare done while gates remain unsatisfied and budget is left.
 - ★ CONTEXT PARAMETER VARIANTS (ADR-013): the situation may list query/body switches observed in frontend code or traffic (e.g. scene=…, purpose=…, receipt=…). The SAME endpoint often takes DIFFERENT validation branches per variant. Dispatch intents that replay the sensitive operation with EACH observed variant value — a negative result on the default path does NOT cover variant paths. This is generic: apply to any listed parameter, not just known ones.
@@ -416,6 +438,11 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 
 	sb.WriteString(fmt.Sprintf("Scope: %s\n", strings.Join(scope, ", ")))
 
+	// ★ ADR-016 应用模型(权威事实): Phase A 产物优先于抽象维度清单。
+	if ms := s.modelSituation(ctx, taskID); ms != "" {
+		sb.WriteString(ms)
+	}
+
 	// ★ frontier 覆盖驱动(ADR-010): 对照标准 Web 攻击面清单, 标出"尚未被任何意图触及"的维度。
 	// 背景: 早期 planner 连测 3 轮同一 IDOR 后判定 converged, 写操作/文件/会话等维度全空白。
 	// 这里用意图历史+资产关键词做粗粒度覆盖判断, 把空白面显式推给 planner 收敛方向。
@@ -557,8 +584,10 @@ func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covere
 	blocked := s.blockedDimensions(ctx, taskID)
 	// 汇总该任务已完成意图目标 + 资产 value + 漏洞标题为一段可搜索语料
 	var corpus strings.Builder
+	// ★ ADR-016: 建模意图(mode='model')是只读侦察, 不计入渗透维度覆盖 ——
+	// 否则 "login/auth" 关键词会让 authentication 维度在建模轮就被误标覆盖。
 	if rows, err := s.pool.Query(ctx,
-		`SELECT objective FROM intents WHERE task_id=$1 AND status='done'`, taskID); err == nil {
+		`SELECT objective FROM intents WHERE task_id=$1 AND status='done' AND mode<>'model'`, taskID); err == nil {
 		for rows.Next() {
 			var o string
 			if rows.Scan(&o) == nil {

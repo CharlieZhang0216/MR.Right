@@ -225,3 +225,25 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS authz_note      text NOT NULL DEFAULT
 -- 旧数据为 ''(报告佐证留痕回退到任务级端点匹配)。
 ALTER TABLE traffic ADD COLUMN IF NOT EXISTS intent_id text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS traffic_intent_idx ON traffic(task_id, intent_id) WHERE intent_id <> '';
+
+-- ============ 迁移: 应用模型驱动规划 (ADR-016 两阶段范式) ============
+-- Phase A 业务建模探查的结构化产物(实体/角色/流程/模块/权限门)。
+-- 按任务落库: resume 不重建模型; complete=建模闸门判定(确定性判据)。
+-- 覆盖度对模型计算(模块×维度矩阵), 替代抽象关键词自欺口径。
+CREATE TABLE IF NOT EXISTS app_models (
+  task_id    text PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  model      jsonb NOT NULL DEFAULT '{}',
+  complete   boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE app_models ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='app_models' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON app_models
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;

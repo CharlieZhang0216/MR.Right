@@ -537,6 +537,28 @@ This objective needs a chain of steps in ONE session. Work the chain in order:
 5. RACE conditions: use truly PARALLEL requests (python threading / xargs -P) on a FRESH account/object (register one if needed). Record consumed state as kind="state" assets. A 409 on an already-consumed object is NOT evidence of race safety.
 Keep every step's output — your report's evidence is cross-checked against real outputs.`
 
+// ★ ADR-016 Phase A 建模方法论: 测试工程师视角的只读业务探查。
+// 与 deep 渗透方法论互斥(mode=model 时用本段)。产出回写为 model-* 资产,
+// 控制面聚合进 app_models; 建模阶段不打漏洞, findings 只收 info 级观察。
+const modelingMethodology = `
+
+== MODELING MODE methodology (Phase A: read-only business reconnaissance) ==
+You are a TEST ENGINEER mapping the application BEFORE any penetration testing. Do NOT attack, tamper, or exploit. Do NOT register accounts or create/modify data in this phase.
+Work in this order, combining checks into single bash calls to save turns:
+1. AUTHENTICATE with known credentials (cookie jar AND Bearer token; note which the app honors). If no credentials work, map the unauthenticated surface and report that as a gap.
+2. HARVEST EVERY ENTRY: fetch the root page and EVERY navigation link INCLUDING dropdown/"More" menus — extract ALL href/src/action attributes from the HTML (hidden entries like /graphql or /admin often live in dropdowns). Fetch each linked page.
+3. MAP THE API: fetch frontend JS bundles; extract route tables, form actions, fetch()/axios/XHR URLs, and role checks (isAdmin/role==='admin' style guards). Run enum-endpoints WITH your token/cookie against the ROOT prefix (no --prefix) AND every observed prefix; run entry-probe WITH credentials. If a probe run returned mostly 401/302, it proved NOTHING — re-run authenticated.
+4. LEARN THE BUSINESS: GET collection endpoints to learn entities and their fields; open detail pages to learn per-object actions/buttons; note object status/state values and the transitions the UI offers (create->pay->ship->complete style lifecycles).
+5. IDENTIFY ROLES: from role-gated nav items, admin menus, exposed user lists, and registration/profile pages. For each role note whether credentials are available (reachable) or not (missing — a gap, not a conclusion).
+Report with assets using these kinds (value = short name, meta = JSON detail):
+- kind="model-module": value="<module name>", meta={"base_path":"/orders","endpoints":["GET /orders","POST /orders/{id}/approve"],"roles":["manager"],"ui_visible":true}
+- kind="model-entity": value="<entity>", meta={"fields":["status","total"],"operations":["create","cancel","approve"]}
+- kind="model-flow": value="<flow name>", meta={"steps":["create","pay","ship"],"states":["pending","paid","shipped"]}
+- kind="model-role": value="<role>", meta={"access":"reachable|missing","credentials":"user:pass or empty"}
+- kind="model-note": value="<short fact>", meta="<detail>" (include capability gaps, e.g. "no admin credentials available")
+Also record ordinary credential/endpoint assets as usual. Findings in this phase: info-severity observations only (e.g. exposed debug page), no exploit claims.
+In your summary, state what is mapped and what remains unmapped — the modeler uses it to decide the next modeling round.`
+
 func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 	res := &agentResult{}
 	// ★ deep 意图 turn 预算翻倍(ADR-010): server 端已对 deep 轮同步放大沙箱环境变量,
@@ -546,8 +568,11 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 		maxTurn = c.cfg.MaxTurn * 2
 	}
 	extra := ""
-	if claim.Mode == "deep" {
+	switch claim.Mode {
+	case "deep":
 		extra = deepMethodology
+	case "model":
+		extra = modelingMethodology // ★ ADR-016 Phase A 只读建模
 	}
 	initialMsg := fmt.Sprintf(
 		"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s%s\n\nBegin. Respond with a JSON action.",
