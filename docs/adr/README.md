@@ -18,6 +18,7 @@
 | （后续） | 覆盖配额与门槛生命周期：业务面配额、变体→端点共现、gate 解除与认证门分离、token 可观测 | ADR-013b/c |
 | （后续） | 交付级报告：发现三分区、对症修复库、授权/成本/覆盖三段、证据溯源、脱敏导出、跨任务汇总 | ADR-014 |
 | （后续） | 单团队生产化 P0：按任务独立 scope、重启一致性与轮次续跑、全栈容器化守护、DB 备份恢复 | ADR-015/015b/c/d |
+| （后续） | 应用模型驱动规划：业务建模→计划编译→渗透执行两阶段范式、scope 双层语义、覆盖双口径、增量重规划 | ADR-016 |
 
 代码注释中已不再使用 Phase 编号，统一引用 ADR 编号（稳定的工程锚点）。
 
@@ -342,6 +343,32 @@
 
 **代价与边界**：备份落宿主 `backups/` 目录（与 DB 同机——磁盘级灾难不保；异地备份属 P2）；pg_dump 是在线一致性快照，不冻结写入。
 
+## ADR-016 · 应用模型驱动规划：两阶段范式（建模 → 编译 → 渗透）
+
+**状态**：已采纳（2026-11-23 实施）
+
+**背景**：acme-portal-crm 真实目标归因（任务 run-M，34 findings 但 26 模块只深测 8 个，BL-1~5 业务逻辑漏洞全漏）暴露抽象维度驱动规划的结构性缺陷：①单账号低权限硬天花板 ②侦察三件套空转（无凭据枚举/根前缀未扫）③导航 href 未收割（/graphql 明文链接零触达）④覆盖度抽象关键词自欺（15/15 全绿而整模块未触达）⑤预算被单点深挖吃掉。补丁式 prompt 规则预计只能补到 ~65%，且硬规则会伤小靶机/业务链靶机（过度约束风险）。
+
+**决策**：规划范式从"抽象维度驱动"换成"应用模型驱动"，三阶段：
+
+- **Phase A 业务建模**（`server/appmodel.go`）：渗透前以测试工程师视角只读探查，modeler LLM 产出结构化应用模型（实体/角色矩阵/业务流状态机/模块入口/能力缺口），落库 `app_models`。runner `mode=model` 配建模方法论（收割全部导航 href 含下拉菜单、带凭据根前缀枚举、实体/流程/角色映射）；worker 回写 `model-*` 资产确定性聚合进模型。**建模闸门是质量闸不是工作量闸**：轮次上限随预算自适应（max_rounds/3，保底 2 封顶 6），小靶机 1 轮过闸零额外开销；确定性判据（≥1 模块带端点 + ≥1 角色）复核 LLM 自报。续跑已有完整模型直接跳过（不重烧预算）。
+- **Phase B 计划编译**（`server/testplan.go`）：模型 → 测试矩阵（模块 × authz/tamper/logic 格）落库 `test_plans`；**预算由矩阵规模派生**（可测格数/workers × 2，软上限只抬高不压低用户显式预算，封顶 40，extend 机制仍可用）。角色全 missing 的模块标 **gap 格**——LLM 变不出凭据，编译期就标注不可测，不浪费轮次撞 403，也不许报 negative。
+- **Phase C 渗透执行 + 增量重规划**：planner situation 注入 APPLICATION MODEL（权威事实）+ COMPILED TEST PLAN（未测格=派单队列，跨模块摊开禁止单点深挖）；每轮重编译矩阵（保留已测格）+ 真实触达刷新格状态；流量发现模型外新路由 → 确定性热更新模型（含非 /api 前缀的 href/action/fetch 收割，根因③兜底）→ 下轮补新格。
+
+**scope 双层语义**：授权边界（tasks.scope）不可扩，编译产物永远 ⊆ 它，建模意图同样过 targetInScope 硬校验；测试计划可编译、可见、可审（`GET /api/tasks/{id}/model|plan`，控制台"应用模型"tab）。外部目标仍走 ADR-012 授权断言。
+
+**覆盖双口径**：模块口径对模型计算（真实流量路径 + 意图/发现语料，HTTPS CONNECT 无路径时语料兜底），与既有维度关键词口径并列呈现（报告 md/html + 扩展轮准入）——维度全绿但整模块未触达时不允许收敛。建模意图（mode=model）不计入渗透维度覆盖语料。
+
+**建模期低风险写白名单**：纯只读建不出角色矩阵与状态机——model 意图中的注册/登录/创建类写操作免人工审批（全程 activity 审计），delete/pay/transfer/refund 一律不豁免，deny 底线规则不受影响；渗透阶段写操作仍走正常审批。
+
+**回退与回归**：`budget.modeling=off` 显式回退旧范式（A/B 对照/滚动升级）。三组回归：mr-range --gate 不劣化、demo-wealth 业务链不劣化、acme-portal A/B 对照。
+
+**验证**：单测覆盖闸门判据/自适应上限/矩阵编译/gap 判定/预算派生上下限/白名单语义/href 收割正则；mr-range 门禁与 acme-portal A/B 见 evals/results。commits 874f890（Phase A）→ 51de877（Phase B）→ 1a0056a（Phase C）→ af2f9d3（派生预算 2× 封顶，过度约束防护）。
+
+**回归暴露的平台级修复（d0115e7，可复用非靶机特化）**：三组回归（mr-range 6/6 PASS；demo-wealth 36/36 格全测/12 模块全触达/0 gap，检出 redeem 双花 critical；acme-portal A/B）暴露四个平台缺陷并修复：① 资产回喂窗口取最旧 40 条，会话/凭据/模型类接力资产被挤出（acme-portal r14 的 session_token 排第 65 位永远喂不进后续轮 → 每轮重登撞限流、误报"session 签发损坏"）→ credential/state/model-* 按类别限额取最新 + 通用池取最新 30 + 去重；② execBash 超时只杀 bash 父进程，sleep/python 子进程泄漏成孤儿 → Setpgid + kill(-pgid) 全组查杀 + 通用 EXECUTION DISCIPLINE（禁 sleep>100s、429 停重试、复用已知会话、Secure-cookie-over-HTTP 手动带 Cookie）；③ CONNECT 隧道内明文 HTTP 零留痕（python set_tunnel 形态，真实业务请求不可佐证）→ egress 隧道嗅探逐请求解析 method/path/status/body 上报（TLS 仍元数据）；④ deep 方法论补状态机复活链（failed+retryToken→revive→credit）与跨账号 reset 接管链（demo-wealth 基线检出、新范式触达未成链）。
+
+**代价与边界**：建模轮计入总预算（派生公式补偿）；模型质量依赖 LLM 建模能力，闸门只保结构完整不保语义穷尽；模块触达判定是粗粒度（前缀/名称命中），格内深度仍靠维度口径与证据校验；账号矩阵的 missing 角色需用户补凭据才能解锁（平台不猜不撞）。
+
 ---
 
 ## Phase 0/1/2 已知偏差与技术债（后续偿还）
@@ -361,4 +388,4 @@
 | 探索图 | 简化为 assets/intents/findings（+回喂复用+mode 标注） | 完整双图 nodes/edges/anchors | 平台化 |
 | LLM 装饰器 | 仅 retry | pool/rec/meter 全链 | 平台化 |
 | 消息总线 | HTTP 内部 API 同步 | NATS JetStream 异步 | 平台化 |
-| MITM TLS | CONNECT 仅元数据 | 完整 TLS 解密留痕 + CA | Phase 4 |
+| MITM TLS | ★明文 HTTP-over-CONNECT 已逐请求嗅探留痕（d0115e7）；TLS 仍仅元数据 | 完整 TLS 解密留痕 + CA | Phase 4 |

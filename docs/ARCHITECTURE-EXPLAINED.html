@@ -83,7 +83,7 @@
     <a href="#s1">1. 一句话定位：它和扫描器的本质区别</a>
     <a href="#s2">2. 全局架构：三个信任域</a>
     <a href="#s3">3. 任务生命周期：双层 Agent 循环</a>
-    <a href="#s4">4. Planner：覆盖驱动的收敛逻辑</a>
+    <a href="#s4">4. Planner：应用模型驱动的收敛逻辑</a>
     <a href="#s5">5. Worker：一个意图的完整执行</a>
     <a href="#s6">6. 三道命令闸门：Guard → 审批 → 执行</a>
     <a href="#s7">7. 网络边界：物理隔离 + fail-closed 代理</a>
@@ -141,7 +141,7 @@
 
   <rect x="215" y="84" width="150" height="60" rx="9" fill="#ffffff" stroke="#3b5bdb"/>
   <text x="290" y="109" font-size="13" font-weight="600" fill="#1a2233" text-anchor="middle">Planner</text>
-  <text x="290" y="128" font-size="11" fill="#5b6577" text-anchor="middle">覆盖驱动 · 派意图</text>
+  <text x="290" y="128" font-size="11" fill="#5b6577" text-anchor="middle">模型驱动 · 派意图</text>
 
   <rect x="390" y="84" width="150" height="60" rx="9" fill="#ffffff" stroke="#3b5bdb"/>
   <text x="465" y="109" font-size="13" font-weight="600" fill="#1a2233" text-anchor="middle">Guard + 审批</text>
@@ -353,8 +353,27 @@
 </div>
 
 <!-- ============================================================ -->
-<h2 id="s4"><span class="no">4</span>Planner：覆盖驱动的收敛逻辑</h2>
-<p>Planner 最核心的设计不是「让 LLM 自由发挥」，而是<b>用一张确定性的攻击面覆盖表约束 LLM 的收敛判断</b>。</p>
+<h2 id="s4"><span class="no">4</span>Planner：应用模型驱动的收敛逻辑</h2>
+<p>Planner 最核心的设计不是「让 LLM 自由发挥」，而是<b>用确定性的应用模型与覆盖表约束 LLM 的收敛判断</b>。</p>
+
+<h3>4.0 两阶段范式（ADR-016）：先建模，再编译，后渗透</h3>
+<p>抽象维度驱动有个结构性盲区：关键词全绿 ≠ 真的测过（真实案例：26 个业务模块只深测 8 个，报告覆盖度却 15/15 全绿）。ADR-016 把规划范式换成<b>应用模型驱动</b>：</p>
+<pre><code>Phase A 业务建模（只读，测试工程师视角）
+  收割全部导航 href（含下拉菜单）· 带凭据根前缀枚举 · 实体/角色/流程状态机映射
+  → 结构化应用模型落库 app_models（resume 不重建）
+  → 建模闸门：质量闸不是工作量闸（小靶机 1 轮过闸，上限随预算自适应 2~6 轮）
+
+Phase B 计划编译
+  模型 → 测试矩阵（模块 × authz/tamper/logic）落库 test_plans
+  轮数预算由矩阵规模派生（软上限：只抬高不压低用户预算）
+  角色全缺凭据的模块 → gap 格（不可测 ≠ 安全，不浪费轮次撞 403）
+
+Phase C 渗透执行 + 增量重规划
+  planner 对未测格派单（跨模块摊开，禁止单点深挖吃光预算）
+  流量发现模型外新路由 → 模型热更新 → 下轮补新矩阵格
+  覆盖双口径：模块触达（对模型算）+ 维度关键词（旧口径并列保留）</code></pre>
+<p>scope 双层语义：<b>授权边界不可扩</b>（编译产物永远 ⊆ 用户 scope，建模意图同样过硬校验）；<b>测试计划可编译可见可审</b>（控制台「应用模型」tab）。<code>budget.modeling=off</code> 可回退旧范式做 A/B 对照。</p>
+<p class="src">源码：<code>server/appmodel.go · server/testplan.go · cmd/runner/main.go modelingMethodology</code>。背景：acme-portal-crm 真实目标归因——五个业务逻辑漏洞全漏，根因是 planner 从未理解业务流程；建模阶段就是让系统先「懂业务」再动手。</p>
 
 <h3>4.1 覆盖前沿（Coverage Frontier）</h3>
 <p>系统内置 9 个标准 Web 攻击面维度，每轮把「意图历史 + 资产 + finding 标题」拼成语料，按关键词判定哪些维度<b>还没被任何意图触及</b>，把空白显式写进 Planner 的提示词：</p>
@@ -746,7 +765,7 @@ Docker internal 网络 = 没有对外路由。沙箱里就算执行
 
 <footer>
   Mr.Right · Autonomous Pentest Verification Platform · Apache-2.0<br>
-  本文档所有机制均标注源码位置，可逐行核对；架构决策的来龙去脉见 <code>docs/adr/README.md</code>（ADR-001…012）。
+  本文档所有机制均标注源码位置，可逐行核对；架构决策的来龙去脉见 <code>docs/adr/README.md</code>（ADR-001…016）。
   仅可用于你拥有或持有书面授权的目标。
 </footer>
 

@@ -6,8 +6,9 @@
 
 **AI 自主渗透验证平台**
 
-LLM 多 agent 驱动：对**授权目标**自主完成规划 → 沙箱执行 → 证据验证 →
-知识图谱写回的渗透测试闭环。每个动作受审批门约束、全量留痕、结论带可复现证据。
+LLM 多 agent 驱动：对**授权目标**先以测试工程师视角做业务建模探查，再从应用模型
+编译测试计划与轮数预算，自主完成渗透执行 → 证据验证 → 知识图谱写回的闭环。
+每个动作受审批门约束、全量留痕、结论带可复现证据。
 
 [![CI](https://github.com/CharlieZhang0216/Mr.Right/actions/workflows/ci.yml/badge.svg)](https://github.com/CharlieZhang0216/Mr.Right/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -31,7 +32,7 @@ LLM 多 agent 驱动：对**授权目标**自主完成规划 → 沙箱执行 �
 
 | | |
 |---|---|
-| 🧠 **覆盖度驱动规划** | planner 按攻击面空白（认证/授权/注入/信息泄露/会话/文件/业务逻辑）派发意图，而非固定清单 |
+| 🧠 **应用模型驱动规划** | 先只读建模（业务实体/角色矩阵/流程状态机/模块入口），再从模型编译测试矩阵（模块×维度）与派生轮数预算，planner 对未测格派发意图——不是固定清单，也不是抽象关键词覆盖（ADR-016） |
 | 🔬 **证据优先** | 双层校验：执行器自检（证据须与实际命令输出交叉命中）+ 控制面流量佐证（egress 留痕不可篡改）；幻觉发现被标记而非包装 |
 | 🛡️ **硬安全边界** | 控制面/执行面分离、一次性沙箱、网络拓扑强制 egress、高危命令人工审批 |
 | 🕵️ **全程留痕** | 工具调用/观察输出/出网请求/审批决策全量入库，可回放可导出 |
@@ -222,7 +223,7 @@ docs/           ADR/品牌资产/合规政策
 ## 文档
 
 - [架构与核心逻辑讲解](docs/ARCHITECTURE-EXPLAINED.html)（图解版：双层 Agent 循环、覆盖驱动规划、命令闸门、fail-closed 出网、反幻觉双层校验，适合给别人讲解）
-- [架构决策记录 ADR](docs/adr/README.md)（ADR-001…015d）
+- [架构决策记录 ADR](docs/adr/README.md)（ADR-001…016）
 - [负责任使用政策](docs/RESPONSIBLE-USE.md) · [使用条款](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [品牌规范](docs/brand/BRAND.html)
 

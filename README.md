@@ -38,7 +38,9 @@ gated, logged, and evidence-backed.
 Give Mr.Right an authorized target and an objective. It then runs a closed loop:
 
 ```
-plan → dispatch intent → execute in sandbox → verify with evidence
+Phase A: model the application (read-only business reconnaissance)
+Phase B: compile a test plan (module × dimension matrix, derived round budget)
+Phase C: plan → dispatch intent → execute in sandbox → verify with evidence
   → write back to the knowledge graph → re-plan until coverage closes
 ```
 
@@ -51,7 +53,7 @@ when they hold reproducible proof.
 
 | | |
 |---|---|
-| 🧠 **Autonomous planning** | LLM planner dispatches intents driven by attack-surface *coverage* (authn, authz, injection, disclosure, session, file, business logic) — not a fixed checklist |
+| 🧠 **App-model-driven planning** | A read-only modeling phase maps the target's business (entities, roles, flows/state machines, modules) first; the test plan and round budget are *compiled from that model* (module × dimension matrix), then the planner dispatches intents against untested cells — not a fixed checklist, not abstract keyword coverage (ADR-016) |
 | 🔬 **Evidence-first findings** | Dual-layer verification: executor self-check (claims must match real command output) + control-plane corroboration (tamper-proof egress log). Hallucinated findings are flagged, never dressed up |
 | 🛡️ **Hard security boundary** | Control plane / execution plane split; one-shot Docker sandboxes; egress forced through an ACL proxy on an isolated network; high-risk commands paused for human approval |
 | 🕵️ **Full audit trail** | Every tool call, observation, egress request, and approval decision is journaled — replayable and exportable |
@@ -305,7 +307,7 @@ obligations and red lines.
 ## Documentation
 
 - [Architecture Explained](docs/ARCHITECTURE-EXPLAINED.html) — illustrated walkthrough of the core logic (dual-agent loop, coverage-driven planning, guard gates, fail-closed egress, anti-hallucination verification). Chinese.
-- [Architecture Decision Records](docs/adr/README.md) — ADR-001…015d
+- [Architecture Decision Records](docs/adr/README.md) — ADR-001…016
 - [Responsible Use Policy](docs/RESPONSIBLE-USE.md) · [Terms of Use](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [Brand guidelines](docs/brand/BRAND.html)
 
