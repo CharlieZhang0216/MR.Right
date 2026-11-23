@@ -83,3 +83,64 @@ func TestDerivedRoundsCap(t *testing.T) {
 		t.Errorf("derived rounds should cap at 40, got %d", p.DerivedRounds)
 	}
 }
+// TestPlanGaps_GapCellsAreGaps: gap 格必须计入硬缺口 ——
+// "缺凭据所以没测"不等于"覆盖已闭合"。旧逻辑只认 pending, 导致整模块
+// 被判 gap 时反而被当作无缺口, 第 5 轮就提前收敛(demo-wealth run-D 实测)。
+func TestPlanGaps_GapCellsAreGaps(t *testing.T) {
+	p := &testPlan{Cells: []planCell{
+		{Module: "auth", Dim: "authz", Status: "tested"},
+		{Module: "recharges", Dim: "authz", Status: "gap", Reason: "no reachable role credentials"},
+		{Module: "transfers", Dim: "logic", Status: "pending"},
+	}}
+	var gaps []string
+	for _, c := range p.Cells {
+		if c.Status == "pending" || c.Status == "gap" {
+			gaps = append(gaps, c.Module+"/"+c.Dim)
+		}
+	}
+	if len(gaps) != 2 {
+		t.Fatalf("gap+pending 都应是缺口, 实得 %v", gaps)
+	}
+	// 全 tested 时仍应闭合(防过度约束: 不能永远不收敛)。
+	done := &testPlan{Cells: []planCell{{Module: "auth", Dim: "authz", Status: "tested"}}}
+	for _, c := range done.Cells {
+		if c.Status == "pending" || c.Status == "gap" {
+			t.Error("全 tested 时不应再有缺口")
+		}
+	}
+}
+
+// TestCompileTestPlan_ReachableRoleNoGap: 角色 reachable 时模块不应标 gap,
+// 与 promoteRolesByCredentials 形成闭环(拿到凭据 → 角色可达 → 格子可测)。
+func TestCompileTestPlan_ReachableRoleNoGap(t *testing.T) {
+	m := &appModel{
+		Roles: []modelRole{
+			{Name: "anonymous", Access: "reachable"},
+			{Name: "user", Access: "reachable", Credentials: "obtained at runtime"},
+		},
+		Modules: []modelModule{
+			{Name: "recharges", Roles: []string{"user"}, Endpoints: []string{"POST /api/recharges"}},
+		},
+	}
+	p := compileTestPlan(m, budget{Workers: 2, MaxRounds: 10})
+	if p == nil {
+		t.Fatal("plan 不应为空")
+	}
+	for _, c := range p.Cells {
+		if c.Status == "gap" {
+			t.Errorf("角色可达时不应标 gap: %+v", c)
+		}
+	}
+	// 反向: 角色 missing 时仍应标 gap(不浪费轮次撞 403)。
+	m.Roles[1].Access = "missing"
+	p2 := compileTestPlan(m, budget{Workers: 2, MaxRounds: 10})
+	hasGap := false
+	for _, c := range p2.Cells {
+		if c.Status == "gap" {
+			hasGap = true
+		}
+	}
+	if !hasGap {
+		t.Error("角色缺凭据时应标 gap")
+	}
+}

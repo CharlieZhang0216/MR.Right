@@ -347,12 +347,90 @@ func (s *Server) mergeModelAssets(ctx context.Context, taskID string, assets []w
 			}
 		}
 	}
+	// ★ 角色可达性确定性推导(可复用, 不依赖 LLM 自觉上报 model-role):
+	// 只要任务已拿到任何可用凭据(credential 资产 / 注册登录成功流量),
+	// 就把"缺凭据"的角色标为 reachable。
+	//
+	// 为什么需要: 旧逻辑只在 worker 主动写回 kind="model-role" 时才更新
+	// Access。实测 demo-wealth 回归 run-D: worker 已成功注册 2 个账号并拿到
+	// admin 凭据(credential 资产), 但 model-role 上报 0 次 → 模型里
+	// user 永远 access=missing → recharges/transfers/uploads 三模块 9 格
+	// 全被判 gap → planGaps 只认 pending 不认 gap → 第 5 轮就
+	// "coverage frontier closed" 提前收敛(13 findings), 而同条件上一次
+	// 上报过 1 次 model-role 的任务跑了 17 轮 40 findings。
+	// 把"有没有凭据"这一客观事实交给确定性判据, 而非 LLM 的记性。
+	if s.promoteRolesByCredentials(ctx, taskID, m) {
+		changed = true
+	}
 	if changed {
 		// 聚合不改变闸门判定(由 modeler 宣告 + 确定性判据复核)。
 		var complete bool
 		_ = s.pool.QueryRow(ctx, `SELECT complete FROM app_models WHERE task_id=$1`, taskID).Scan(&complete)
 		s.saveAppModel(ctx, taskID, m, complete || m.modelComplete())
 	}
+}
+
+// promoteRolesByCredentials: 有可用凭据就把 missing 角色提升为 reachable。
+// 判据(任一成立即认为"已持有会话能力"):
+//  1. 存在 kind=credential 资产(worker 显式记录的账号/口令/token);
+//  2. 注册/登录/取码类端点出现过 2xx(说明自助开户或登录已成功)。
+//
+// 保守边界: 只提升 access, 不臆造角色名、不改模块归属、不删 gap 记录 ——
+// 若某模块确实需要更高权限角色, 其 403 仍会由运行时 gate 机制如实反映。
+func (s *Server) promoteRolesByCredentials(ctx context.Context, taskID string, m *appModel) bool {
+	if m == nil || len(m.Roles) == 0 {
+		return false
+	}
+	hasMissing := false
+	for _, r := range m.Roles {
+		if !strings.EqualFold(r.Access, "reachable") {
+			hasMissing = true
+			break
+		}
+	}
+	if !hasMissing {
+		return false
+	}
+	var creds int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM assets WHERE task_id=$1 AND kind='credential'`, taskID).Scan(&creds); err != nil {
+		return false
+	}
+	if creds == 0 {
+		// 兜底: 自助注册/登录成功的客观留痕(端点名通用, 不绑定具体靶机)。
+		_ = s.pool.QueryRow(ctx, `
+			SELECT count(*) FROM traffic
+			WHERE task_id=$1 AND NOT denied AND status_code BETWEEN 200 AND 299
+			  AND method='POST'
+			  AND (url ~* '/(register|signup|sign-up|login|signin|sign-in|auth/token|session)(/|$|\?)')`,
+			taskID).Scan(&creds)
+	}
+	if creds == 0 {
+		return false
+	}
+	changed := false
+	for i := range m.Roles {
+		if strings.EqualFold(m.Roles[i].Access, "reachable") {
+			continue
+		}
+		// anonymous 无需凭据, 本就可测。
+		if strings.EqualFold(m.Roles[i].Name, "anonymous") {
+			m.Roles[i].Access = "reachable"
+			changed = true
+			continue
+		}
+		m.Roles[i].Access = "reachable"
+		if m.Roles[i].Credentials == "" || strings.HasPrefix(strings.ToLower(m.Roles[i].Credentials), "unknown") {
+			m.Roles[i].Credentials = "obtained at runtime (see credential assets)"
+		}
+		changed = true
+	}
+	if changed {
+		s.logActivity(ctx, taskID, "", "system", map[string]any{
+			"msg": "roles promoted to reachable from credential evidence (deterministic, no model-role writeback needed)",
+		})
+	}
+	return changed
 }
 
 func unionStr(a, b []string) []string {

@@ -350,7 +350,12 @@ func (s *Server) planGaps(ctx context.Context, taskID string) []string {
 	}
 	var out []string
 	for _, c := range p.Cells {
-		if c.Status == "pending" {
+		// ★ gap 格也是硬缺口(可复用修复): "缺凭据所以没测"不等于"覆盖已闭合"。
+		// 旧逻辑只认 pending, 于是整模块被判 gap 时反而被当作无缺口 →
+		// 提前收敛(实测 demo-wealth run-D 第 5 轮就 frontier closed, 3 模块
+		// 9 格从未测过)。凭据可能在后续轮次拿到(注册/提权/泄露), 届时
+		// refreshTestPlan 会把 gap 重编译为 pending 继续派单。
+		if c.Status == "pending" || c.Status == "gap" {
 			out = append(out, c.Module+"/"+c.Dim)
 		}
 	}
