@@ -341,6 +341,8 @@ window.I18N_EN = {
   "网络层强制留痕": "Network-layer mandatory logging",
   "沙箱与靶场处于物理隔离网络，唯一通路是 egress 代理；全部出网请求（含被 ACL 拦截的）逐条入库，构成不可篡改的证据基础。漏洞发现的 corroborated 佐证即来源于此。": "Sandbox and ranges live on a physically isolated network whose only path is the egress proxy; every egress request (including ACL denials) is persisted as tamper-proof evidence. The “corroborated” flag on findings derives from this log.",
   "明细窗口最近 {n} 条": "detail window: latest {n}",
+  "面板渲染异常": "Panel render error",
+  "请刷新页面加载最新控制台版本；若仍异常请反馈控制台日志。": "Refresh the page to load the latest console build; if it persists, report the browser console log.",
   "越界 / 黑名单命中": "out-of-scope / blacklist hits",
   "去重后": "deduplicated",
   "请求明细": "Request detail",

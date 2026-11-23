@@ -650,8 +650,17 @@ async function api(path, opt={}){
   catch(e){ toast(t('网络错误：无法连接控制面'),'err'); throw e; }
   if(r.status===401){ doLogout(); throw new Error('unauthorized'); }
   const ct = r.headers.get('content-type')||'';
-  const data = ct.includes('json') ? await r.json().catch(()=>({})) : await r.text();
+  let data = ct.includes('json') ? await r.json().catch(()=>({})) : await r.text();
   if(!r.ok){ throw Object.assign(new Error((data&&data.error)||`HTTP ${r.status}`), {status:r.status, data}); }
+  // 滚动升级兼容: /api/traffic 新版返回 {items,total,...} 对象。
+  // 浏览器若缓存了旧版页面 JS(按数组消费), 在此统一解包成数组并把聚合挂到
+  // 数组属性上 —— 旧代码 tr.length/tr.filter 不再崩溃, 新代码 tr.items 也兼容。
+  if(path.startsWith('/api/traffic') && data && !Array.isArray(data) && Array.isArray(data.items)){
+    const arr = data.items;
+    arr.total = data.total; arr.denied = data.denied; arr.hosts = data.hosts;
+    arr.methods = data.methods; arr.codes = data.codes; arr.window = data.window;
+    data = arr;
+  }
   return data;
 }
 async function downloadReport(taskId, format, btn, redact){
@@ -1458,7 +1467,14 @@ function renderTaskPane(){
   const tk=CUR.cache.task; if(!tk) return;
   const R={overview:paneOverview, activity:paneActivity, findings:paneFindings, assets:paneAssets,
     traffic:paneTraffic, approvals:paneApprovals, intents:paneIntents};
-  pane.innerHTML=(R[CUR.taskTab]||paneOverview)(tk);
+  // 防御: 单个 pane 渲染异常不允许白屏整个任务详情(滚动升级/脏数据兜底)
+  try{
+    pane.innerHTML=(R[CUR.taskTab]||paneOverview)(tk);
+  }catch(err){
+    console.error('pane render failed:', err);
+    pane.innerHTML=`<div class="card-b">${emptyState('alert', t('面板渲染异常'),
+      t('请刷新页面加载最新控制台版本；若仍异常请反馈控制台日志。'))}</div>`;
+  }
   hydrateIcons(pane);
   if(CUR.taskTab==='activity') bindStreamPane();
 }
