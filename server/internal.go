@@ -113,21 +113,49 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 		Kind, Value, Meta string
 	}
 	var known []assetLine
+	seenAsset := map[string]bool{}
+	addKnown := func(a assetLine) {
+		key := a.Kind + "\x00" + a.Value
+		if !seenAsset[key] {
+			seenAsset[key] = true
+			known = append(known, a)
+		}
+	}
 	// ★ 侦察信号类(gate/param-variant/entry/surface)按类别限额单独取,
 	// 避免数百条 gate 挤掉凭据/端点等接力关键资产(按 created_at 全量取时
 	// 早期枚举产生的 gate 洪峰会占满 LIMIT)。
+	// ★ 接力关键类(credential/state/model-*)同样按类别限额单独取:
+	// acme-portal 回归实测 session_token 会话资产排全量第 65 位, 被最旧 40 条
+	// 窗口挤出 → 后续每轮重新登录撞限流, 误报"session 签发损坏"。
+	// 会话/凭据/模型是跨轮接力的命脉, 必须保证在回喂窗口内(取最新)。
 	rows, err := s.pool.Query(ctx, `
 		SELECT kind, value, coalesce(meta,'') FROM assets
-		WHERE task_id=$1 AND kind NOT IN ('gate','param-variant','entry','surface')
-		ORDER BY created_at LIMIT 40`, taskID)
+		WHERE task_id=$1 AND kind NOT IN ('gate','param-variant','entry','surface','credential','state','model-module','model-entity','model-flow','model-role','model-note')
+		ORDER BY created_at DESC LIMIT 30`, taskID)
 	if err == nil {
 		for rows.Next() {
 			var a assetLine
 			if rows.Scan(&a.Kind, &a.Value, &a.Meta) == nil {
-				known = append(known, a)
+				addKnown(a)
 			}
 		}
 		rows.Close()
+	}
+	for _, sig := range []struct {
+		kind  string
+		limit int
+	}{{"credential", 8}, {"state", 12}, {"model-module", 20}, {"model-role", 8}, {"model-flow", 8}, {"model-entity", 8}, {"model-note", 6}} {
+		if rows, err := s.pool.Query(ctx, `
+			SELECT kind, value, coalesce(meta,'') FROM assets
+			WHERE task_id=$1 AND kind=$2 ORDER BY created_at DESC LIMIT $3`, taskID, sig.kind, sig.limit); err == nil {
+			for rows.Next() {
+				var a assetLine
+				if rows.Scan(&a.Kind, &a.Value, &a.Meta) == nil {
+					addKnown(a)
+				}
+			}
+			rows.Close()
+		}
 	}
 	for _, sig := range []struct {
 		kind  string
@@ -139,7 +167,7 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 			for rows.Next() {
 				var a assetLine
 				if rows.Scan(&a.Kind, &a.Value, &a.Meta) == nil {
-					known = append(known, a)
+					addKnown(a)
 				}
 			}
 			rows.Close()

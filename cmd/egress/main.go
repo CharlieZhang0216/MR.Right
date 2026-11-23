@@ -13,6 +13,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -616,8 +617,160 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 	p.reportConnect(cred, host, false, "")
-	go func() { defer conn.Close(); defer target.Close(); io.Copy(target, conn) }()
-	go func() { defer conn.Close(); defer target.Close(); io.Copy(conn, target) }()
+	// ★ 明文 HTTP-over-CONNECT 嗅探留痕(回归修复): worker 用 python
+	// http.client.set_tunnel 走 CONNECT 隧道发明文 HTTP 时, 旧实现只记
+	// 隧道元数据(无路径/状态/响应体) → 真实业务请求全部不可佐证,
+	// 覆盖统计与证据核验双失明(acme-portal r14 实测)。这里对隧道内明文
+	// HTTP 逐请求解析留痕; TLS 首字节 0x16 无法解析, 维持元数据留痕。
+	go p.sniffTunnel(conn, target, cred, host)
+}
+
+// sniffTunnel: 双向转发 CONNECT 隧道流量; 客户端→目标方向若为明文 HTTP,
+// 逐请求解析 method/path/请求体与响应状态/响应体并上报(与直接代理同口径)。
+// 非 HTTP(TLS 等)原样透传, 不影响隧道语义。
+func (p *Proxy) sniffTunnel(client, target net.Conn, cred proxyCred, host string) {
+	defer client.Close()
+	defer target.Close()
+	// 响应方向: 原样转发, 同时把字节喂给解析侧(经 channel 串行化, 避免竞争)
+	respCh := make(chan []byte, 64)
+	go func() {
+		defer close(respCh)
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := target.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				if _, werr := client.Write(chunk); werr != nil {
+					return
+				}
+				respCh <- chunk
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	br := bufio.NewReader(client)
+	first, err := br.Peek(1)
+	if err != nil {
+		return
+	}
+	// TLS handshake(0x16)或其他二进制: 无法解析, 纯透传
+	if first[0] == 0x16 || !isHTTPMethodStart(first[0]) {
+		go func() {
+			for range respCh {
+			}
+		}()
+		io.Copy(target, br)
+		return
+	}
+	reqBuf := &bytes.Buffer{}
+	for {
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		reqBody, _ := io.ReadAll(io.LimitReader(req.Body, int64(p.cfg.maxBodyStore)))
+		req.Body.Close()
+		start := time.Now()
+		// 重建请求发给目标(绝对 URI → origin-form)
+		reqBuf.Reset()
+		req.URL.Scheme = ""
+		req.URL.Host = ""
+		req.RequestURI = ""
+		if err := req.Write(reqBuf); err != nil {
+			return
+		}
+		if _, err := target.Write(reqBuf.Bytes()); err != nil {
+			return
+		}
+		// 读响应(从 respCh 汇聚的字节流)
+		respBytes := readTunnelResponse(respCh)
+		code, respBody := parseRespHead(respBytes)
+		path := req.URL.Path
+		if req.URL.RawQuery != "" {
+			path += "?" + req.URL.RawQuery
+		}
+		p.postReport(trafficReport{
+			TaskID: p.attrTask(cred, host), Host: host,
+			Method: req.Method, URL: "http://" + host + path, StatusCode: code,
+			ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.respBodyLimit(req.URL.Path)),
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+	}
+}
+
+func isHTTPMethodStart(b byte) bool {
+	// 常见方法首字母: G(GET) P(POST/PUT/PATCH) D(DELETE) H(HEAD) O(OPTIONS) T(TRACE) C(CONNECT)
+	return b == 'G' || b == 'P' || b == 'D' || b == 'H' || b == 'O' || b == 'T' || b == 'C'
+}
+
+// readTunnelResponse: 从响应 channel 读出一个完整 HTTP 响应(头+体)。
+// 简化实现: 读到头部结束 + Content-Length 体或连接关闭; 上限 256KB 防失控。
+func readTunnelResponse(respCh chan []byte) []byte {
+	var acc bytes.Buffer
+	deadline := time.After(30 * time.Second)
+	headerDone := false
+	contentLen := -1
+	chunked := false
+	for acc.Len() < 256*1024 {
+		select {
+		case chunk, ok := <-respCh:
+			if !ok {
+				return acc.Bytes()
+			}
+			acc.Write(chunk)
+			if !headerDone {
+				if idx := bytes.Index(acc.Bytes(), []byte("\r\n\r\n")); idx >= 0 {
+					headerDone = true
+					head := string(acc.Bytes()[:idx])
+					for _, line := range strings.Split(head, "\r\n") {
+						lower := strings.ToLower(line)
+						if strings.HasPrefix(lower, "content-length:") {
+							contentLen, _ = strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
+						}
+						if strings.HasPrefix(lower, "transfer-encoding:") && strings.Contains(lower, "chunked") {
+							chunked = true
+						}
+					}
+					if contentLen >= 0 && acc.Len() >= idx+4+contentLen {
+						return acc.Bytes()
+					}
+					if chunked && bytes.Contains(acc.Bytes(), []byte("0\r\n\r\n")) {
+						return acc.Bytes()
+					}
+					if contentLen < 0 && !chunked {
+						return acc.Bytes() // 无长度声明: 头部即止(如 204/304)
+					}
+				}
+			} else {
+				idx := bytes.Index(acc.Bytes(), []byte("\r\n\r\n"))
+				if contentLen >= 0 && acc.Len() >= idx+4+contentLen {
+					return acc.Bytes()
+				}
+				if chunked && bytes.Contains(acc.Bytes(), []byte("0\r\n\r\n")) {
+					return acc.Bytes()
+				}
+			}
+		case <-deadline:
+			return acc.Bytes()
+		}
+	}
+	return acc.Bytes()
+}
+
+func parseRespHead(b []byte) (int, []byte) {
+	idx := bytes.Index(b, []byte("\r\n\r\n"))
+	if idx < 0 {
+		return 0, b
+	}
+	head := string(b[:idx])
+	code := 0
+	if i := strings.Index(head, " "); i > 0 && len(head) > i+4 {
+		code, _ = strconv.Atoi(head[i+1 : i+4])
+	}
+	return code, b[idx+4:]
 }
 
 // ---------- SOCKS5(nmap 等非 HTTP 工具, 同一套 ACL 与留痕) ----------

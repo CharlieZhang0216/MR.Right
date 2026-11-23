@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"io"
@@ -424,5 +425,67 @@ func TestResolveAndAuthorize_ResolvedIPMatchesDomainScope(t *testing.T) {
 	// 无关 IP 仍拒
 	if _, deny := p.resolveAndAuthorize("8.8.8.8:80", testCred()); deny == "" {
 		t.Error("无关 IP 不应命中 localhost scope")
+	}
+}
+
+// ---------- CONNECT 隧道明文 HTTP 嗅探(回归修复: 隧道内请求须可佐证) ----------
+
+func TestIsHTTPMethodStart(t *testing.T) {
+	for _, b := range []byte{'G', 'P', 'D', 'H', 'O', 'T', 'C'} {
+		if !isHTTPMethodStart(b) {
+			t.Errorf("方法首字母 %c 应识别为 HTTP", b)
+		}
+	}
+	// TLS handshake 首字节与二进制不应识别
+	for _, b := range []byte{0x16, 0x00, 0xff, 'x'} {
+		if isHTTPMethodStart(b) {
+			t.Errorf("非 HTTP 首字节 0x%x 不应识别", b)
+		}
+	}
+}
+
+func TestParseRespHead(t *testing.T) {
+	raw := []byte("HTTP/1.1 302 Found\r\nSet-Cookie: session_token=abc; Secure\r\nContent-Length: 5\r\n\r\nhello")
+	code, body := parseRespHead(raw)
+	if code != 302 {
+		t.Errorf("状态码应为 302, got %d", code)
+	}
+	if string(body) != "hello" {
+		t.Errorf("响应体应为 hello, got %q", body)
+	}
+	// 无头体分隔: 不崩溃, 返回原样
+	if c, _ := parseRespHead([]byte("garbage")); c != 0 {
+		t.Error("无完整头应返回 0")
+	}
+}
+
+func TestReadTunnelResponse_ContentLength(t *testing.T) {
+	ch := make(chan []byte, 4)
+	ch <- []byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel")
+	ch <- []byte("lo")
+	close(ch)
+	got := readTunnelResponse(ch)
+	if !bytes.Contains(got, []byte("hello")) {
+		t.Errorf("应读满 Content-Length 体, got %q", got)
+	}
+}
+
+func TestReadTunnelResponse_Chunked(t *testing.T) {
+	ch := make(chan []byte, 2)
+	ch <- []byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+	close(ch)
+	got := readTunnelResponse(ch)
+	if !bytes.Contains(got, []byte("0\r\n\r\n")) {
+		t.Errorf("chunked 应读到终止块, got %q", got)
+	}
+}
+
+func TestReadTunnelResponse_NoBody(t *testing.T) {
+	ch := make(chan []byte, 1)
+	ch <- []byte("HTTP/1.1 302 Found\r\nLocation: /\r\n\r\n")
+	close(ch)
+	got := readTunnelResponse(ch)
+	if !bytes.Contains(got, []byte("302")) {
+		t.Errorf("无体响应应返回头部, got %q", got)
 	}
 }

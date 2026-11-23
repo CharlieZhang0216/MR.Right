@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -535,7 +536,20 @@ This objective needs a chain of steps in ONE session. Work the chain in order:
 3. For each discovered endpoint: note the HTTP method + parameters, then test authorization boundaries — act as user A on resources belonging to user B; try adding/altering sensitive fields (role, status, owner ids, amounts) in update/create calls.
 4. VERIFY with a second account or a follow-up GET proving the state actually changed server-side. Evidence must show before/after.
 5. RACE conditions: use truly PARALLEL requests (python threading / xargs -P) on a FRESH account/object (register one if needed). Record consumed state as kind="state" assets. A 409 on an already-consumed object is NOT evidence of race safety.
+6. STATE-MACHINE REVIVAL: after any failed/rejected/cancelled object (payment, order, withdrawal), inspect the response for retry/resubmit tokens (retryToken, retry_token, resubmit keys). Replay the completion/approval endpoint WITH that token — a failed payment revived to success and credited is a CRITICAL payment-state bypass. Also try completion WITHOUT payment proof (client-controlled success flag) and re-completing an already-completed object (double-credit). Test the FULL chain: create -> fail -> capture token -> revive -> verify balance/ledger changed.
+7. ACCOUNT-TAKEOVER CHAINS: if a verification/reset code is disclosed in any response (send-code/forgot), chain it: request code for VICTIM phone -> read leaked code -> POST the reset/forgot endpoint with victim phone + code + new password -> login as victim to PROVE takeover. A code leak alone is high; a proven cross-account takeover is critical.
 Keep every step's output — your report's evidence is cross-checked against real outputs.`
+
+// ★ 通用执行纪律(回归修复, 所有 mode 共享): 每条 bash 命令 120s 硬超时(整组被杀)。
+// acme-portal 回归实测 worker 反复 `sleep 130` 等限流窗口 → 每条必超时、turn 烧光、
+// 子进程泄漏。限流等待必须拆成 ≤100s 的短命令; 认证优先复用已知会话。
+const execDiscipline = `
+
+== EXECUTION DISCIPLINE (hard limits) ==
+- Every bash command is KILLED (with all children) after 120s. NEVER run sleep longer than 100s. To wait out a rate-limit/lockout window, split the wait: run "sleep 90" as ONE command, then the actual request as the NEXT command. Or use curl --retry 3 --retry-delay 30 --retry-all-errors.
+- If a login endpoint rate-limits you (429), STOP retrying immediately; wait with split sleeps and make ONE clean attempt. Repeated failed logins extend the lockout and waste your turn budget.
+- REUSE known sessions/credentials from Prior knowledge below instead of re-authenticating. A captured session cookie is valid until the server rejects it — try it FIRST.
+- Cookie jars silently DROP cookies flagged Secure when the target is plain HTTP. If login returns 302 + Set-Cookie with the Secure flag but your jar stays empty, the login SUCCEEDED: capture the cookie from the raw Set-Cookie header and send it manually as "Cookie: name=value" on every subsequent request. Do NOT conclude "no session issued" from an empty jar alone — always inspect raw response headers (curl -i / python http.client getheaders).`
 
 // ★ ADR-016 Phase A 建模方法论: 测试工程师视角的只读业务探查。
 // 与 deep 渗透方法论互斥(mode=model 时用本段)。产出回写为 model-* 资产,
@@ -576,8 +590,8 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 		extra = modelingMethodology // ★ ADR-016 Phase A 只读建模
 	}
 	initialMsg := fmt.Sprintf(
-		"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s%s\n\nBegin. Respond with a JSON action.",
-		claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), maxTurn, claim.knownContext(), extra)
+		"Overall goal: %s\nYour objective: %s\nTarget: %s\nAuthorized scope: %s\nTurn budget: %d tool calls max — be efficient, combine checks, and report as soon as you have verified findings.%s%s%s\n\nBegin. Respond with a JSON action.",
+		claim.Goal, claim.Objective, claim.Target, strings.Join(claim.Scope, ", "), maxTurn, claim.knownContext(), execDiscipline, extra)
 	msgs := []map[string]string{{"role": "user", "content": initialMsg}}
 	// ★ 滑动压缩存档: compDigest 是被压掉的早期回合的"事实清单";
 	// compCmds 保留被压回合的命令原文(证据断言常引用命令里的 URL/参数)。
@@ -853,6 +867,10 @@ func (c *Client) execGuarded(intentID, cmd string) (output string, exitCode int,
 func (c *Client) execBash(intentID, cmd string) (string, int) {
 	ctxCmd := exec.Command("bash", "-c", cmd)
 	ctxCmd.Env = os.Environ() // 继承 HTTP_PROXY 等
+	// ★ 进程组隔离(回归修复): 超时只 Kill bash 父进程时, sleep/python 等
+	// 子进程泄漏成孤儿继续跑(acme-portal 回归实测两个 sleep 130 孤儿)。
+	// Setpgid 让整棵进程树同组, 超时时杀 -pgid 全组。
+	ctxCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// ★ 并行隔离: 每意图独立工作目录, 防止并发 worker 的 cookie jar /
 	// 临时脚本(如 /tmp/cookies.txt, race.py)互相覆盖。目录名取意图 ID。
 	workDir := filepath.Join("/tmp/mrr-work", intentID)
@@ -877,8 +895,11 @@ func (c *Client) execBash(intentID, cmd string) (string, int) {
 		}
 		return buf.String(), code
 	case <-time.After(120 * time.Second):
+		// ★ 杀整个进程组(负 pid), 不只 bash 父进程 —— 否则 sleep/python
+		// 子进程泄漏成孤儿。等限流窗口用 curl --max-time 分次短睡, 别 sleep>100。
+		_ = syscall.Kill(-ctxCmd.Process.Pid, syscall.SIGKILL)
 		_ = ctxCmd.Process.Kill()
-		return buf.String() + "\n[timeout after 120s]", 124
+		return buf.String() + "\n[timeout after 120s — command killed with its children. Do NOT use sleep longer than 100s; split waits into shorter commands or use curl --retry]", 124
 	}
 }
 
