@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/charliezhang0216/mr.right/core/scope"
@@ -427,15 +428,77 @@ func (s *Server) toggleRule(w http.ResponseWriter, r *http.Request) {
 
 // ---------- traffic ----------
 
+// listTraffic: 明细窗口 + 全量聚合分离。
+// 明细默认最近 300 条(limit 可调, 上限 2000, before_id 游标翻旧页);
+// 但 total/denied/hosts/methods/codes 聚合永远基于全量数据 ——
+// 修复旧实现"KPI 拿窗口行数冒充总数"的口径 bug(大任务恒显 300)。
 func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 	taskID := r.URL.Query().Get("task_id")
-	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at FROM traffic`
-	args := []any{}
+	where, args := "", []any{}
 	if taskID != "" {
-		q += ` WHERE task_id=$1`
+		where = ` WHERE task_id=$1`
 		args = append(args, taskID)
 	}
-	q += ` ORDER BY id DESC LIMIT 300`
+
+	// ---- 全量聚合(不受明细窗口影响) ----
+	var total, denied int
+	_ = s.pool.QueryRow(r.Context(),
+		`SELECT count(*), count(*) FILTER (WHERE denied) FROM traffic`+where, args...).Scan(&total, &denied)
+	agg := func(col string) map[string]int {
+		m := map[string]int{}
+		rows, err := s.pool.Query(r.Context(),
+			`SELECT `+col+`, count(*) FROM traffic`+where+` GROUP BY `+col+` ORDER BY count(*) DESC LIMIT 50`, args...)
+		if err != nil {
+			return m
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k string
+			var n int
+			if rows.Scan(&k, &n) == nil {
+				m[k] = n
+			}
+		}
+		return m
+	}
+	hosts, methods := agg("host"), agg("method")
+	codes := map[string]int{}
+	if rows, err := s.pool.Query(r.Context(),
+		`SELECT CASE WHEN status_code>=500 THEN '5xx' WHEN status_code>=400 THEN '4xx'
+		 WHEN status_code>=300 THEN '3xx' WHEN status_code>0 THEN '2xx' ELSE '—' END g,
+		 count(*) FROM traffic`+where+` GROUP BY g`, args...); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var k string
+			var n int
+			if rows.Scan(&k, &n) == nil {
+				codes[k] = n
+			}
+		}
+	}
+
+	// ---- 明细窗口 ----
+	limit := 300
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at FROM traffic`
+	if where != "" {
+		q += where
+	} else {
+		q += ` WHERE TRUE`
+	}
+	if v := r.URL.Query().Get("before_id"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			q += fmt.Sprintf(` AND id < %d`, n)
+		}
+	}
+	q += fmt.Sprintf(` ORDER BY id DESC LIMIT %d`, limit)
 	rows, err := s.pool.Query(r.Context(), q, args...)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -459,7 +522,11 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 			"duration_ms": dur, "created_at": ts,
 		})
 	}
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, map[string]any{
+		"items": out, "total": total, "denied": denied,
+		"hosts": hosts, "methods": methods, "codes": codes,
+		"window": len(out), "limit": limit,
+	})
 }
 
 // ---------- stats ----------

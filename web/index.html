@@ -1427,13 +1427,13 @@ async function loadTaskCounts(tid){
     api(`/api/tasks/${tid}/findings`).catch(()=>[]),
     api('/api/approvals').catch(()=>[]),
     api(`/api/tasks/${tid}/assets`).catch(()=>[]),
-    api(`/api/traffic?task_id=${tid}`).catch(()=>[]),
+    api(`/api/traffic?task_id=${tid}`).catch(()=>({items:[]})),
     api(`/api/tasks/${tid}/activity`).catch(()=>[])]);
-  CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=tr; CUR.cache.tacts=acts;
+  CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=(tr&&tr.items)||[]; CUR.cache.tmeta=tr||{}; CUR.cache.tacts=acts;
   CUR.cache.tappr=(ap||[]).filter(x=>x.task_id===tid);
   CUR.cache.intents=extractIntents(acts);
   const set=(k,v)=>{ const el=$(`.n[data-tn="${k}"]`); if(el){ el.textContent=v; el.classList.toggle('hidden',!v); } };
-  set('findings',f.length); set('assets',as.length); set('traffic',tr.length);
+  set('findings',f.length); set('assets',as.length); set('traffic',(tr&&tr.total)||0);
   set('approvals',CUR.cache.tappr.length); set('activity',acts.length); set('intents',CUR.cache.intents.length);
   if(CUR.view==='task_detail') renderTaskPane();
 }
@@ -1467,8 +1467,11 @@ function paneOverview(tk){
   const sev={critical:0,high:0,medium:0,low:0,info:0};
   f.forEach(x=>{const k=String(x.severity||'info').toLowerCase(); if(k in sev) sev[k]++;});
   const tr=CUR.cache.tt||[];
-  const denied=tr.filter(x=>x.denied).length;
-  const hosts={}; tr.forEach(x=>{hosts[x.host]=(hosts[x.host]||0)+1;});
+  const tm=CUR.cache.tmeta||{};
+  // KPI/分布用服务端全量聚合(tmeta), 不用明细窗口行数冒充总数
+  const trTotal=tm.total||tr.length;
+  const denied=tm.denied!=null?tm.denied:tr.filter(x=>x.denied).length;
+  const hosts=tm.hosts||{}; if(!Object.keys(hosts).length) tr.forEach(x=>{hosts[x.host]=(hosts[x.host]||0)+1;});
   const hostList=Object.entries(hosts).sort((a,b)=>b[1]-a[1]).slice(0,8);
   const budget=tk.budget||{};
   const verifiedN=f.filter(x=>x.corroborated===true).length;
@@ -1482,7 +1485,7 @@ function paneOverview(tk){
       <div class="kpi" style="--kc:${unverified?'var(--warn)':'var(--tx-3)'}"><div class="top"><span class="l">${t('待复核')}</span>${ic('alert')}</div>
         <div class="v">${unverified}</div><div class="d">${t('证据未交叉验证')}</div></div>
       <div class="kpi" style="--kc:var(--pur)"><div class="top"><span class="l">${t('出网请求')}</span>${ic('globe')}</div>
-        <div class="v">${num(tr.length)}</div><div class="d">${t('拦截 {n}',{n:denied})}</div></div>
+        <div class="v">${num(trTotal)}</div><div class="d">${t('拦截 {n}',{n:denied})}</div></div>
       <div class="kpi" style="--kc:var(--acc)"><div class="top"><span class="l">${t('资产')}</span>${ic('box')}</div>
         <div class="v">${(CUR.cache.ta||[]).length}</div><div class="d">${t('写入资产图')}</div></div>
       ${tokenKpi(tk)}
@@ -1507,7 +1510,7 @@ function paneOverview(tk){
       <div>
         <div class="sec-t">${t('目标主机请求分布')}</div>
         ${hostList.length?hostList.map(([h,n])=>{
-          const pct=tr.length?(n/tr.length*100):0;
+          const pct=trTotal?(n/trTotal*100):0;
           return `<div class="bar-row"><span class="k mono trunc" style="width:150px" title="${esc(h)}">${esc(h)}</span>
             <span class="tr"><span class="fl" style="width:${pct}%;background:var(--acc)"></span></span>
             <span class="n">${n}</span></div>`;}).join(''):`<p class="dim">${t('暂无流量记录')}</p>`}
@@ -1790,26 +1793,28 @@ function paneAssets(){
 }
 function paneTraffic(){
   const tr=CUR.cache.tt||[];
-  if(!tr.length) return `<div class="card-b">${emptyState('globe', t('暂无流量记录'),
+  const tm=CUR.cache.tmeta||{};
+  if(!(tm.total||tr.length)) return `<div class="card-b">${emptyState('globe', t('暂无流量记录'),
     t('沙箱内全部出网请求强制经 egress 代理，逐条留痕（含被 ACL 拦截的）。'))}</div>`;
+  // KPI/分布用服务端全量聚合; 明细表只是最近窗口
+  const total=tm.total||tr.length;
+  const deniedN=tm.denied!=null?tm.denied:tr.filter(x=>x.denied).length;
+  const hosts=tm.hosts||{}; const methods=tm.methods||{}; const codes=tm.codes||{};
   const denied=tr.filter(x=>x.denied);
-  const hosts={}; tr.forEach(x=>{hosts[x.host]=(hosts[x.host]||0)+1;});
-  const methods={}; tr.forEach(x=>{methods[x.method]=(methods[x.method]||0)+1;});
-  const codes={}; tr.forEach(x=>{const c=x.status_code||0; const g=c>=500?'5xx':c>=400?'4xx':c>=300?'3xx':c>0?'2xx':'—'; codes[g]=(codes[g]||0)+1;});
   return `<div class="card-b">
     <div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
-      <div class="kpi" style="--kc:var(--acc)"><div class="l">${t('总请求')}</div><div class="v">${num(tr.length)}</div></div>
-      <div class="kpi" style="--kc:var(--err)"><div class="l">${t('被拦截')}</div><div class="v">${num(denied.length)}</div></div>
+      <div class="kpi" style="--kc:var(--acc)"><div class="l">${t('总请求')}</div><div class="v">${num(total)}</div></div>
+      <div class="kpi" style="--kc:var(--err)"><div class="l">${t('被拦截')}</div><div class="v">${num(deniedN)}</div></div>
       <div class="kpi" style="--kc:var(--pur)"><div class="l">${t('目标主机')}</div><div class="v">${Object.keys(hosts).length}</div></div>
       <div class="kpi" style="--kc:var(--ok)"><div class="l">4xx / 5xx</div><div class="v">${(codes['4xx']||0)+(codes['5xx']||0)}</div></div>
     </div>
     <div class="g3 mb-4">
-      <div><div class="sec-t">${t('按主机')}</div>${objBars(hosts,tr.length,'var(--acc)')}</div>
-      <div><div class="sec-t">${t('按方法')}</div>${objBars(methods,tr.length,'var(--pur)')}</div>
-      <div><div class="sec-t">${t('按响应码')}</div>${objBars(codes,tr.length,'var(--warn)')}</div>
+      <div><div class="sec-t">${t('按主机')}</div>${objBars(hosts,total,'var(--acc)')}</div>
+      <div><div class="sec-t">${t('按方法')}</div>${objBars(methods,total,'var(--pur)')}</div>
+      <div><div class="sec-t">${t('按响应码')}</div>${objBars(codes,total,'var(--warn)')}</div>
     </div>
-    ${denied.length?`<div class="alert al-err">${ic('shield')}<div>
-      <b>${t('{n} 条越界请求被网络层拦截',{n:denied.length})}</b> —— ${t('沙箱物理隔离在生效，所有拦截均已留痕可审计。')}</div></div>`:''}
+    ${deniedN?`<div class="alert al-err">${ic('shield')}<div>
+      <b>${t('{n} 条越界请求被网络层拦截',{n:deniedN})}</b> —— ${t('沙箱物理隔离在生效，所有拦截均已留痕可审计。')}</div></div>`:''}
     <div class="sec-t">${t('请求明细（最近 {n} 条）',{n:Math.min(tr.length,200)})}</div>
     <div class="tw" style="max-height:440px;overflow-y:auto"><table class="tb">
       <thead><tr><th style="width:76px">${t('结果')}</th><th style="width:66px">${t('方法')}</th><th style="width:150px">${t('主机')}</th>
@@ -2042,16 +2047,17 @@ const TR_FILTER={denied:'',q:''};
 async function viewTraffic(){
   setTitle(t('流量留痕'));
   setActions(`<button class="btn" onclick="viewTraffic()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>`);
-  const [tr,tasks]=await Promise.all([api('/api/traffic').catch(()=>[]), api('/api/tasks').catch(()=>[])]);
-  CUR.cache.allTraffic=tr||[]; CUR.cache.tasks=tasks||[];
-  const denied=(tr||[]).filter(x=>x.denied).length;
-  const hosts={}; (tr||[]).forEach(x=>{hosts[x.host]=(hosts[x.host]||0)+1;});
+  const [trResp,tasks]=await Promise.all([api('/api/traffic').catch(()=>({items:[]})), api('/api/tasks').catch(()=>[])]);
+  const tr=(trResp&&trResp.items)||[];
+  CUR.cache.allTraffic=tr; CUR.cache.allTrafficMeta=trResp||{}; CUR.cache.tasks=tasks||[];
+  const denied=trResp&&trResp.denied!=null?trResp.denied:tr.filter(x=>x.denied).length;
+  const hosts=(trResp&&trResp.hosts)||{}; if(!Object.keys(hosts).length) tr.forEach(x=>{hosts[x.host]=(hosts[x.host]||0)+1;});
   $('#content').innerHTML=`
     <div class="alert al-info">${ic('shield')}<div>
       <b>${t('网络层强制留痕')}</b> —— ${t('沙箱与靶场处于物理隔离网络，唯一通路是 egress 代理；全部出网请求（含被 ACL 拦截的）逐条入库，构成不可篡改的证据基础。漏洞发现的 corroborated 佐证即来源于此。')}</div></div>
     <div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
       <div class="kpi" style="--kc:var(--acc)"><div class="top"><span class="l">${t('总请求')}</span>${ic('globe')}</div>
-        <div class="v">${num((tr||[]).length)}</div><div class="d">${t('最近 300 条')}</div></div>
+        <div class="v">${num((trResp&&trResp.total)||tr.length)}</div><div class="d">${t('明细窗口最近 {n} 条',{n:tr.length})}</div></div>
       <div class="kpi" style="--kc:var(--err)"><div class="top"><span class="l">${t('被拦截')}</span>${ic('shield')}</div>
         <div class="v">${num(denied)}</div><div class="d">${t('越界 / 黑名单命中')}</div></div>
       <div class="kpi" style="--kc:var(--pur)"><div class="top"><span class="l">${t('目标主机')}</span>${ic('net')}</div>
