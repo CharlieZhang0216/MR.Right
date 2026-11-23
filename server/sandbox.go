@@ -42,6 +42,14 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 	serverAddr := envOr("MRRIGHT_SERVER_INTERNAL", relayAddr)
 	network := envOr("MRRIGHT_NET", "mrright-runner-net")
 
+	// ★ ADR-015: 数据面代理凭据 = taskID:internalToken。egress 据此把放行
+	// 决策收敛到该任务自己的 scope(消除并发任务并集互扩), 留痕归属也精确化。
+	// curl/wget/python-requests 读带凭据的 *_PROXY 自动发 Proxy-Authorization;
+	// SOCKS5 走 RFC1929 user/pass(runner setupProxychains 同步生成认证配置)。
+	cred := taskID + ":" + s.cfg.InternalToken
+	httpProxy := "http://" + cred + "@" + egressAddr
+	socksCred := injectSocksCred(socksAddr, cred)
+
 	name := "mrr-" + shortID(taskID)
 	// 防御: 同名容器先清理
 	_ = exec.Command("docker", "rm", "-f", name).Run()
@@ -84,14 +92,18 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		// 强制出网经 egress。★ 必须同时注入小写变量: curl/wget 等工具优先读
 		// 小写 http_proxy/https_proxy, 而 ~/.docker/config.json 的 proxies 配置
 		// 会把宿主的 127.0.0.1:7890 之类小写代理注入容器, 不覆盖则沙箱出网全挂。
-		"-e", "HTTP_PROXY=http://"+egressAddr,
-		"-e", "HTTPS_PROXY=http://"+egressAddr,
-		"-e", "ALL_PROXY="+socksAddr,
-		"-e", "http_proxy=http://"+egressAddr,
-		"-e", "https_proxy=http://"+egressAddr,
-		"-e", "all_proxy="+socksAddr,
+		// ★ ADR-015: 代理 URL 带 taskID:token 凭据 —— 身份即授权边界。
+		"-e", "HTTP_PROXY="+httpProxy,
+		"-e", "HTTPS_PROXY="+httpProxy,
+		"-e", "ALL_PROXY="+socksCred,
+		"-e", "http_proxy="+httpProxy,
+		"-e", "https_proxy="+httpProxy,
+		"-e", "all_proxy="+socksCred,
 		// nmap 等非 HTTP 工具的 SOCKS5 代理(egress 同一套 scope ACL 与留痕)
-		"-e", "MRRIGHT_SOCKS="+socksAddr,
+		"-e", "MRRIGHT_SOCKS="+socksCred,
+		// runner setupProxychains 用的独立凭据字段(避免 URL 解析歧义)
+		"-e", "MRRIGHT_PROXY_USER="+taskID,
+		"-e", "MRRIGHT_PROXY_PASS="+s.cfg.InternalToken,
 		"-e", "NO_PROXY=localhost,127.0.0.1,egress",
 		"-e", "no_proxy=localhost,127.0.0.1,egress",
 		runnerImage,
@@ -147,6 +159,16 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// injectSocksCred: socks5h://host:port → socks5h://user:pass@host:port。
+// 已带凭据(@)的地址原样返回(幂等)。
+func injectSocksCred(addr, cred string) string {
+	i := strings.Index(addr, "://")
+	if i < 0 || strings.Contains(addr[i+3:], "@") {
+		return addr
+	}
+	return addr[:i+3] + cred + "@" + addr[i+3:]
 }
 
 func shortID(id string) string {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/charliezhang0216/mr.right/core/llm"
+	"github.com/charliezhang0216/mr.right/core/scope"
 )
 
 // Planner: 每任务一个循环(事件驱动简化版: 轮次驱动)。
@@ -304,27 +305,25 @@ Round: %d/%d
 	return &plannerDecision{intents: out.Intents, done: out.Done, reasoning: out.Reasoning, summary: out.Summary, usage: resp.Usage}, nil
 }
 
-// targetInScope: 目标必须等于 scope 项、是其子域、或包含 scope 主机名。
-func (s *Server) targetInScope(target string, scope []string) bool {
+// targetInScope: planner 派单预检 —— 与 egress 放行同一套 core/scope 语义
+// (ADR-015 统一; 旧实现 strings.Contains(sc, t) 反向包含会把 "evil-mr-range.com"
+// 之类超集字符串误放行, 且与 egress 判定不一致造成派单后被拦的空转)。
+// 目标可能是 host / host:port / URL / 容器别名, 提取 hostport 后走 MatchHost。
+// 不做 DNS(控制面不解析目标, egress 侧才解析+pinning); IP/CIDR 字面量可判,
+// 域名条目按字面/子域匹配 —— 与 MatchHost 的 resolved=nil 行为一致。
+func (s *Server) targetInScope(target string, sc []string) bool {
 	t := strings.ToLower(strings.TrimSpace(target))
 	if t == "" {
 		return false
 	}
-	// 提取 host(去 scheme/port/path)
 	t = strings.TrimPrefix(strings.TrimPrefix(t, "http://"), "https://")
 	if i := strings.IndexAny(t, "/?#"); i >= 0 {
 		t = t[:i]
 	}
-	if i := strings.LastIndex(t, ":"); i > 0 {
-		t = t[:i]
+	if t == "" {
+		return false
 	}
-	for _, sc := range scope {
-		sc = strings.ToLower(strings.TrimSpace(sc))
-		if t == sc || strings.HasSuffix(t, "."+sc) || strings.Contains(sc, t) {
-			return true
-		}
-	}
-	return false
+	return scope.MatchHost(scope.Parse(sc), t, nil)
 }
 
 func (s *Server) buildSituation(ctx context.Context, taskID string, scope []string, round int) string {

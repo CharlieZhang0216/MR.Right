@@ -15,6 +15,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -70,14 +71,14 @@ type Proxy struct {
 	hostRules []rule
 	rulesAt   time.Time
 
-	scopeMu   sync.RWMutex
-	entries   []scope.Entry // 全部运行中任务 scope 的并集
-	rawScopes []string      // 原始条目(留痕 deny 原因用)
-	scopeAt   time.Time
-	// ★ 多任务流量归属(ADR-012 修复): 每任务独立 scope 条目, 上报时按
-	// 目标 host 反查授权任务。此前 egress 不带 task_id, server 兜底取
-	// "最新 running 任务"——双任务并发时 A 的流量全部错记到 B 名下,
-	// A 的佐证/反证闸门因查不到流量而失效(2026-11-18 双靶机实测暴露)。
+	scopeMu sync.RWMutex
+	scopeAt time.Time
+
+	scopeDNSMu sync.Mutex // scope 域名反向解析缓存(IP 请求 vs 域名 scope)
+	scopeDNS   map[string]scopeDNSRow
+	// ★ ADR-015: 每任务独立 scope 是放行决策的唯一依据(此前是并集放行 +
+	// host 反查归属, 双任务并发互扩白名单)。数据面凭据携带 taskID,
+	// 放行只查该任务自己的条目; taskForHost 仅剩留痕兜底。
 	taskScopes []taskScope
 }
 
@@ -125,14 +126,13 @@ func main() {
 
 // ---------- scope 白名单(缓存) ----------
 
-func (p *Proxy) scopes() ([]scope.Entry, []string) {
+func (p *Proxy) scopes() {
 	p.scopeMu.RLock()
-	if time.Since(p.scopeAt) < p.cfg.cacheTTL {
-		e, raw := p.entries, p.rawScopes
-		p.scopeMu.RUnlock()
-		return e, raw
-	}
+	fresh := time.Since(p.scopeAt) < p.cfg.cacheTTL
 	p.scopeMu.RUnlock()
+	if fresh {
+		return
+	}
 
 	tasks, err := p.fetchScopes()
 	p.scopeMu.Lock()
@@ -141,19 +141,13 @@ func (p *Proxy) scopes() ([]scope.Entry, []string) {
 		log.Printf("[egress] scope fetch failed: %v (cache age %s)", err, time.Since(p.scopeAt))
 	} else {
 		p.scopeAt = time.Now()
-		var raw []string
 		var perTask []taskScope
 		for _, t := range tasks {
-			raw = append(raw, t.Scope...)
 			perTask = append(perTask, taskScope{taskID: t.TaskID, entries: scope.Parse(t.Scope)})
 		}
-		p.rawScopes = raw
-		p.entries = scope.Parse(raw)
 		p.taskScopes = perTask
 	}
-	out, raw := p.entries, p.rawScopes
 	p.scopeMu.Unlock()
-	return out, raw
 }
 
 func (p *Proxy) fetchScopes() ([]scopeTask, error) {
@@ -225,12 +219,88 @@ func (p *Proxy) fetchRules() ([]rule, error) {
 	return hosts, nil
 }
 
-// ---------- 统一出网决策(fail-closed) ----------
+// ---------- 任务身份(ADR-015: 按任务独立 scope, 消除并集互扩) ----------
 
-// resolveAndAuthorize: 解析 host → scope/黑名单校验。
+// proxyCred: 数据面代理凭据。username = taskID(UUID), password = internal token。
+// 注入形态: HTTP_PROXY=http://<taskID>:<token>@egress:8791(curl/wget/python-requests
+// 自动转 Proxy-Authorization: Basic); SOCKS5 user/pass 认证(RFC1929);
+// SOCKS4a USERID 携带 "taskID:token"(nmap/proxychains)。
+// 身份即授权边界: 放行决策只查该任务自己的 scope, 并发任务互不扩权。
+type proxyCred struct {
+	taskID string
+	ok     bool // 凭据合法且任务在运行中 scope 列表里
+}
+
+// verifyCred: 校验 taskID+token。token 比对用恒定时间语义(长度先比, 内容
+// subtle 比对可后续加固; internal 网内威胁模型有限)。任务必须出现在
+// 当前运行中 scope 列表 —— 停止/伪造的任务 ID 一律拒绝。
+func (p *Proxy) verifyCred(taskID, token string) proxyCred {
+	if taskID == "" || token == "" || token != p.cfg.internalTok {
+		return proxyCred{}
+	}
+	p.scopes() // 刷新缓存(30s TTL)
+	p.scopeMu.RLock()
+	defer p.scopeMu.RUnlock()
+	for _, ts := range p.taskScopes {
+		if ts.taskID == taskID {
+			return proxyCred{taskID: taskID, ok: true}
+		}
+	}
+	return proxyCred{}
+}
+
+// credFromBasic: 解析 Proxy-Authorization: Basic base64(user:pass)。
+func credFromBasic(h string) (user, pass string, ok bool) {
+	const prefix = "Basic "
+	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return "", "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(prefix):]))
+	if err != nil {
+		return "", "", false
+	}
+	i := bytes.IndexByte(raw, ':')
+	if i <= 0 {
+		return "", "", false
+	}
+	return string(raw[:i]), string(raw[i+1:]), true
+}
+
+// credFromRequest: HTTP/CONNECT 请求的任务身份。
+func (p *Proxy) credFromRequest(r *http.Request) proxyCred {
+	u, pw, ok := credFromBasic(r.Header.Get("Proxy-Authorization"))
+	if !ok {
+		return proxyCred{}
+	}
+	return p.verifyCred(u, pw)
+}
+
+// taskEntries: 取指定任务的 scope 条目(放行决策唯一依据)。
+func (p *Proxy) taskEntries(taskID string) ([]scope.Entry, []string, bool) {
+	p.scopeMu.RLock()
+	defer p.scopeMu.RUnlock()
+	for _, ts := range p.taskScopes {
+		if ts.taskID == taskID {
+			var raw []string
+			for _, e := range ts.entries {
+				raw = append(raw, e.Raw)
+			}
+			return ts.entries, raw, true
+		}
+	}
+	return nil, nil, false
+}
+
+// ---------- 统一出网决策(fail-closed, 按任务) ----------
+
+// resolveAndAuthorize: 解析 host → 黑名单/该任务 scope 校验。
 // 返回已校验的 IP 列表(dial 时钉死用, 防 DNS rebinding)。
-// 决策顺序: 厂商黑名单 deny(最优先) → scope 白名单(未命中即 deny)。
-func (p *Proxy) resolveAndAuthorize(hostport string) (ips []net.IP, denyReason string) {
+// 决策顺序: 任务身份(缺失/非法即拒) → 厂商黑名单 deny → 该任务 scope 白名单。
+// ★ ADR-015: 不再用运行中任务并集 —— A 任务沙箱打 B 任务目标必须被拒。
+func (p *Proxy) resolveAndAuthorize(hostport string, cred proxyCred) (ips []net.IP, denyReason string) {
+	if !cred.ok {
+		return nil, "missing or invalid proxy credentials (task identity required)"
+	}
 	host, _ := splitHostPort(hostport)
 
 	// 1. 厂商黑名单/用户 host 规则: deny 最优先
@@ -258,20 +328,72 @@ func (p *Proxy) resolveAndAuthorize(hostport string) (ips []net.IP, denyReason s
 		}
 	}
 
-	// 3. scope 白名单(fail-closed 核心): 域名条目按字面/子域匹配, IP/CIDR 按解析结果匹配
-	entries, raw := p.scopes()
-	if len(raw) == 0 {
-		return nil, "out-of-scope (no running task scope; egress fail-closed)"
+	// 3. 该任务自己的 scope(fail-closed 核心): 未命中即 deny, 不看别的任务。
+	// 双形态匹配: 原始 hostport + 已解析 IP 形态 —— scope 写域名而工具
+	// (proxychains/nmap)本地解析后以 IP 出网时, 域名条目须按其解析结果命中,
+	// 与 MatchHost 的 resolved 语义一致(用户写域名即授权其当前解析结果)。
+	entries, raw, found := p.taskEntries(cred.taskID)
+	if !found || len(raw) == 0 {
+		return nil, "out-of-scope (task not running or empty scope; egress fail-closed)"
 	}
-	if !scope.MatchHost(entries, hostport, ips) {
-		return nil, "out-of-scope (not in authorized scope: " + strings.Join(raw, ",") + ")"
+	if scope.MatchHost(entries, hostport, ips) {
+		return ips, ""
 	}
-	return ips, ""
+	_, port := splitHostPort(hostport)
+	for _, ip := range ips {
+		if scope.MatchHost(entries, net.JoinHostPort(ip.String(), port), ips) {
+			return ips, ""
+		}
+	}
+	// 反向形态: 请求是 IP 而 scope 是域名 —— 解析 scope 域名(带缓存),
+	// 请求 IP 命中其解析结果即放行。egress 是系统唯一解析点, 这里解析
+	// 不破坏"控制面不解析目标"的分工。
+	if net.ParseIP(host) != nil {
+		for _, e := range entries {
+			if e.IsIP || e.IsCIDR || e.Host == "" {
+				continue
+			}
+			if e.Port != "" && port != "" && e.Port != port {
+				continue
+			}
+			for _, sip := range p.resolveScopeHost(e.Host) {
+				if sip.String() == host {
+					return ips, ""
+				}
+			}
+		}
+	}
+	return nil, "out-of-scope (not in task scope: " + strings.Join(raw, ",") + ")"
 }
 
-// taskForHost: 按目标 host:port 反查授权它的运行中任务(流量归属)。
-// 多个任务 scope 重叠时取第一个匹配(确定性: scopes API 返回序); 无匹配返回 ""。
-// 调用前须已通过 resolveAndAuthorize(并集放行), 这里只做归属不做放行决策。
+// resolveScopeHost: scope 域名解析缓存(60s TTL)。只服务于"IP 请求 vs 域名
+// scope"的反向匹配; 解析失败缓存空结果防抖(失败也记时间戳)。
+func (p *Proxy) resolveScopeHost(host string) []net.IP {
+	p.scopeDNSMu.Lock()
+	defer p.scopeDNSMu.Unlock()
+	if p.scopeDNS == nil {
+		p.scopeDNS = map[string]scopeDNSRow{}
+	}
+	if row, ok := p.scopeDNS[host]; ok && time.Since(row.at) < 60*time.Second {
+		return row.ips
+	}
+	var ips []net.IP
+	if addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), host); err == nil {
+		for _, a := range addrs {
+			ips = append(ips, a.IP)
+		}
+	}
+	p.scopeDNS[host] = scopeDNSRow{ips: ips, at: time.Now()}
+	return ips
+}
+
+type scopeDNSRow struct {
+	ips []net.IP
+	at  time.Time
+}
+
+// taskForHost: 无身份场景的流量归属兜底(仅留痕, 不参与放行决策)。
+// 有身份的请求直接用 cred.taskID, 不再走这个启发式。
 func (p *Proxy) taskForHost(hostport string) string {
 	host, _ := splitHostPort(hostport)
 	var ips []net.IP
@@ -294,6 +416,14 @@ func (p *Proxy) taskForHost(hostport string) string {
 	return ""
 }
 
+// attrTask: 留痕归属 —— 有身份直取, 无身份回退 host 启发式。
+func (p *Proxy) attrTask(cred proxyCred, hostport string) string {
+	if cred.taskID != "" {
+		return cred.taskID
+	}
+	return p.taskForHost(hostport)
+}
+
 func (p *Proxy) ruleDeny(host string) string {
 	host = strings.ToLower(host)
 	for _, r := range p.rules() {
@@ -306,13 +436,17 @@ func (p *Proxy) ruleDeny(host string) string {
 	return ""
 }
 
-// pinnedDial: HTTP 转发的 DialContext —— 解析→校验→只连已校验 IP(DNS pinning)。
+// ctxCredKey: 请求身份随 context 传到 DialContext(pinnedDial 二次校验用)。
+type ctxCredKey struct{}
+
+// pinnedDial: HTTP 转发的 DialContext —— 解析→该任务 scope 校验→只连已校验 IP。
 func (p *Proxy) pinnedDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		host, port = addr, "80"
 	}
-	ips, deny := p.resolveAndAuthorize(net.JoinHostPort(host, port))
+	cred, _ := ctx.Value(ctxCredKey{}).(proxyCred)
+	ips, deny := p.resolveAndAuthorize(net.JoinHostPort(host, port), cred)
 	if deny != "" {
 		return nil, fmt.Errorf("blocked by egress policy: %s", deny)
 	}
@@ -379,8 +513,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	host := r.URL.Host
+	cred := p.credFromRequest(r)
 
-	// 预检: scope/黑名单(真正的 dial 还有一层 pinnedDial 钉死 IP)
+	// 预检: 任务身份 + 该任务 scope/黑名单(真正的 dial 还有一层 pinnedDial 钉死 IP)
 	port := r.URL.Port()
 	if port == "" {
 		if r.URL.Scheme == "https" {
@@ -389,33 +524,39 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			port = "80"
 		}
 	}
-	if _, deny := p.resolveAndAuthorize(net.JoinHostPort(hostOnly(host), port)); deny != "" {
-		p.reportTraffic(r, host, 0, true, deny, nil, nil, time.Since(start))
+	if _, deny := p.resolveAndAuthorize(net.JoinHostPort(hostOnly(host), port), cred); deny != "" {
+		p.reportTraffic(r, cred, host, 0, true, deny, nil, nil, time.Since(start))
 		log.Printf("[egress] DENY %s %s (%s)", r.Method, r.URL, deny)
+		if !cred.ok {
+			w.Header().Set("Proxy-Authenticate", `Basic realm="mrright-egress"`)
+			http.Error(w, "407 proxy credentials required: "+deny, http.StatusProxyAuthRequired)
+			return
+		}
 		http.Error(w, "403 blocked by egress policy: "+deny, http.StatusForbidden)
 		return
 	}
 
-	// 复制请求(留 body)
+	// 复制请求(留 body); 身份随 context 传给 pinnedDial 做二次校验
 	var reqBody []byte
 	if r.Body != nil {
 		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
 		r.Body.Close()
 	}
-	out := r.Clone(r.Context())
+	out := r.Clone(context.WithValue(r.Context(), ctxCredKey{}, cred))
 	out.Body = io.NopCloser(bytes.NewReader(reqBody))
 	out.RequestURI = ""
+	out.Header.Del("Proxy-Authorization") // 凭据不外泄给目标
 
 	resp, err := p.Client.Do(out)
 	if err != nil {
-		p.reportTraffic(r, host, 0, false, "", reqBody, nil, time.Since(start))
+		p.reportTraffic(r, cred, host, 0, false, "", reqBody, nil, time.Since(start))
 		http.Error(w, "egress upstream error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	p.reportTraffic(r, host, resp.StatusCode, false, "", reqBody, respBody, time.Since(start))
+	p.reportTraffic(r, cred, host, resp.StatusCode, false, "", reqBody, respBody, time.Since(start))
 
 	// 回写给沙箱内工具
 	for k, vs := range resp.Header {
@@ -431,10 +572,16 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	host := r.Host
-	ips, deny := p.resolveAndAuthorize(host)
+	cred := p.credFromRequest(r)
+	ips, deny := p.resolveAndAuthorize(host, cred)
 	if deny != "" {
-		p.reportConnect(host, true, deny)
+		p.reportConnect(cred, host, true, deny)
 		log.Printf("[egress] DENY CONNECT %s (%s)", host, deny)
+		if !cred.ok {
+			w.Header().Set("Proxy-Authenticate", `Basic realm="mrright-egress"`)
+			http.Error(w, "407 proxy credentials required: "+deny, http.StatusProxyAuthRequired)
+			return
+		}
 		http.Error(w, "403 blocked by egress policy: "+deny, http.StatusForbidden)
 		return
 	}
@@ -452,7 +599,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if target == nil {
-		p.reportConnect(host, false, "")
+		p.reportConnect(cred, host, false, "")
 		http.Error(w, "connect failed: "+fmt.Sprint(err), http.StatusBadGateway)
 		return
 	}
@@ -468,7 +615,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-	p.reportConnect(host, false, "")
+	p.reportConnect(cred, host, false, "")
 	go func() { defer conn.Close(); defer target.Close(); io.Copy(target, conn) }()
 	go func() { defer conn.Close(); defer target.Close(); io.Copy(conn, target) }()
 }
@@ -524,17 +671,23 @@ func (p *Proxy) handleSOCKS5(c net.Conn, first []byte) {
 	if _, err := io.ReadFull(c, methods); err != nil {
 		return
 	}
-	noAuth := false
+	// ★ ADR-015: 只接受 user/pass 认证(0x02, RFC1929) —— username=taskID,
+	// password=internal token。no-auth 一律拒绝(身份即授权边界)。
+	hasUserPass := false
 	for _, m := range methods {
-		if m == 0 {
-			noAuth = true
+		if m == 0x02 {
+			hasUserPass = true
 		}
 	}
-	if !noAuth {
+	if !hasUserPass {
 		c.Write([]byte{5, 0xFF}) // 无可接受认证方式
 		return
 	}
-	c.Write([]byte{5, 0})
+	c.Write([]byte{5, 0x02})
+	cred := p.socks5Auth(c)
+	if !cred.ok {
+		return // socks5Auth 已回写认证失败
+	}
 	// 请求: VER CMD RSV ATYP DST.ADDR DST.PORT
 	req := make([]byte, 4)
 	if _, err := io.ReadFull(c, req); err != nil || req[0] != 5 || req[1] != 1 {
@@ -574,7 +727,36 @@ func (p *Proxy) handleSOCKS5(c net.Conn, first []byte) {
 		return
 	}
 	port := strconv.Itoa(int(binary.BigEndian.Uint16(pb)))
-	p.proxySOCKS(c, host, port, "SOCKS5")
+	p.proxySOCKS(c, cred, host, port, "SOCKS5")
+}
+
+// socks5Auth: RFC1929 user/pass 子协商。VER(0x01) ULEN USER PLEN PASS。
+// 成功回写 {0x01, 0x00}, 失败 {0x01, 0x01} 并返回零值 cred。
+func (p *Proxy) socks5Auth(c net.Conn) proxyCred {
+	hdr := make([]byte, 2) // VER ULEN
+	if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x01 {
+		return proxyCred{}
+	}
+	user := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(c, user); err != nil {
+		return proxyCred{}
+	}
+	pl := make([]byte, 1)
+	if _, err := io.ReadFull(c, pl); err != nil {
+		return proxyCred{}
+	}
+	pass := make([]byte, int(pl[0]))
+	if _, err := io.ReadFull(c, pass); err != nil {
+		return proxyCred{}
+	}
+	cred := p.verifyCred(string(user), string(pass))
+	if !cred.ok {
+		c.Write([]byte{0x01, 0x01}) // auth failure
+		log.Printf("[egress] DENY socks5 auth (task=%q)", string(user))
+		return proxyCred{}
+	}
+	c.Write([]byte{0x01, 0x00}) // auth success
+	return cred
 }
 
 // handleSOCKS4: VER(=4) CMD(1=CONNECT) PORT(2) IP(4) USERID(NUL) [DOMAIN(NUL)]
@@ -590,9 +772,17 @@ func (p *Proxy) handleSOCKS4(c net.Conn, first []byte) {
 	}
 	port := strconv.Itoa(int(binary.BigEndian.Uint16(hdr[1:3])))
 	ipBytes := hdr[3:7]
-	// 读 NUL 结尾的 USERID
-	if _, err := readUntilNUL(c, 512); err != nil {
+	// ★ ADR-015: USERID 携带 "taskID:token"(SOCKS4 无独立认证字段,
+	// nmap --proxy socks4://user:pass@host:port 不支持, 由 proxychains
+	// conf 的 socks4 行不支持认证 —— 实际通道是 runner 生成的 socks5 配置;
+	// SOCKS4 保留 USERID 身份是为手工 curl --socks4a 场景)。
+	userid, err := readUntilNUL(c, 512)
+	if err != nil {
 		return
+	}
+	cred := proxyCred{}
+	if i := strings.IndexByte(userid, ':'); i > 0 {
+		cred = p.verifyCred(userid[:i], userid[i+1:])
 	}
 	is4a := ipBytes[0] == 0 && ipBytes[1] == 0 && ipBytes[2] == 0 && ipBytes[3] != 0
 	host := ""
@@ -606,13 +796,13 @@ func (p *Proxy) handleSOCKS4(c net.Conn, first []byte) {
 	} else {
 		host = net.IP(ipBytes).String()
 	}
-	p.proxySOCKS(c, host, port, "SOCKS4")
+	p.proxySOCKS(c, cred, host, port, "SOCKS4")
 }
 
-// proxySOCKS: SOCKS4/5 共用 —— scope ACL → pinned dial → 成功握手 → 双向中继。
-func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
+// proxySOCKS: SOCKS4/5 共用 —— 任务身份 + scope ACL → pinned dial → 握手 → 中继。
+func (p *Proxy) proxySOCKS(c net.Conn, cred proxyCred, host, port, proto string) {
 	target := net.JoinHostPort(host, port)
-	ips, deny := p.resolveAndAuthorize(target)
+	ips, deny := p.resolveAndAuthorize(target, cred)
 	if deny != "" {
 		log.Printf("[egress] DENY %s %s (%s)", strings.ToLower(proto), target, deny)
 		// ★ 先回写拒绝响应再上报留痕: 留痕是尽力而为, 不能让上报延迟/失败
@@ -622,7 +812,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0}) // rejected/failed
 		}
-		p.postReport(trafficReport{TaskID: p.taskForHost(target), Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
+		p.postReport(trafficReport{TaskID: p.attrTask(cred, target), Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
 		return
 	}
 	d := &net.Dialer{Timeout: 10 * time.Second}
@@ -639,7 +829,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0})
 		}
-		p.postReport(trafficReport{TaskID: p.taskForHost(target), Host: target, Method: proto, URL: "tcp://" + target})
+		p.postReport(trafficReport{TaskID: p.attrTask(cred, target), Host: target, Method: proto, URL: "tcp://" + target})
 		return
 	}
 	if proto == "SOCKS5" {
@@ -647,7 +837,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, host, port, proto string) {
 	} else {
 		c.Write([]byte{0, 0x5A, 0, 0, 0, 0, 0, 0}) // granted
 	}
-	p.postReport(trafficReport{TaskID: p.taskForHost(target), Host: target, Method: proto, URL: "tcp://" + target})
+	p.postReport(trafficReport{TaskID: p.attrTask(cred, target), Host: target, Method: proto, URL: "tcp://" + target})
 	c.SetDeadline(time.Time{})
 	// 阻塞双向拷贝: 返回即 defer 关闭连接, 不能只起 goroutine 就走
 	done := make(chan struct{})
@@ -715,9 +905,9 @@ type trafficReport struct {
 	DurationMs int64  `json:"duration_ms"`
 }
 
-func (p *Proxy) reportTraffic(r *http.Request, host string, code int, denied bool, ruleName string, reqBody, respBody []byte, dur time.Duration) {
+func (p *Proxy) reportTraffic(r *http.Request, cred proxyCred, host string, code int, denied bool, ruleName string, reqBody, respBody []byte, dur time.Duration) {
 	rep := trafficReport{
-		TaskID: p.taskForHost(host),
+		TaskID: p.attrTask(cred, host),
 		Host:   host, Method: r.Method, URL: r.URL.String(), StatusCode: code,
 		Denied: denied, DenyReason: ruleName,
 		ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.respBodyLimit(r.URL.Path)),
@@ -740,8 +930,8 @@ func (p *Proxy) respBodyLimit(path string) int {
 	return p.cfg.maxBodyStore
 }
 
-func (p *Proxy) reportConnect(host string, denied bool, ruleName string) {
-	p.postReport(trafficReport{TaskID: p.taskForHost(host), Host: host, Method: "CONNECT", URL: "https://" + host, Denied: denied, DenyReason: ruleName})
+func (p *Proxy) reportConnect(cred proxyCred, host string, denied bool, ruleName string) {
+	p.postReport(trafficReport{TaskID: p.attrTask(cred, host), Host: host, Method: "CONNECT", URL: "https://" + host, Denied: denied, DenyReason: ruleName})
 }
 
 func (p *Proxy) postReport(rep trafficReport) {

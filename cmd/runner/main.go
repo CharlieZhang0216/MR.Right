@@ -1074,8 +1074,11 @@ func setupProxychains() {
 	socks := envOr("MRRIGHT_SOCKS", "socks5h://egress:1080")
 	host := "egress"
 	port := "1080"
-	// 解析 socks5h://host:port 形式
+	// 解析 socks5h://[user:pass@]host:port 形式(ADR-015 带凭据)
 	if u := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(socks, "socks5h://"), "socks5://"), "/"); u != "" {
+		if at := strings.LastIndex(u, "@"); at >= 0 {
+			u = u[at+1:] // 凭据走独立 env, 这里只取 host:port
+		}
 		if i := strings.LastIndex(u, ":"); i > 0 {
 			host, port = u[:i], u[i+1:]
 		} else {
@@ -1089,14 +1092,21 @@ func setupProxychains() {
 			proxyHost = ips[0]
 		}
 	}
+	// ★ ADR-015: egress SOCKS5 只接受 user/pass 认证(taskID:token),
+	// proxychains-ng 语法: socks5 <ip> <port> <user> <pass>
+	user, pass := envOr("MRRIGHT_PROXY_USER", ""), envOr("MRRIGHT_PROXY_PASS", "")
+	auth := ""
+	if user != "" && pass != "" {
+		auth = " " + user + " " + pass
+	}
 	conf := fmt.Sprintf(`strict_chain
 tcp_read_time_out 20000
 tcp_connect_time_out 10000
 quiet_mode
 
 [ProxyList]
-socks5 %s %s
-`, proxyHost, port)
+socks5 %s %s%s
+`, proxyHost, port, auth)
 	const path = "/tmp/proxychains.conf"
 	if err := os.WriteFile(path, []byte(conf), 0644); err != nil {
 		fmt.Printf("[runner] proxychains.conf write failed: %v\n", err)
