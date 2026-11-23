@@ -17,6 +17,7 @@
 | （后续） | 业务门槛感知覆盖：gate/param-variant/entry 通用侦察信号、覆盖三态、隐藏入口探测 | ADR-013 |
 | （后续） | 覆盖配额与门槛生命周期：业务面配额、变体→端点共现、gate 解除与认证门分离、token 可观测 | ADR-013b/c |
 | （后续） | 交付级报告：发现三分区、对症修复库、授权/成本/覆盖三段、证据溯源、脱敏导出、跨任务汇总 | ADR-014 |
+| （后续） | 单团队生产化 P0：按任务独立 scope、重启一致性与轮次续跑、全栈容器化守护、DB 备份恢复 | ADR-015/015b/c/d |
 
 代码注释中已不再使用 Phase 编号，统一引用 ADR 编号（稳定的工程锚点）。
 
@@ -289,6 +290,60 @@
 
 ---
 
+## ADR-015 · 按任务独立 scope：数据面身份即授权边界
+
+**状态**：已采纳（2026-11-23 实施，单团队生产化 P0-1）
+
+**背景**：egress 旧实现把全部运行中任务的 scope 取并集做放行判断——任务 A 的凭据可访问任务 B 的目标（并发互扩），留痕归属靠 host 启发式反查。planner 派单预检用 `strings.Contains(sc, t)` 反向包含，`evil-mr-range.com` 能混过 `mr-range` scope。
+
+**决策**：
+- **数据面凭据 = `taskID:internalToken`**。egress 放行只查该任务自己的 scope entries。三协议身份通道：HTTP/CONNECT 用 `Proxy-Authorization: Basic`（curl/wget/requests 从带凭据 `*_PROXY` URL 自动生成）；SOCKS5 用 RFC1929 user/pass（no-auth 一律拒）；SOCKS4a 用 USERID 携带凭据。转发前剥 `Proxy-Authorization` 防凭据外泄到目标。
+- **双向 scope 匹配**：域名 scope × IP 形态请求（proxychains/nmap 本地解析后出网）——正向 MatchHost + 反向 scope 域名解析缓存（60s TTL）。
+- **planner 预检统一**：`targetInScope` 收敛到 `core/scope.MatchHost`，与 egress 同一判定核心。
+- runner 注入六份大小写 `*_PROXY` 全带凭据 + `MRRIGHT_PROXY_USER/PASS`（proxychains 认证配置）。
+
+**验证**：双任务并发矩阵（A→A 200 / A→B 403 / 伪造 407 / SOCKS5 同语义 / SOCKS4a 0x5A/0x5B / proxychains 域名+IP 双形态）；留痕精确归属；8 个新单测。commit b48c797。
+
+**代价与边界**：internalToken 仍是全局共享秘密（单团队信任模型）；凭据出现在沙箱 env 与 proxy URL 中——沙箱本就属该任务，边界成立；多租户时需换 per-task 随机 token。
+
+## ADR-015b · 重启一致性：孤儿恢复 + 轮次水位续跑
+
+**状态**：已采纳（2026-11-23 实施，P0-2）
+
+**背景**：server 重启后 running 任务变孤儿（planner goroutine 消失但 DB 仍 running）、pending 审批永久挂起、claimed 意图无人认领；续跑从 round 1 重烧预算。
+
+**决策**：`recoverOnStartup()`（New 时执行）——孤儿 running→stopped（result 标注可续跑，fail-safe 不静默烧预算）；pending 审批→expired（decided_by='restart-recovery'）；pending/claimed/running 意图→failed；后台清 mrr-* 孤儿沙箱。续跑走 `resumeRound` = intents 表 max(round)+1 水位，control start 从水位续跑，预算语义=任务累计轮次。
+
+**验证**：构造现场→kill→重启，三项落库正确；续跑日志 "planner resumed at round 2 (watermark from intents)"。commit 49cc7fd。容器形态复验同样通过（ecc407a 后）。
+
+## ADR-015c · 全栈容器化：compose 守护 + 健康检查
+
+**状态**：已采纳（2026-11-23 实施，P0-3）
+
+**背景**：控制面此前宿主 nohup 运行——无进程守护、macOS 新编译二进制遭 SIGKILL 需 codesign、重启恢复逻辑缺常驻载体；用户暂无 Linux 机器，OrbStack 全容器化是过渡期生产形态且可原样平移。
+
+**决策**：
+- **server 入 compose**：多阶段镜像（golang→debian-slim + docker CLI 静态二进制），非 root(uid 1000) + `group_add` 宿主 socket GID；web/ 内嵌、data 卷持久化 jwt.key/.internal_token；`restart: unless-stopped` + `/api/version` healthcheck。pg/range/egress 同步补 restart policy。
+- **网络**：新增 control-net（internal：server+egress+pg）；egress 中继上游改指 `server:8790`；server 双挂 egress-net 供 LLM API 出网（控制面与宿主运行时权限等价，隔离边界只约束 runner 沙箱）；pg 仅 internal 无公网。
+- **环境代理中和**：`~/.docker/config.json` proxies 注入的 127.0.0.1:7890 在容器内不可达——core/llm Provider 改直连（`Proxy: nil`，与 runner/egress 同一原则）；compose 注 NO_PROXY 覆盖本机探测。
+- `.dockerignore` 排除密钥/产物/日志进镜像层；dev.sh up 全容器化。
+
+**验证**：崩溃自动拉起（RestartCount 递增；`docker kill` 属管理员停止不触发 restart 是 Docker 语义）；重启恢复三项落库；容器内 docker.sock 调度沙箱；E2E 任务 done（2 findings、27 traffic 全经 egress 留痕）；全栈 healthy。commit ecc407a。
+
+**代价与边界**：docker.sock 挂载 = 宿主 root 等价权限（控制面既定信任边界，ADR-001）；OrbStack 地址池有限（本次清理 7 个空网络才建出 control-net）；`docker compose up -d` 不重建已存在容器——镜像热更新必须 `--force-recreate`。
+
+## ADR-015d · DB 定时备份 + 恢复演练
+
+**状态**：已采纳（2026-11-23 实施，P0-4）
+
+**决策**：backup 服务（postgres:16-alpine，与主库同版本工具链）每日 `pg_dump -Fc`（可并行/选择性恢复）→ `.tmp` 原子落盘 → `pg_restore --list` TOC 自检 → 保留 14 份裁剪；间隔/份数 env 可覆盖。`restore.sh` 恢复到独立目标库（`--clean --if-exists` 幂等，自动建库 + 五表计数核对），生产恢复务必先用演练库验证。
+
+**验证**：恢复库 tasks/findings/traffic/intents/approvals 计数与源库完全一致（48/735/218142/523/1354）；KEEP=1 裁剪通过。commit 5b16ea1。
+
+**代价与边界**：备份落宿主 `backups/` 目录（与 DB 同机——磁盘级灾难不保；异地备份属 P2）；pg_dump 是在线一致性快照，不冻结写入。
+
+---
+
 ## Phase 0/1/2 已知偏差与技术债（后续偿还）
 
 > 说明：Phase 1 聚焦**检出率工程**，Phase 2 聚焦**预算深度+双层证据校验+评测体系**（ADR-009/010）。下表中多租户 / NATS / 完整双图 / RLS 强制等属**平台化基建**，尚未开工——它们不影响单租户下的检出正确性，是规模化前的债务。
@@ -296,9 +351,9 @@
 | 项 | 现状 | 目标 | 偿还阶段 |
 |---|---|---|---|
 | 沙箱网络隔离 | ★拓扑级强制已落地：runner-net/range-net internal + egress 唯一出口 + fail-closed scope 白名单（ADR-012） | iptables 透明劫持（免依赖工具代理配置） | Phase 4 |
-| scope 隔离粒度 | 运行中任务 scope 并集（单任务并发假设） | 按任务独立白名单下发（多任务并发安全） | 平台化 |
+| scope 隔离粒度 | ★按任务独立下发已落地：数据面凭据=taskID:token，三协议身份通道 + 双向匹配（ADR-015） | per-task 随机 token（多租户） | 平台化 |
 | 证据校验 | ★双层已落地：runner 自检（ADR-008）+ 控制面流量佐证（ADR-009） | server 端沙箱快照重放 evidence 命令（终极形态） | Phase 4 |
-| 审批 | 长轮询 180s + 任务级审批记忆 + ★粒度可配置 settings（ADR-008/Phase 2-C） | 持久化队列 + 通知联动 | Phase 4 |
+| 审批 | 长轮询 180s + 任务级审批记忆 + ★粒度可配置 settings（ADR-008/Phase 2-C）+ ★重启一致性恢复与轮次水位续跑（ADR-015b） | 通知联动 | Phase 4 |
 | 端点枚举 | ★已落地：enum-endpoints 字典交叉 + POST 补扫 + 带凭据枚举（ADR-011），V3/V5 收复 | 字典演进 + 限速/退避 + MCP 扫描器生态 | Phase 4+ |
 | 评测体系 | ★Evals 框架 + --gate 门禁 + CI 静态检查（Phase 3） | 多次运行取分布 + CI 集成 Evals(专用 runner) | Phase 4 |
 | RLS 强制 | 策略已建，owner 连接绕过 | 非 owner 角色 + FORCE | 平台化 |
