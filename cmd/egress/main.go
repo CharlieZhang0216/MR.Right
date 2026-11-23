@@ -111,6 +111,17 @@ func main() {
 		ResponseHeaderTimeout: 60 * time.Second,
 		MaxIdleConns:          64,
 	}
+	// ★ 回归修复⑤(可复用, 非靶机特化): 正向代理必须透传目标的原始响应,
+	// 绝不替沙箱内工具跟随重定向。Go http.Client 零值 CheckRedirect=nil 会
+	// 自动跟随 3xx —— 登录成功返回 "302 + Set-Cookie: session_token=...; Secure"
+	// 时, 代理跟到 Location 后把最终 200(landing)回给 worker, Set-Cookie 在
+	// 跟随中丢失 → worker 永远拿不到会话, 误判"登录失败/无 session", 且 traffic
+	// 只记最终 200、302 与 Cookie 全失明(acme-portal 回归实测: 靶机 sessions 表已有
+	// 8 条成功会话, worker 视角却全程 no-session; 全库 23 万条流量零 3xx)。
+	// 重定向语义交给 curl/python 等客户端自己处理, 代理只忠实转发第一跳。
+	p.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	// 上报 server 的 client 同样直连(host.docker.internal 经 egress-net 不走代理)。
 	p.reportClient = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 
