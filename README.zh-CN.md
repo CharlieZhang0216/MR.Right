@@ -44,7 +44,7 @@ LLM 多 agent 驱动：对**授权目标**自主完成规划 → 沙箱执行 �
 浏览器控制台(零构建 SPA · 中英切换 · 明暗主题)
         │ REST + SSE + JWT
         ▼ :8790
-┌─ 控制面 server (Go 单二进制 · 受信区) ─────────────┐
+┌─ 控制面 server (Go 二进制容器 · 受信区) ───────────┐
 │  planner(覆盖度驱动) · guard(审批门) · 双图 ·       │
 │  LLM 代理(密钥不出控制面)                          │
 └──────────┬─────────────────────┬─────────────────┘
@@ -86,8 +86,8 @@ LLM 多 agent 驱动：对**授权目标**自主完成规划 → 沙箱执行 �
 ### 前置依赖
 
 - Docker（OrbStack / Docker Desktop / Engine）+ compose v2
-- Go 1.26+
 - 任一 OpenAI 兼容的 LLM API Key
+- Go 1.26+ 仅开发/跑单测需要（整套系统在容器内构建，宿主无需 Go 工具链）
 
 ### 启动
 
@@ -97,14 +97,26 @@ cd Mr.Right
 ./dev.sh up
 ```
 
+构建全部镜像（控制面 + 沙箱 + 靶场）并**全栈容器化启动**——控制面、PostgreSQL、
+演示靶场、egress 代理、每日 DB 备份 sidecar 全部跑在容器里。所有服务带
+`restart: unless-stopped` 守护与健康检查；控制面重启后自动恢复孤儿任务/审批，
+并从轮次水位续跑扫描（ADR-015b/c/d）。
+
 | 服务 | 地址 |
 |---|---|
 | 控制台 | http://localhost:8790（默认仅绑定本机回环） |
+| 控制面 | 容器 `mrright-server`（健康检查 + 崩溃自动拉起） |
 | PostgreSQL | 127.0.0.1:5434（开发默认凭据，可用 `MRRIGHT_PG_PASSWORD` 覆盖） |
 | egress 代理 | 容器 `mr-egress`（仅 internal 网络） |
+| DB 备份 | 容器 `mrright-backup` → `./backups/`（每日 pg_dump，保留 14 份） |
+
+日志：`docker logs mrright-server`（或 `./dev.sh logs`）、`docker logs mr-egress`。
 
 控制面持有 LLM key 与 JWT 签名密钥，默认只绑 `127.0.0.1`。需要远程访问时设置
 `MRRIGHT_LISTEN_ADDR` 并自行前置 TLS 与认证——见 [SECURITY.md](SECURITY.md)。
+
+**恢复演练**：`docker exec mrright-backup sh /restore.sh <备份文件> <目标库>`
+恢复到独立数据库并打印行数核对——切勿未经演练直接覆盖生产库。
 
 ### 首次使用
 
@@ -203,7 +215,7 @@ docs/           ADR/品牌资产/合规政策
 ## 文档
 
 - [架构与核心逻辑讲解](docs/ARCHITECTURE-EXPLAINED.html)（图解版：双层 Agent 循环、覆盖驱动规划、命令闸门、fail-closed 出网、反幻觉双层校验，适合给别人讲解）
-- [架构决策记录 ADR](docs/adr/README.md)（ADR-001…012）
+- [架构决策记录 ADR](docs/adr/README.md)（ADR-001…015d）
 - [负责任使用政策](docs/RESPONSIBLE-USE.md) · [使用条款](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [品牌规范](docs/brand/BRAND.html)
 

@@ -28,16 +28,24 @@ but anything touching the security invariants gets extra scrutiny.
 ./dev.sh build         # rebuild only
 ```
 
-Requirements: Go 1.26+, Docker + compose v2, an OpenAI-compatible LLM key.
+Requirements: Docker + compose v2 and an OpenAI-compatible LLM key to run the
+stack (everything builds and runs in containers); Go 1.26+ additionally for
+unit tests and local development.
 
 Useful environment variables:
 
 | Var | Purpose |
 |---|---|
 | `MRRIGHT_PG_PASSWORD` | Postgres password (dev default `mrright-dev`) |
+| `MRRIGHT_LISTEN_ADDR` | console bind address (default `127.0.0.1:8790`) |
+| `MRRIGHT_BACKUP_INTERVAL` / `MRRIGHT_BACKUP_KEEP` | DB backup cadence (seconds, default 86400) / retention (default 14) |
 | `GOPROXY` | Go module proxy |
 | `MRR_BUILD_PROXY` | HTTP proxy passed to `docker build` (if your Docker setup injects a host proxy that containers can't reach) |
 | `MRRIGHT_PASS` | admin password for `scripts/eval.py` / `scripts/test_ui.py` |
+
+After changing Go code, rebuild the affected image and recreate the container
+(`docker compose -f deploy/compose/docker-compose.yml up -d --force-recreate
+server` / `egress`) — a plain `restart` keeps the old image layers.
 
 ## Before Opening a PR
 

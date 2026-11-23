@@ -67,7 +67,7 @@ when they hold reproducible proof.
 └──────────────────────────┬───────────────────────────────────┘
                            │ :8790
 ┌──────────────────────────▼───────────────────────────────────┐
-│  CONTROL PLANE  (Go single binary · trusted zone)            │
+│  CONTROL PLANE  (Go binary in container · trusted zone)      │
 │  ┌──────────┐ ┌────────────┐ ┌────────────┐ ┌────────────┐   │
 │  │ planner  │ │ guard      │ │ knowledge  │ │ LLM proxy  │   │
 │  │ coverage-│ │ approval   │ │ graph      │ │ (key never │   │
@@ -131,8 +131,9 @@ Design invariants (see [ADRs](docs/adr/README.md)):
 ### Prerequisites
 
 - Docker (OrbStack / Docker Desktop / Engine) with compose v2
-- Go 1.26+
 - An OpenAI-compatible LLM API key (any provider)
+- Go 1.26+ only if you develop / run unit tests (the stack itself builds in
+  containers — no host toolchain needed)
 
 ### Run
 
@@ -142,18 +143,30 @@ cd Mr.Right
 ./dev.sh up
 ```
 
-This builds the sandbox + range images, starts PostgreSQL / range / egress
-proxy in containers, and runs the control plane on the host.
+This builds all images (control plane + sandbox + range) and starts the
+**entire stack in containers** — control plane, PostgreSQL, demo range,
+egress proxy, and a daily DB backup sidecar. Every service runs with
+`restart: unless-stopped` and health checks; the control plane recovers
+orphaned tasks/approvals on restart and resumes scans from the round
+watermark (ADR-015b/c/d).
 
 | Service | Where |
 |---|---|
 | Console | http://localhost:8790 (loopback-only by default) |
+| Control plane | container `mrright-server` (health-checked, auto-restart) |
 | PostgreSQL | 127.0.0.1:5434 (dev default creds; override `MRRIGHT_PG_PASSWORD`) |
 | egress proxy | container `mr-egress`, internal network only |
+| DB backups | container `mrright-backup` → `./backups/` (daily `pg_dump`, 14 kept) |
+
+Logs: `docker logs mrright-server` (or `./dev.sh logs`), `docker logs mr-egress`.
 
 The control plane holds your LLM key and JWT signing key, so it binds to
 `127.0.0.1` by default. For remote access set `MRRIGHT_LISTEN_ADDR` and put
 TLS + authentication in front of it — see [SECURITY.md](SECURITY.md).
+
+**Restore drill:** `docker exec mrright-backup sh /restore.sh <backup-file>
+<target-db>` restores into a separate database and prints row counts for
+verification — never restore over the live DB without a drill first.
 
 ### First run
 
@@ -283,7 +296,7 @@ obligations and red lines.
 ## Documentation
 
 - [Architecture Explained](docs/ARCHITECTURE-EXPLAINED.html) — illustrated walkthrough of the core logic (dual-agent loop, coverage-driven planning, guard gates, fail-closed egress, anti-hallucination verification). Chinese.
-- [Architecture Decision Records](docs/adr/README.md) — ADR-001…012
+- [Architecture Decision Records](docs/adr/README.md) — ADR-001…015d
 - [Responsible Use Policy](docs/RESPONSIBLE-USE.md) · [Terms of Use](docs/EULA.md) · [SECURITY.md](SECURITY.md)
 - [Brand guidelines](docs/brand/BRAND.html)
 

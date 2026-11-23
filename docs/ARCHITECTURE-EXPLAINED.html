@@ -132,7 +132,7 @@
 
   <!-- trust zone: control plane -->
   <rect x="20" y="20" width="960" height="200" rx="14" fill="#edf2ff" stroke="#3b5bdb" stroke-width="1.5"/>
-  <text x="40" y="48" font-size="15" font-weight="700" fill="#3b5bdb">信任域 A · 控制面（宿主机 Go 单二进制 :8790，默认仅绑 127.0.0.1）</text>
+  <text x="40" y="48" font-size="15" font-weight="700" fill="#3b5bdb">信任域 A · 控制面（Go 二进制容器 :8790，默认仅绑 127.0.0.1）</text>
   <text x="40" y="68" font-size="12" fill="#5b6577">持有全部核心机密：LLM API key、JWT 签名密钥、DB 连接 —— 但永不执行任何攻击命令</text>
 
   <rect x="40" y="84" width="150" height="60" rx="9" fill="#ffffff" stroke="#3b5bdb"/>
@@ -185,7 +185,7 @@
 
   <rect x="775" y="334" width="185" height="44" rx="9" fill="#ffffff" stroke="#0c8599"/>
   <text x="867" y="353" font-size="12.5" font-weight="600" fill="#1a2233" text-anchor="middle">控制面中继 :8792</text>
-  <text x="867" y="370" font-size="11" fill="#5b6577" text-anchor="middle">固定转发宿主 :8790</text>
+  <text x="867" y="370" font-size="11" fill="#5b6577" text-anchor="middle">固定转发 server 容器 :8790</text>
 
   <rect x="560" y="390" width="400" height="44" rx="9" fill="#ffffff" stroke="#0c8599" stroke-dasharray="5 3"/>
   <text x="760" y="409" font-size="12" fill="#1a2233" text-anchor="middle">fail-closed scope 白名单 · DNS pinning · 厂商黑名单</text>
@@ -225,7 +225,7 @@
 <p>三个信任域的设计立场（对应 <code>docs/adr/</code> ADR-001 / 004 / 012）：</p>
 <table>
   <tr><th>信任域</th><th>持有什么</th><th>不持有什么</th><th>被攻陷的后果</th></tr>
-  <tr><td><span class="pill b">控制面</span>宿主机进程</td><td>LLM key、JWT key、DB、全部策略</td><td>不执行攻击命令</td><td>是防护重点：默认只绑回环、首启自设密码</td></tr>
+  <tr><td><span class="pill b">控制面</span>容器进程</td><td>LLM key、JWT key、DB、全部策略</td><td>不执行攻击命令</td><td>是防护重点：默认只绑回环、首启自设密码</td></tr>
   <tr><td><span class="pill a">执行面</span>一次性沙箱</td><td>一个内部 token（只能调内部 API）</td><td>无 DB、无 LLM key、无外网路由</td><td>零机密可泄；出网仍被 egress ACL 锁死</td></tr>
   <tr><td><span class="pill t">egress</span>唯一出口</td><td>scope 缓存 + 规则缓存</td><td>不做决策，只执行策略</td><td>server 不可达且无缓存 → <b>拒绝一切</b>（fail-closed）</td></tr>
 </table>
@@ -543,7 +543,7 @@ Docker internal 网络 = 没有对外路由。沙箱里就算执行
   curl --noproxy '*' http://target        ← 链路层直接失败
   nmap 直接 SYN                            ← 没有路由可达
 唯一活路：HTTP_PROXY → egress:8791 / SOCKS5 → egress:1080</code></pre>
-<p>连访问控制面 API 都要走 egress 的 <code>:8792</code> 固定中继（internal 网到不了宿主机）——沙箱与世界的<b>每一个字节</b>都经过同一个可审计咽喉。</p>
+<p>连访问控制面 API 都要走 egress 的 <code>:8792</code> 固定中继（internal 网到不了控制网）——沙箱与世界的<b>每一个字节</b>都经过同一个可审计咽喉。</p>
 
 <h3>7.2 代理层：fail-closed 判定流水线</h3>
 <div class="fig">
@@ -574,7 +574,7 @@ Docker internal 网络 = 没有对外路由。沙箱里就算执行
 
   <rect x="520" y="150" width="200" height="90" rx="10" fill="#ffffff" stroke="#0c8599" stroke-width="1.5"/>
   <text x="620" y="176" font-size="13" font-weight="600" fill="#1a2233" text-anchor="middle">② scope 白名单</text>
-  <text x="620" y="196" font-size="11.5" fill="#5b6577" text-anchor="middle">运行中任务 scope 并集</text>
+  <text x="620" y="196" font-size="11.5" fill="#5b6577" text-anchor="middle">凭据所属任务的 scope（ADR-015）</text>
   <text x="620" y="213" font-size="11.5" fill="#5b6577" text-anchor="middle">域名 / IP / IP:port / CIDR</text>
   <text x="620" y="230" font-size="11" fill="#c92a2a" text-anchor="middle">未命中 → DENY（fail-closed）</text>
 

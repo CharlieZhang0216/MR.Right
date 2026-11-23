@@ -20,7 +20,7 @@ Please include:
 - Affected component: control plane (`server/`), sandbox runner (`cmd/runner/`),
   egress proxy (`cmd/egress/`), console (`web/`), or packaging (`sandbox/`, `deploy/`)
 - Impact assessment (what an attacker gains: escape? data? bypass of approval/egress?)
-- Anything else that helps us triage (logs from `logs/server.log`, `docker logs mr-egress`)
+- Anything else that helps us triage (logs from `docker logs mrright-server`, `docker logs mr-egress`)
 
 ## Response Timeline
 
@@ -70,7 +70,10 @@ track `main` or pin to a recent commit.
 - Never expose :8790 to untrusted networks without TLS termination and
   additional authentication in front of it.
 - Keep the Docker daemon accessible only to trusted users — the control plane
-  uses the Docker API, so docker.sock access ≈ root.
+  container mounts docker.sock to schedule sandboxes, so docker.sock access ≈
+  root. This is the same trust boundary as running the control plane on the
+  host; the sandbox isolation guarantees apply to runner containers, not to
+  the control plane itself.
 - Rotate `data/.internal_token` if you suspect compromise; runners and egress
   pick it up on restart.
 - Run behind a reverse proxy that enforces HTTPS; the console stores the JWT in
