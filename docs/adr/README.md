@@ -367,6 +367,8 @@
 
 **回归暴露的平台级修复（d0115e7，可复用非靶机特化）**：三组回归（mr-range 6/6 PASS；demo-wealth 36/36 格全测/12 模块全触达/0 gap，检出 redeem 双花 critical；acme-portal A/B）暴露四个平台缺陷并修复：① 资产回喂窗口取最旧 40 条，会话/凭据/模型类接力资产被挤出（acme-portal r14 的 session_token 排第 65 位永远喂不进后续轮 → 每轮重登撞限流、误报"session 签发损坏"）→ credential/state/model-* 按类别限额取最新 + 通用池取最新 30 + 去重；② execBash 超时只杀 bash 父进程，sleep/python 子进程泄漏成孤儿 → Setpgid + kill(-pgid) 全组查杀 + 通用 EXECUTION DISCIPLINE（禁 sleep>100s、429 停重试、复用已知会话、Secure-cookie-over-HTTP 手动带 Cookie）；③ CONNECT 隧道内明文 HTTP 零留痕（python set_tunnel 形态，真实业务请求不可佐证）→ egress 隧道嗅探逐请求解析 method/path/status/body 上报（TLS 仍元数据）；④ deep 方法论补状态机复活链（failed+retryToken→revive→credit）与跨账号 reset 接管链（demo-wealth 基线检出、新范式触达未成链）。
 
+**第⑤项根因修复（c8bc900）+ 登录判定强化（5c6001d）**：四项修复后 acme-portal worker 仍"登录失败"，深挖发现真正根因在 egress 正向代理——Go `http.Client` 零值 `CheckRedirect=nil` 自动跟随 3xx：登录成功的 `302 + Set-Cookie: session_token=…; Secure` 被代理跟到 Location，worker 只拿到最终 `200 landing`，Set-Cookie 在跟随中丢失。铁证：靶机 sessions 表已有 8 条成功会话而 worker 全程 no-session；全库 23 万条流量零 3xx。最小复现：同一登录请求，默认 client 得 200/无 cookie，禁跟随 client 得 302/完整 Set-Cookie。修复 `CheckRedirect=ErrUseLastResponse`（代理只转发第一跳，重定向语义交还 curl/python），可复用零靶机特化（OAuth/SSO/表单登录全受益）。5c6001d 同步把 EXECUTION DISCIPLINE 的登录判定改为"以原始 Set-Cookie 头为准、给出可复制捕获脚本、成功会话必须记 state 资产"。**最终 A/B（run-G，acme-portal 重置+goal 带凭据，与基线 run-N 同条件）**：r2 即登录成功（302 首次入库），会话资产跨 16 分钟 337 次命令复用；42/42 格全 tested、14 模块全触达、derived=20；55 findings（19 high：订单审批两步流绕过、跨用户 IDOR、XFF 伪造绕过登录/GraphQL 限流、跨 owner 附件写/删、ticket 状态+优先级篡改）；traffic 3108 条含 63 条 302（基线全程 0）；零 sleep>100s、零超时孤儿。修复③另以 python set_tunnel 经生产 egress 定向验证：隧道内 GET 200/401 含 query 逐条留痕。
+
 **代价与边界**：建模轮计入总预算（派生公式补偿）；模型质量依赖 LLM 建模能力，闸门只保结构完整不保语义穷尽；模块触达判定是粗粒度（前缀/名称命中），格内深度仍靠维度口径与证据校验；账号矩阵的 missing 角色需用户补凭据才能解锁（平台不猜不撞）。
 
 ---
