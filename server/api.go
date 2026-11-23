@@ -173,7 +173,8 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Action {
 	case "start":
-		s.startPlanner(id)
+		// 已有意图 = 续跑(stop→start / failed 重启), 轮次从水位续接(ADR-015b)
+		s.startPlannerFrom(id, s.resumeRound(r.Context(), id))
 		writeJSON(w, 200, map[string]any{"ok": true})
 	case "stop":
 		s.stopPlanner(id)

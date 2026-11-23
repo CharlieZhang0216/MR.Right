@@ -79,7 +79,67 @@ func New(cfg Config) (*Server, error) {
 		sseHub:    NewSSEHub(),
 	}
 	go s.sseHub.run()
+	s.recoverOnStartup()
 	return s, nil
+}
+
+// recoverOnStartup: 进程重启一致性(ADR-015b)。此前重启后:
+//   - status='running' 的任务变僵尸(planner 没了), 但 scope 仍被 egress 下发;
+//   - 长轮询中的 pending 审批永远停在 pending(无人置 expired);
+//   - claimed/running 意图悬挂, 佐证/覆盖判定失真。
+//
+// 恢复策略(fail-safe, 不静默续跑):
+//  1. 孤儿 running 任务 → stopped + result 标注"进程重启中断, 可 start 续跑"。
+//     不自动续跑: 重启可能因配置变更/故障, 静默烧 LLM 预算不可接受;
+//     用户 start 时从 intents 水位续接(resumeRound), 预算不重计。
+//  2. 悬挂 pending 审批 → expired(decided_by='restart-recovery')。
+//  3. claimed/running 意图 → failed(备注 restart), 不计覆盖。
+//  4. 清理孤儿 mrr-* 沙箱容器(进程死了容器可能还在跑)。
+func (s *Server) recoverOnStartup() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. 孤儿 running 任务
+	rows, err := s.pool.Query(ctx, `SELECT id FROM tasks WHERE status='running'`)
+	if err != nil {
+		log.Printf("[recover] query running tasks: %v", err)
+		return
+	}
+	var orphans []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			orphans = append(orphans, id)
+		}
+	}
+	rows.Close()
+	for _, id := range orphans {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE tasks SET status='stopped',
+			  result='interrupted by server restart; press start to resume from round watermark',
+			  updated_at=now() WHERE id=$1 AND status='running'`, id)
+		s.logActivity(ctx, id, "", "system", map[string]any{
+			"msg": "task marked stopped by restart recovery (start to resume)",
+		})
+	}
+
+	// 2. 悬挂 pending 审批
+	tag, _ := s.pool.Exec(ctx, `
+		UPDATE approvals SET status='expired', decided_by='restart-recovery', decided_at=now()
+		WHERE status='pending'`)
+
+	// 3. 悬挂意图
+	tag2, _ := s.pool.Exec(ctx, `
+		UPDATE intents SET status='failed', updated_at=now()
+		WHERE status IN ('pending','claimed','running')`)
+
+	if len(orphans) > 0 || tag.RowsAffected() > 0 || tag2.RowsAffected() > 0 {
+		log.Printf("[recover] startup recovery: %d orphan tasks stopped, %d pending approvals expired, %d intents failed",
+			len(orphans), tag.RowsAffected(), tag2.RowsAffected())
+	}
+
+	// 4. 孤儿沙箱容器(尽力而为, docker 不可用则跳过)
+	go cleanupOrphanSandboxes()
 }
 
 func (s *Server) Close() {

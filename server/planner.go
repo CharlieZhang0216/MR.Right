@@ -28,6 +28,13 @@ type budget struct {
 }
 
 func (s *Server) startPlanner(taskID string) {
+	s.startPlannerFrom(taskID, 0)
+}
+
+// startPlannerFrom: startRound>0 表示续跑(重启恢复/stop 后 start),
+// 轮次水位从 intents 表 max(round)+1 续接, 预算语义=任务累计轮次而非
+// 本次进程运行轮次(ADR-015b)。startRound=0 为全新任务从 1 开始。
+func (s *Server) startPlannerFrom(taskID string, startRound int) {
 	s.mu.Lock()
 	if _, ok := s.planners[taskID]; ok {
 		s.mu.Unlock()
@@ -38,8 +45,19 @@ func (s *Server) startPlanner(taskID string) {
 	s.mu.Unlock()
 
 	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='running', updated_at=now() WHERE id=$1`, taskID)
-	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "planner started"})
-	go s.plannerLoop(ctx, taskID)
+	msg := "planner started"
+	if startRound > 1 {
+		msg = fmt.Sprintf("planner resumed at round %d (watermark from intents)", startRound)
+	}
+	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": msg})
+	go s.plannerLoop(ctx, taskID, startRound)
+}
+
+// resumeRound: 从 intents 水位计算续跑起点。无任何意图 → 1(全新)。
+func (s *Server) resumeRound(ctx context.Context, taskID string) int {
+	var maxRound int
+	_ = s.pool.QueryRow(ctx, `SELECT coalesce(max(round),0) FROM intents WHERE task_id=$1`, taskID).Scan(&maxRound)
+	return maxRound + 1
 }
 
 func (s *Server) stopPlanner(taskID string) {
@@ -72,7 +90,7 @@ func (s *Server) finishTask(taskID, status, result string) {
 	s.mu.Unlock()
 }
 
-func (s *Server) plannerLoop(ctx context.Context, taskID string) {
+func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[planner %s] panic: %v", taskID, r)
@@ -99,7 +117,12 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string) {
 	}
 	maxAllowed := b.MaxRounds + extend
 
-	for round := 1; round <= maxAllowed; round++ {
+	// ★ ADR-015b 轮次水位: 续跑(重启恢复/stop→start)从 intents 水位续接,
+	// 不再从 1 重计 —— 否则重启一次预算就翻倍, 且 situation 轮次语境失真。
+	if startRound < 1 {
+		startRound = 1
+	}
+	for round := startRound; round <= maxAllowed; round++ {
 		select {
 		case <-ctx.Done():
 			return

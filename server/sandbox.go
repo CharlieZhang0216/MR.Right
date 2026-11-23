@@ -141,6 +141,23 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 	return nil
 }
 
+// cleanupOrphanSandboxes: 进程重启后清理遗留 mrr-* 容器(ADR-015b)。
+// 正常路径容器随 runSandbox 的 cmd.Run 结束而 --rm; 进程被 kill 时容器
+// 可能还在跑 —— 它们的凭据对应任务已被 recoverOnStartup 置 stopped,
+// egress 会拒绝其流量, 但容器本身仍烧资源, 这里统一回收。
+func cleanupOrphanSandboxes() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-q", "--filter", "name=mrr-").Output()
+	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
+		return
+	}
+	ids := strings.Fields(string(out))
+	args := append([]string{"rm", "-f"}, ids...)
+	_ = exec.CommandContext(ctx, "docker", args...).Run()
+	log.Printf("[recover] cleaned %d orphan sandbox containers", len(ids))
+}
+
 func (s *Server) stopSandbox(taskID string) {
 	s.mu.Lock()
 	name, ok := s.sandboxes[taskID]
