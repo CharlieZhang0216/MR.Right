@@ -68,6 +68,29 @@ services:
       retries: 5
       start_period: 10s
 
+  backup:
+    image: postgres:16-alpine   # 与主库同版本: pg_dump/pg_restore 版本一致
+    container_name: mrright-backup
+    restart: unless-stopped
+    entrypoint: ["sh", "/backup.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: mrright
+      PGPASSWORD: ${MRRIGHT_PG_PASSWORD:-mrright-dev}
+      PGDB: mrright
+      BACKUP_INTERVAL: "${MRRIGHT_BACKUP_INTERVAL:-86400}"   # 每日; 0=只跑一次
+      BACKUP_KEEP: "${MRRIGHT_BACKUP_KEEP:-14}"              # 保留 14 份
+    volumes:
+      - ../backup/backup.sh:/backup.sh:ro
+      - ../backup/restore.sh:/restore.sh:ro
+      - ../../backups:/backups
+    networks:
+      - mrright-control-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   range:
     image: mrright-range:latest   # 由 dev.sh 预构建
     container_name: mr-range
