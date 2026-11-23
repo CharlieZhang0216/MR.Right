@@ -99,6 +99,12 @@ func compileTestPlan(m *appModel, b budget) *testPlan {
 	if p.DerivedRounds < b.MaxRounds {
 		p.DerivedRounds = b.MaxRounds // 只抬高不压低
 	}
+	// ★ 过度约束防护: 派生抬升幅度封顶 2× 用户显式预算 —— 小靶机/小预算
+	// 任务不被大模型拖进长尾烧钱(mr-range 4 轮预算曾被 6 模块模型抬到 20)。
+	// 大目标需要更深时由用户显式给预算, 或走 extend 机制。
+	if ceil := b.MaxRounds * 2; p.DerivedRounds > ceil {
+		p.DerivedRounds = ceil
+	}
 	if p.DerivedRounds > 40 {
 		p.DerivedRounds = 40 // 防模型爆炸(异常大模型)烧穿预算
 	}
