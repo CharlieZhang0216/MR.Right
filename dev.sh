@@ -1,9 +1,11 @@
 #!/bin/bash
-# Mr.Right 开发启动脚本。
-# 顺序: 基础设施(pg+靶场+egress) → 构建沙箱镜像 → 控制面 server(宿主机)。
+# Mr.Right 开发启动脚本(全栈容器化, ADR-015c)。
+# 构建全部镜像 → compose 启动控制面 + pg + egress + 备份(全容器, restart 守护)。
+# 演示靶场 mr-range 为可选(profile=demo): 核心引擎零依赖, 评测/演示才需要。
 #
 # 用法:
-#   ./dev.sh up              # 构建并启动(内置 mr-range 靶场)
+#   ./dev.sh up              # 构建并启动核心栈(不含靶场)
+#   ./dev.sh up --demo       # 连同演示靶场 mr-range 一起启动
 #   ./dev.sh down | build | logs
 #
 # 环境变量(均可选):
@@ -31,6 +33,10 @@ fi
 export COMPOSE_HTTP_TIMEOUT=120
 
 COMPOSE="docker compose -f deploy/compose/docker-compose.yml"
+# --demo: 把可选靶场(profile=demo)纳入本次 compose 操作
+DEMO=0
+for a in "$@"; do [ "$a" = "--demo" ] && DEMO=1; done
+[ "$DEMO" = "1" ] && COMPOSE="$COMPOSE --profile demo"
 BIN=./bin
 mkdir -p $BIN data logs
 
@@ -67,8 +73,12 @@ build_images() {
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   echo "==> [1/3] 构建沙箱镜像 mrright-runner(含 runner + egress)..."
   docker build "${BUILD_ARGS[@]}" -t mrright-runner:latest -f sandbox/Dockerfile .
-  echo "==> [2/3] 构建靶场镜像 mrright-range..."
-  docker build "${BUILD_ARGS[@]}" -t mrright-range:latest -f range/Dockerfile .
+  if [ "$DEMO" = "1" ]; then
+    echo "==> [2/3] 构建靶场镜像 mrright-range(--demo)..."
+    docker build "${BUILD_ARGS[@]}" -t mrright-range:latest -f range/Dockerfile .
+  else
+    echo "==> [2/3] 跳过靶场镜像(可选; 需要时 ./dev.sh up --demo)"
+  fi
   echo "==> [3/3] 构建控制面镜像 mrright-server(ADR-015c 全栈容器化)..."
   docker build "${BUILD_ARGS[@]}" -t mrright-server:latest -f deploy/server.Dockerfile \
     --build-arg MRR_VERSION="$ver" --build-arg MRR_COMMIT="$commit" --build-arg MRR_BUILT_AT="$built" .
@@ -83,7 +93,7 @@ up() {
   # 默认只绑 127.0.0.1: 控制面持有 LLM key 与 JWT 签名密钥, 不应默认暴露到局域网。
   # 需要远程访问时设 MRRIGHT_LISTEN_ADDR (如 0.0.0.0:8790), 并自行加 TLS/前置认证(见 SECURITY.md)。
   export MRRIGHT_LISTEN_ADDR="${MRRIGHT_LISTEN_ADDR:-127.0.0.1:8790}"
-  echo "==> 启动全栈(控制面 + PostgreSQL + 靶场 + egress, 全部容器, restart 守护)..."
+  echo "==> 启动核心栈(控制面 + PostgreSQL + egress + 备份, 全部容器, restart 守护)..."
   $COMPOSE up -d
   # 等控制面 ready(healthcheck: /api/version)
   for i in $(seq 1 30); do
@@ -94,11 +104,16 @@ up() {
   echo "✅ Mr.Right 已启动(全容器化, ADR-015c):"
   echo "   控制台   http://localhost:8790"
   echo "   控制面   容器 mrright-server (restart=unless-stopped + healthcheck + 重启恢复)"
-  echo "   靶场     容器 mr-range (仅 internal 网络可达, 沙箱经 egress 代理访问)"
+  [ "$DEMO" = "1" ] && echo "   靶场     容器 mr-range (仅 internal 网络可达, 沙箱经 egress 代理访问)"
   echo "   egress   容器 mr-egress (runner-net:8791 代理 + :8792 控制面中继→server 容器)"
   echo "   日志     docker logs mrright-server · docker logs mr-egress"
   echo ""
-  echo "下一步: 打开控制台 → 初始化管理员 → 设置 LLM Key → 新建任务(scope=mr-range)"
+  if [ "$DEMO" = "1" ]; then
+    echo "下一步: 打开控制台 → 初始化管理员 → 设置 LLM Key → 新建任务(scope=mr-range)"
+  else
+    echo "下一步: 打开控制台 → 初始化管理员 → 设置 LLM Key → 新建任务(scope=你的授权目标)"
+    echo "        需要演示靶场/跑回归评测: ./dev.sh up --demo"
+  fi
 }
 
 down() {
@@ -107,7 +122,8 @@ down() {
   [ -f logs/server.pid ] && kill $(cat logs/server.pid) 2>/dev/null || true
   # 清理可能残留的沙箱
   docker ps -q --filter "name=mrr-" | xargs -r docker rm -f 2>/dev/null || true
-  docker compose -f deploy/compose/docker-compose.yml down
+  # down 总是带 demo profile: 确保靶场若在运行也一并停掉
+  docker compose -f deploy/compose/docker-compose.yml --profile demo down
   echo "已停止"
 }
 
@@ -116,5 +132,5 @@ case "${1:-up}" in
   down) down ;;
   build) build_images ;;
   logs) docker logs -f mrright-server ;;
-  *) echo "usage: ./dev.sh [up|down|build|logs]"; exit 1 ;;
+  *) echo "usage: ./dev.sh [up|down|build|logs] [--demo]"; exit 1 ;;
 esac

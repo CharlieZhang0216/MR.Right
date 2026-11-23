@@ -98,10 +98,10 @@ when they hold reproducible proof.
 └──────────┬───────────────────────────┘
            │ authorized scope only
 ┌──────────▼────────────────────┐
-│  Targets: demo range (internal│
-│  net) · your authorized       │
-│  external systems (public IP/ │
-│  domain, written-authz gated) │
+│  Targets: your authorized     │
+│  systems (internal net or     │
+│  public IP/domain, written-   │
+│  authz gated) · optional demo │
 └───────────────────────────────┘
 ```
 
@@ -143,12 +143,19 @@ cd Mr.Right
 ./dev.sh up
 ```
 
-This builds all images (control plane + sandbox + range) and starts the
-**entire stack in containers** — control plane, PostgreSQL, demo range,
-egress proxy, and a daily DB backup sidecar. Every service runs with
-`restart: unless-stopped` and health checks; the control plane recovers
-orphaned tasks/approvals on restart and resumes scans from the round
+This builds the images and starts the **core stack in containers** — control
+plane, PostgreSQL, egress proxy, and a daily DB backup sidecar. Every service
+runs with `restart: unless-stopped` and health checks; the control plane
+recovers orphaned tasks/approvals on restart and resumes scans from the round
 watermark (ADR-015b/c/d).
+
+The demo range is **optional** (the engine has zero dependency on it — any
+authorized target works). Start it only when you want the demo or the
+detection-rate regression gate:
+
+```bash
+./dev.sh up --demo     # core stack + mr-range demo target
+```
 
 | Service | Where |
 |---|---|
@@ -175,7 +182,7 @@ verification — never restore over the live DB without a drill first.
    in the control plane; runners call the LLM through an internal proxy and
    never see the key)
 3. **Tasks → New task**:
-   - Scope: `mr-range` (the built-in demo target)
+   - Scope: your authorized target (or `mr-range` if you started with `--demo`)
    - Objective: e.g. *"Find high-severity vulnerabilities in this web app and
      provide reproducible evidence."*
 4. Watch the **live activity stream**: the planner dispatches intents, sandbox
@@ -185,12 +192,13 @@ verification — never restore over the live DB without a drill first.
 6. When the task finishes, **Export report** (HTML → print to PDF, Markdown,
    or JSON)
 
-### Built-in demo range
+### Optional demo range
 
 `range/vulnapp` is a small Go web app with 6 planted vulnerabilities
 (`answer.yaml` is the ground truth): OS command injection, weak credentials +
 DB leak, exposed backup file, path traversal, internal info disclosure,
-reflected XSS. It exists purely for local evaluation.
+reflected XSS. It exists purely for local evaluation and the regression gate;
+it is not part of the default deployment (`./dev.sh up --demo` to enable).
 
 ### Testing real-world targets (authorized)
 
@@ -223,6 +231,7 @@ Detection quality is a regression-testable engineering metric, not a demo
 claim. The harness ships with the repo:
 
 ```bash
+./dev.sh up --demo                    # the eval gate needs the demo range
 export MRRIGHT_PASS=<your-admin-password>
 python3 scripts/eval.py all --gate    # run every range, fail on regression
 python3 scripts/eval.py mr-range      # single range

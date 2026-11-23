@@ -3,6 +3,7 @@ name: CI
 # 静态门禁: 每次 push / PR 编译 + vet 全部 Go 包。
 # ★ Evals 回归(scripts/eval.py --gate)需要 Docker + 靶场容器 + LLM API key,
 #   属有状态/有外部依赖的集成测试, 不在公共 CI runner 上跑 —— 本地或专用 runner 执行:
+#     ./dev.sh up --demo                     # 靶场是可选 profile, 评测前先拉起
 #     python3 scripts/eval.py all --gate     # 退出码非0 = 检出率回归
 on:
   push:

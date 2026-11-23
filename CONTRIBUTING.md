@@ -23,7 +23,8 @@ but anything touching the security invariants gets extra scrutiny.
 ## Development Setup
 
 ```bash
-./dev.sh up            # full stack (built-in mr-range target)
+./dev.sh up            # core stack (control plane + pg + egress + backup)
+./dev.sh up --demo     # + optional mr-range demo target (needed for eval gate)
 ./dev.sh down
 ./dev.sh build         # rebuild only
 ```
