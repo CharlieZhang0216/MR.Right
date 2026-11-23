@@ -60,55 +60,50 @@ INTERNAL_TOKEN=$(cat data/.internal_token)
 export MRRIGHT_INTERNAL_TOKEN="$INTERNAL_TOKEN"
 
 build_images() {
+  # 版本注入: VERSION 文件是单一事实来源, git commit/时间戳构建时固化进二进制
+  local ver commit built
+  ver=$(tr -d '[:space:]' < VERSION)
+  commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+  built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   echo "==> [1/3] 构建沙箱镜像 mrright-runner(含 runner + egress)..."
   docker build "${BUILD_ARGS[@]}" -t mrright-runner:latest -f sandbox/Dockerfile .
   echo "==> [2/3] 构建靶场镜像 mrright-range..."
   docker build "${BUILD_ARGS[@]}" -t mrright-range:latest -f range/Dockerfile .
-  echo "==> [3/3] 编译控制面 server(宿主机运行)..."
-  # 版本注入: VERSION 文件是单一事实来源, git commit/时间戳构建时固化进二进制
-  local ver commit built ldflags
-  ver=$(tr -d '[:space:]' < VERSION)
-  commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-  built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  ldflags="-s -w"
-  ldflags="$ldflags -X github.com/charliezhang0216/mr.right/internal/version.Version=$ver"
-  ldflags="$ldflags -X github.com/charliezhang0216/mr.right/internal/version.Commit=$commit"
-  ldflags="$ldflags -X github.com/charliezhang0216/mr.right/internal/version.BuiltAt=$built"
-  go build -trimpath -ldflags "$ldflags" -o $BIN/server ./cmd/server
+  echo "==> [3/3] 构建控制面镜像 mrright-server(ADR-015c 全栈容器化)..."
+  docker build "${BUILD_ARGS[@]}" -t mrright-server:latest -f deploy/server.Dockerfile \
+    --build-arg MRR_VERSION="$ver" --build-arg MRR_COMMIT="$commit" --build-arg MRR_BUILT_AT="$built" .
   echo "==> 构建完成 (Mr.Right v$ver $commit)"
 }
 
 up() {
   build_images
-  echo "==> 启动 PostgreSQL + 靶场 + egress 代理(容器)..."
-  $COMPOSE up -d
-  # 等 DB ready
-  for i in $(seq 1 30); do
-    docker exec mrright-pg pg_isready -U mrright >/dev/null 2>&1 && break
-    sleep 1
-  done
+  # docker.sock GID: 容器内 server(非 root)经 group_add 获得 socket 访问权。
+  # OrbStack 映射进容器后为 root:root(0); Linux 原生 socket 通常是 docker 组。
+  export MRRIGHT_DOCKER_GID="${MRRIGHT_DOCKER_GID:-$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock 2>/dev/null || echo 0)}"
   # 默认只绑 127.0.0.1: 控制面持有 LLM key 与 JWT 签名密钥, 不应默认暴露到局域网。
   # 需要远程访问时设 MRRIGHT_LISTEN_ADDR (如 0.0.0.0:8790), 并自行加 TLS/前置认证(见 SECURITY.md)。
-  LISTEN_ADDR="${MRRIGHT_LISTEN_ADDR:-127.0.0.1:8790}"
-  echo "==> 启动控制面 server (${LISTEN_ADDR}, 宿主机)..."
-  MRRIGHT_PG_DSN="postgres://mrright:${PG_PASSWORD}@127.0.0.1:5434/mrright?sslmode=disable" \
-  MRRIGHT_INTERNAL_TOKEN="$INTERNAL_TOKEN" \
-  MRRIGHT_NET=mrright-runner-net \
-    nohup $BIN/server -addr "$LISTEN_ADDR" -data data > logs/server.log 2>&1 &
-  echo $! > logs/server.pid
-  sleep 2
+  export MRRIGHT_LISTEN_ADDR="${MRRIGHT_LISTEN_ADDR:-127.0.0.1:8790}"
+  echo "==> 启动全栈(控制面 + PostgreSQL + 靶场 + egress, 全部容器, restart 守护)..."
+  $COMPOSE up -d
+  # 等控制面 ready(healthcheck: /api/version)
+  for i in $(seq 1 30); do
+    curl -sf "http://${MRRIGHT_LISTEN_ADDR}/api/version" >/dev/null 2>&1 && break
+    sleep 1
+  done
   echo ""
-  echo "✅ Mr.Right 已启动:"
+  echo "✅ Mr.Right 已启动(全容器化, ADR-015c):"
   echo "   控制台   http://localhost:8790"
+  echo "   控制面   容器 mrright-server (restart=unless-stopped + healthcheck + 重启恢复)"
   echo "   靶场     容器 mr-range (仅 internal 网络可达, 沙箱经 egress 代理访问)"
-  echo "   egress   容器 mr-egress (runner-net:8791 代理 + :8792 控制面中继; 唯一外网出口)"
-  echo "   日志     logs/server.log · docker logs mr-egress"
+  echo "   egress   容器 mr-egress (runner-net:8791 代理 + :8792 控制面中继→server 容器)"
+  echo "   日志     docker logs mrright-server · docker logs mr-egress"
   echo ""
   echo "下一步: 打开控制台 → 初始化管理员 → 设置 LLM Key → 新建任务(scope=mr-range)"
 }
 
 down() {
   echo "==> 停止..."
+  # 兼容旧版宿主 server 残留
   [ -f logs/server.pid ] && kill $(cat logs/server.pid) 2>/dev/null || true
   # 清理可能残留的沙箱
   docker ps -q --filter "name=mrr-" | xargs -r docker rm -f 2>/dev/null || true
@@ -120,6 +115,6 @@ case "${1:-up}" in
   up) up ;;
   down) down ;;
   build) build_images ;;
-  logs) tail -f logs/server.log ;;
+  logs) docker logs -f mrright-server ;;
   *) echo "usage: ./dev.sh [up|down|build|logs]"; exit 1 ;;
 esac

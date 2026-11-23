@@ -41,7 +41,14 @@ type Provider struct {
 }
 
 func New(cfg Config) *Provider {
-	return &Provider{cfg: cfg, http: &http.Client{Timeout: 120 * time.Second}}
+	// ★ 控制面 LLM 调用直连 provider, 不读环境代理(与 runner/egress 同一原则):
+	// 宿主 shell 或 ~/.docker/config.json proxies 注入的 127.0.0.1:7890 之类
+	// 在容器/无代理环境下必然 connection refused。控制面出网本就与宿主权限
+	// 等价(ADR-015c), 无需也不应经任何中间代理。
+	return &Provider{cfg: cfg, http: &http.Client{
+		Timeout:   120 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}}
 }
 
 type chatReq struct {

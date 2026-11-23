@@ -1,0 +1,10 @@
+# 构建上下文瘦身: 密钥/产物/日志绝不进镜像层
+.git
+bin
+logs
+data
+evals/__pycache__
+scripts/__pycache__
+**/__pycache__
+*.log
+deploy/compose/.env

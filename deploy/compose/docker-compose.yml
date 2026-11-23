@@ -1,18 +1,21 @@
-# Mr.Right 本地基础设施: PostgreSQL + 演示靶场 + egress 强制代理。
+# Mr.Right 全栈容器化部署(ADR-015c): 控制面 + PostgreSQL + 演示靶场 + egress 强制代理。
 #
 # 网络拓扑(网络层强制出网, ADR-004 落实; 外网目标扫描的安全地基):
 #   mrright-runner-net : runner沙箱 + egress   (internal, 无外网) —— runner 只能到达 egress
 #   mrright-range-net  : egress + 靶场         (internal)          —— 靶场只有 egress 能到达
-#   mrright-egress-net : egress               (普通 bridge, 有 NAT) —— egress 唯一对外通路
+#   mrright-control-net: server + egress + pg  (internal)          —— 控制面/DB 内部互联
+#   mrright-egress-net : egress + server      (普通 bridge, 有 NAT) —— 公网出口
 #   ⇒ runner 沙箱物理隔离: 既不能直达靶场, 也不能直达外网, --noproxy 直连必然失败。
 #     沙箱访问任何目标(内网靶场 or 公网 IP)的唯一通路 = egress 代理, 全程受 scope ACL 约束。
-#   ⇒ runner 访问控制面 server 也经 egress 中继(internal 网无法直达宿主 host-gateway);
-#     egress 双挂 egress-net 才能访问宿主 :8790 与公网。
-#   server(控制面)在宿主机 :8790, 仅 egress 经 egress-net + host.docker.internal 访问。
+#   ⇒ runner 访问控制面 server 经 egress 中继(:8792 → server:8790, control-net 内转发)。
+#   ⇒ server 挂控制网 + docker.sock(沙箱调度) + egress-net(LLM API 出网, 与宿主运行时
+#     权限等价——隔离边界只约束 runner 沙箱, 不约束控制面)。pg 仅 internal, 无公网。
+#     控制台经 127.0.0.1:8790 端口映射访问(仅本机; 远程需自配 TLS, 见 SECURITY.md)。
 services:
   postgres:
     image: postgres:16-alpine
     container_name: mrright-pg
+    restart: unless-stopped
     environment:
       POSTGRES_USER: mrright
       POSTGRES_PASSWORD: ${MRRIGHT_PG_PASSWORD:-mrright-dev}
@@ -21,15 +24,54 @@ services:
       - "127.0.0.1:5434:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    networks:
+      - mrright-control-net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U mrright -d mrright"]
       interval: 3s
       timeout: 2s
       retries: 20
 
+  server:
+    image: mrright-server:latest   # 由 dev.sh / docker build -f deploy/server.Dockerfile 构建
+    container_name: mrright-server
+    restart: unless-stopped
+    environment:
+      MRRIGHT_PG_DSN: "postgres://mrright:${MRRIGHT_PG_PASSWORD:-mrright-dev}@postgres:5432/mrright?sslmode=disable"
+      MRRIGHT_INTERNAL_TOKEN: "${MRRIGHT_INTERNAL_TOKEN}"
+      MRRIGHT_NET: mrright-runner-net
+      DOCKER_HOST: "unix:///var/run/docker.sock"
+      # 中和 ~/.docker/config.json proxies 注入的宿主代理(127.0.0.1:7890 容器内不可达):
+      # 控制面 LLM 直连(core/llm Proxy:nil), 本机探测走 NO_PROXY。
+      NO_PROXY: "localhost,127.0.0.1,postgres,egress,server"
+      no_proxy: "localhost,127.0.0.1,postgres,egress,server"
+    ports:
+      - "${MRRIGHT_LISTEN_ADDR:-127.0.0.1:8790}:8790"
+    volumes:
+      # 密钥持久化: jwt.key(登录态跨重启) + .internal_token(dev.sh 生成, 单一事实来源)
+      - ../../data:/app/data
+      # 沙箱调度信任边界(ADR-001): 控制面经宿主 docker 引擎起一次性 runner 容器
+      - ${MRRIGHT_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+    # docker.sock 在容器内属 root:root(660): 用宿主 socket GID 授权(OrbStack=0)
+    group_add:
+      - "${MRRIGHT_DOCKER_GID:-0}"
+    networks:
+      - mrright-control-net
+      - mrright-egress-net   # LLM API 出网(dashscope 等); 控制面与宿主运行时权限等价
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8790/api/version || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
   range:
     image: mrright-range:latest   # 由 dev.sh 预构建
     container_name: mr-range
+    restart: unless-stopped
     # 靶场只挂在 internal 网络: 无宿主 NAT, 唯一通路是双挂的 egress 代理。
     # 这是 ADR-004「网络层强制出网」的物理保证——沙箱 --noproxy 直连靶场必失败。
     networks:
@@ -39,22 +81,26 @@ services:
   egress:
     image: mrright-runner:latest  # 沙箱镜像内含 egress 二进制
     container_name: mr-egress
+    restart: unless-stopped
     entrypoint: ["/usr/local/bin/egress"]
     command: ["-listen", "0.0.0.0:8791", "-relay", "0.0.0.0:8792"]
     environment:
-      MRRIGHT_SERVER: "http://host.docker.internal:8790"
+      # 控制面已容器化: 内部 API 与中继上游都指向 control-net 里的 server 服务
+      MRRIGHT_SERVER: "http://server:8790"
+      MRRIGHT_RELAY_TARGET: "server:8790"
       MRRIGHT_INTERNAL_TOKEN: "${MRRIGHT_INTERNAL_TOKEN}"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     networks:
       mrright-runner-net:
         aliases: [egress]
       mrright-range-net:
         aliases: [egress]
+      mrright-control-net:
+        aliases: [egress]
       mrright-egress-net:
         aliases: [egress]
     depends_on:
       - range
+      - server
 
 networks:
   # 沙箱网: runner 唯一邻居是 egress。internal=true ⇒ 无 NAT, 沙箱直连外网物理不可达。
@@ -67,8 +113,13 @@ networks:
     name: mrright-range-net
     driver: bridge
     internal: true
-  # egress 对外通路: 普通 bridge(有 NAT), 仅 egress 单挂。
-  # 这是整个系统访问公网/宿主 server 的唯一出口, 且只掌握在 egress 手里。
+  # 控制网: server + egress + pg。internal=true ⇒ pg 无公网; server 出网走 egress-net。
+  mrright-control-net:
+    name: mrright-control-net
+    driver: bridge
+    internal: true
+  # 对外通路: 普通 bridge(有 NAT), egress + server 双挂。
+  # 沙箱访问公网的唯一出口仍是 egress(runner 只在 internal 网); server 出网仅为 LLM API。
   mrright-egress-net:
     name: mrright-egress-net
     driver: bridge
