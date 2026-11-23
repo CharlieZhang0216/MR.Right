@@ -549,7 +549,11 @@ const execDiscipline = `
 - Every bash command is KILLED (with all children) after 120s. NEVER run sleep longer than 100s. To wait out a rate-limit/lockout window, split the wait: run "sleep 90" as ONE command, then the actual request as the NEXT command. Or use curl --retry 3 --retry-delay 30 --retry-all-errors.
 - If a login endpoint rate-limits you (429), STOP retrying immediately; wait with split sleeps and make ONE clean attempt. Repeated failed logins extend the lockout and waste your turn budget.
 - REUSE known sessions/credentials from Prior knowledge below instead of re-authenticating. A captured session cookie is valid until the server rejects it — try it FIRST.
-- Cookie jars silently DROP cookies flagged Secure when the target is plain HTTP. If login returns 302 + Set-Cookie with the Secure flag but your jar stays empty, the login SUCCEEDED: capture the cookie from the raw Set-Cookie header and send it manually as "Cookie: name=value" on every subsequent request. Do NOT conclude "no session issued" from an empty jar alone — always inspect raw response headers (curl -i / python http.client getheaders).`
+- LOGIN SUCCESS IS JUDGED BY THE RAW Set-Cookie HEADER, NEVER by the cookie jar. Cookie jars (curl -c, python cookiejar) silently DROP cookies flagged Secure when the target is plain HTTP — an empty jar after a 302 redirect DOES NOT mean login failed. ALWAYS capture the raw header and reuse it manually. Canonical login pattern (adapt path/fields):
+    curl -s -i -c /tmp/j -X POST "$BASE/auth/login" --data-urlencode "username=U" --data-urlencode "password=P" --data-urlencode "_csrf=$CSRF" -D /tmp/h -o /dev/null
+    SESS=$(grep -i '^set-cookie:' /tmp/h | sed -E 's/.*session_token=([^;]+);.*/\1/')   # capture from RAW header
+    curl -s -H "Cookie: session_token=$SESS" "$BASE/customers"                            # send manually, works over HTTP
+  A 302 + Set-Cookie = SUCCESS even if the jar is empty. Only "200 + login page re-rendered + NO Set-Cookie" = failure. Record the captured session as a kind="state" asset (value="session_token=<value>") so later rounds reuse it instead of re-logging-in.`
 
 // ★ ADR-016 Phase A 建模方法论: 测试工程师视角的只读业务探查。
 // 与 deep 渗透方法论互斥(mode=model 时用本段)。产出回写为 model-* 资产,
