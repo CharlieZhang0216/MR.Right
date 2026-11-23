@@ -268,6 +268,14 @@ func (s *Server) refreshTestPlan(ctx context.Context, taskID string) {
 	if m == nil {
 		return
 	}
+	// ★ 第⑧项: 发现层确定性兜底 —— 前端引用了但 LLM 建模漏掉的面,
+	// 用客观清单补进模型再编译矩阵。否则漏面 = 零派单 = 假全面
+	// (run-A 漏 holdings → redeem 双花整条链从未被测)。
+	if s.backfillModelModules(ctx, taskID, m) {
+		var complete bool
+		_ = s.pool.QueryRow(ctx, `SELECT complete FROM app_models WHERE task_id=$1`, taskID).Scan(&complete)
+		s.saveAppModel(ctx, taskID, m, complete)
+	}
 	var b budget
 	var budgetB []byte
 	if err := s.pool.QueryRow(ctx, `SELECT budget FROM tasks WHERE id=$1`, taskID).Scan(&budgetB); err == nil {

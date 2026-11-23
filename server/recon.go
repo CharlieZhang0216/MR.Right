@@ -333,6 +333,40 @@ func extractFrontendSurfaces(body string) []string {
 	return out
 }
 
+// extractFrontendEndpoints: 从前端资源确定性提取完整 API 端点路径(含动作段)。
+// ★ 第⑧项修复(发现层去 LLM 化): 与 extractFrontendSurfaces 只取一级段不同,
+// 这里保留完整路径 —— `/api/recharges/${id}/complete` 归一为
+// `/api/recharges/{id}/complete`, 动作段(complete/redeem/review/forgot)不丢。
+// 背景: demo-wealth 三次回归 LLM 建模分别识别 11/4/7 模块, run-A 漏掉 holdings
+// 模块 → redeem 双花整条链零派单; 而同一份 app.js 用正则必然提取出全部引用。
+// 发现层的完备性不应取决于 LLM 建模手感 —— 前端代码是客观事实, 确定性提取。
+func extractFrontendEndpoints(body string) []string {
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = cleanFrontendPath(p)
+		segs := strings.Split(strings.Trim(p, "/"), "/")
+		// 至少 /api/<面> 两段; 过滤纯静态/超长噪声。
+		if len(segs) >= 2 && segs[0] == "api" && len(p) <= 160 && !isStaticPath(p) {
+			seen[p] = true
+		}
+	}
+	for _, m := range reFrontendAPI.FindAllStringSubmatch(body, 600) {
+		add(m[1])
+	}
+	for _, m := range reTemplateFull.FindAllStringSubmatch(body, 600) {
+		add(m[1])
+	}
+	var out []string
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	if len(out) > 120 {
+		out = out[:120]
+	}
+	return out
+}
+
 // unexploredSurfaces: 前端引用但真实流量从未触达的业务面。
 // 判定依据是 egress 留痕(ground truth), 不是意图文本关键词 ——
 // "意图里提过 holdings"≠"真的打过 holdings"。这是面配额的硬信号。
@@ -372,6 +406,67 @@ func (s *Server) unexploredSurfaces(ctx context.Context, taskID string) []string
 		if !touched[sf] {
 			out = append(out, sf)
 		}
+	}
+	// ★ 第⑧项: 端点级未触达(面级配额的细化)。"GET 列表 200"≠"测过该面" ——
+	// run-A holdings 面 5 条流量全是列表 GET, redeem 动作 POST=0, 面级
+	// 判定却算已触达, 双花链零派单。这里把前端引用的【写动作端点】
+	// (redeem/complete/review/approve/…)与真实流量按归一路径比对,
+	// 从未被打过的动作端点列为硬缺口, 交 planner 强制派单。
+	out = append(out, s.unexploredActions(ctx, taskID)...)
+	return out
+}
+
+// reActionSeg: 业务动作段(状态迁移/资金操作/审批类)。通用动词表, 不绑靶机。
+var reActionSeg = regexp.MustCompile(`(?i)^(redeem|complete|retry|review|approve|reject|confirm|cancel|refund|withdraw|transfer|claim|activate|finalize|settle|submit|verify|reset|revoke|release|ship|close|reopen|pay|credit|debit|add|purchase|buy|checkout|upload|export|import|restore|renew|upgrade|downgrade|assign|escalate)$`)
+
+// unexploredActions: 前端引用但真实流量从未触达的动作端点(归一路径级)。
+// 只认【动作段】端点 —— 列表/详情 GET 被枚举工具扫过不代表业务流被测过。
+// 比对用 normalizePath 归一(动态段→{id}), 与前端提取同构。
+func (s *Server) unexploredActions(ctx context.Context, taskID string) []string {
+	rows, err := s.pool.Query(ctx, `
+		SELECT value FROM assets WHERE task_id=$1 AND kind='frontend-endpoint' ORDER BY value LIMIT 120`, taskID)
+	if err != nil {
+		return nil
+	}
+	var candidates []string
+	for rows.Next() {
+		var v string
+		if rows.Scan(&v) != nil {
+			continue
+		}
+		segs := strings.Split(strings.Trim(v, "/"), "/")
+		for _, sg := range segs[1:] {
+			if sg != "{id}" && reActionSeg.MatchString(sg) {
+				candidates = append(candidates, v)
+				break
+			}
+		}
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	if rows, err := s.pool.Query(ctx, `SELECT url FROM traffic WHERE task_id=$1`, taskID); err == nil {
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) != nil {
+				continue
+			}
+			if u, err := url.Parse(raw); err == nil {
+				seen[normalizePath(u.Path)] = true
+			}
+		}
+		rows.Close()
+	}
+	var out []string
+	for _, c := range candidates {
+		if !seen[c] {
+			out = append(out, c+" (frontend action endpoint, ZERO traffic — dispatch a write-path intent)")
+		}
+	}
+	if len(out) > 12 {
+		out = out[:12]
 	}
 	return out
 }
@@ -449,6 +544,12 @@ func (s *Server) recordReconSignals(ctx context.Context, taskID, method, rawURL 
 			for _, sf := range extractFrontendSurfaces(respBody) {
 				meta, _ := json.Marshal(map[string]any{"source": u.Path})
 				s.upsertAsset(ctx, taskID, "surface", sf, "surface:"+sf, string(meta))
+			}
+			// ★ 第⑧项: 完整端点路径(含动作段) → 发现层确定性兜底。
+			// LLM 建模漏模块时, 矩阵热更新用这份客观清单补面(见 backfillModelModules)。
+			for _, ep := range extractFrontendEndpoints(respBody) {
+				meta, _ := json.Marshal(map[string]any{"source": u.Path})
+				s.upsertAsset(ctx, taskID, "frontend-endpoint", ep, "fep:"+ep, string(meta))
 			}
 		}
 	}

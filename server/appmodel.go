@@ -370,6 +370,96 @@ func (s *Server) mergeModelAssets(ctx context.Context, taskID string, assets []w
 	}
 }
 
+// backfillModelModules: 用前端客观引用清单反哺模型模块(第⑧项, 发现层去 LLM 化)。
+//
+// 为什么需要: 矩阵/预算/gap 全部编译自 LLM 建模的模块清单 —— 发现层漏面,
+// 下游全绿也是假全面。demo-wealth 三次回归建模分别识别 11/4/7 模块, run-A
+// 漏掉 holdings → redeem 双花整条链零派单; 而同一份 app.js 正则必然提取出
+// /api/holdings/{id}/redeem。本函数把"前端引用了但模型没有"的面确定性补进
+// 模型, 让 LLM 负责语义(角色/流程/状态机), 正则负责完备性(面清单)。
+//
+// 保守边界(防过度约束):
+//   - 只按【一级路由段】补面(/api/holdings), 不臆造模块语义/角色/流程;
+//   - 已有模块的 BasePath 或端点覆盖该段 → 不重复补;
+//   - 补的模块 Roles 留空(编译期按"有无任何可达凭据"判 gap, 与其他模块同规则);
+//   - 端点取该段下的客观引用(含动作段), 上限 12 条防噪声;
+//   - 幂等: 重跑不产生重复模块。
+func (s *Server) backfillModelModules(ctx context.Context, taskID string, m *appModel) bool {
+	if m == nil {
+		return false
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT value FROM assets WHERE task_id=$1 AND kind='frontend-endpoint' ORDER BY value LIMIT 120`, taskID)
+	if err != nil {
+		return false
+	}
+	var eps []string
+	for rows.Next() {
+		var v string
+		if rows.Scan(&v) == nil {
+			eps = append(eps, v)
+		}
+	}
+	rows.Close()
+	if len(eps) == 0 {
+		return false
+	}
+	// 已覆盖面集合: 模块 BasePath 一级段 + 模块端点一级段。
+	covered := map[string]bool{}
+	segOf := func(p string) string {
+		segs := strings.Split(strings.Trim(strings.ToLower(p), "/"), "/")
+		if len(segs) >= 2 && segs[0] == "api" {
+			return segs[1]
+		}
+		return ""
+	}
+	for _, mod := range m.Modules {
+		if sg := segOf(mod.BasePath); sg != "" {
+			covered[sg] = true
+		}
+		for _, ep := range mod.Endpoints {
+			// 端点形如 "POST /api/x/{id}/y" —— 取路径部分。
+			path := ep
+			if i := strings.Index(ep, " /"); i > 0 {
+				path = ep[i+1:]
+			}
+			if sg := segOf(path); sg != "" {
+				covered[sg] = true
+			}
+		}
+	}
+	// 按段聚合客观端点。
+	bySeg := map[string][]string{}
+	for _, ep := range eps {
+		if sg := segOf(ep); sg != "" && !covered[sg] {
+			if len(bySeg[sg]) < 12 {
+				bySeg[sg] = append(bySeg[sg], ep)
+			}
+		}
+	}
+	if len(bySeg) == 0 {
+		return false
+	}
+	var segs []string
+	for sg := range bySeg {
+		segs = append(segs, sg)
+	}
+	sort.Strings(segs)
+	for _, sg := range segs {
+		m.Modules = append(m.Modules, modelModule{
+			Name:      sg,
+			BasePath:  "/api/" + sg,
+			Endpoints: bySeg[sg],
+			UIVisible: true,
+		})
+	}
+	s.logActivity(ctx, taskID, "", "system", map[string]any{
+		"msg": "model modules backfilled from frontend references (deterministic discovery, LLM-independent)",
+		"modules": segs,
+	})
+	return true
+}
+
 // promoteRolesByCredentials: 有可用凭据就把 missing 角色提升为 reachable。
 // 判据(任一成立即认为"已持有会话能力"):
 //  1. 存在 kind=credential 资产(worker 显式记录的账号/口令/token);

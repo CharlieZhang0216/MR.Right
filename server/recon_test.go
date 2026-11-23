@@ -329,3 +329,53 @@ func TestGateStillBlocking(t *testing.T) {
 		}
 	}
 }
+
+// TestExtractFrontendEndpoints: 第⑧项发现层确定性提取 ——
+// 完整路径含动作段, 模板插值归一, 与流量 normalizePath 同构。
+func TestExtractFrontendEndpoints(t *testing.T) {
+	js := "fetch('/api/auth/login', {method:'POST'});\n" +
+		"api(`/api/recharges/${attempt.id}/complete`, {body:{success:true}});\n" +
+		"api(`/api/holdings/${encodeURIComponent(id)}/redeem`, {method:'POST'});\n" +
+		"api(`/api/admin/withdrawals/${w.id}/review`);\n" +
+		"fetch('/api/products');\nfetch('/api/holdings');\n" +
+		"const x = '/static/app.css';\n"
+	eps := extractFrontendEndpoints(js)
+	want := map[string]bool{
+		"/api/recharges/{id}/complete":       false,
+		"/api/holdings/{id}/redeem":          false,
+		"/api/admin/withdrawals/{id}/review": false,
+		"/api/auth/login":                    false,
+		"/api/holdings":                      false,
+	}
+	for _, ep := range eps {
+		if _, ok := want[ep]; ok {
+			want[ep] = true
+		}
+	}
+	for w, got := range want {
+		if !got {
+			t.Errorf("未提取到 %s (实得 %v)", w, eps)
+		}
+	}
+	for _, ep := range eps {
+		if strings.Contains(ep, "${") || strings.Contains(ep, ".css") {
+			t.Errorf("未归一/未过滤: %s", ep)
+		}
+	}
+}
+
+// TestActionSegRe: 动作段识别 —— 通用业务动词, 不误认名词段。
+func TestActionSegRe(t *testing.T) {
+	yes := []string{"redeem", "complete", "review", "approve", "retry", "checkout", "refund"}
+	for _, y := range yes {
+		if !reActionSeg.MatchString(y) {
+			t.Errorf("动作段未识别: %s", y)
+		}
+	}
+	no := []string{"holdings", "products", "users", "{id}", "admin"}
+	for _, n := range no {
+		if reActionSeg.MatchString(n) {
+			t.Errorf("名词段不应被认作动作: %s", n)
+		}
+	}
+}
