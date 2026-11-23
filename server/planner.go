@@ -168,8 +168,14 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 		default:
 		}
 
-		// ★ ADR-016: 每轮刷新矩阵格子状态(真实触达证据, 幂等)。
+		// ★ ADR-016: 每轮重编译矩阵(模型可能已被 Phase C 流量热更新)
+		// 并刷新格子状态(真实触达证据, 幂等)。新面 → 新格 → 新派单方向。
+		s.refreshTestPlan(ctx, taskID)
 		s.refreshPlanStatus(ctx, taskID)
+		if p := s.loadTestPlan(ctx, taskID); p != nil && p.DerivedRounds > b.MaxRounds {
+			b.MaxRounds = p.DerivedRounds
+			maxAllowed = b.MaxRounds + extend
+		}
 
 		// 扩展轮准入检查: 覆盖已闭合就不再烧预算。
 		// ★ ADR-016: 矩阵未测格也是硬缺口 —— 抽象维度全绿但整模块未触达

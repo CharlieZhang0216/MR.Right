@@ -172,14 +172,57 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) internalPrecheck(w http.ResponseWriter, r *http.Request) {
 	req, err := decode[struct {
-		Command string `json:"command"`
+		Command  string `json:"command"`
+		IntentID string `json:"intent_id"`
 	}](r)
 	if err != nil {
 		writeErr(w, 400, "bad request")
 		return
 	}
-	d := guard.EvaluateCommand(s.loadRules(r.Context(), "tool_input"), req.Command)
+	ctx := r.Context()
+	d := guard.EvaluateCommand(s.loadRules(ctx, "tool_input"), req.Command)
+	// ★ ADR-016 建模期低风险写白名单: Phase A 需要注册第二账号/建测试数据
+	// 才能建出角色矩阵与状态机 —— 纯只读建不出业务模型。白名单内的写操作
+	// 在建模意图中免人工审批(否则建模轮被审批等待烧光), 但全程审计留痕,
+	// 且仅限建模意图(mode='model') —— 渗透阶段的写操作仍走正常审批。
+	// deny 类规则(厂商底线)不受白名单影响。
+	if d.Action == "approve" && req.IntentID != "" && modelingWriteWhitelisted(req.Command) {
+		var mode string
+		_ = s.pool.QueryRow(ctx, `SELECT mode FROM intents WHERE id=$1`, req.IntentID).Scan(&mode)
+		if mode == "model" {
+			s.logActivity(ctx, "", req.IntentID, "system", map[string]any{
+				"msg": "modeling write auto-approved (low-risk whitelist)",
+				"rule": d.Rule, "command": truncateStr(req.Command, 200),
+			})
+			d.Action = "allow"
+		}
+	}
 	writeJSON(w, 200, d)
+}
+
+// modelingWriteKws: 低风险写语义关键词(注册/建测试对象/登录)。
+// 命中任一即视为建模必需的低风险写; 删除/支付/转账类不在白名单。
+var modelingWriteKws = []string{
+	"register", "signup", "sign-up", "sign_up", "注册",
+	"login", "signin", "sign-in", "auth/", "登录",
+	"create", "新建", "创建",
+}
+
+// modelingWriteWhitelisted: 命令是否命中低风险写白名单(纯函数, 可单测)。
+// 只豁免 approve 类; 含删除/危险动词语义的一律不豁免(保守)。
+func modelingWriteWhitelisted(cmd string) bool {
+	lower := strings.ToLower(cmd)
+	for _, danger := range []string{"delete", "drop ", "remove", "destroy", "refund", "transfer", "withdraw", "payment", "/pay"} {
+		if strings.Contains(lower, danger) {
+			return false
+		}
+	}
+	for _, kw := range modelingWriteKws {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------- 审批(长轮询等待人工决定) ----------
@@ -480,6 +523,8 @@ func (s *Server) internalTraffic(w http.ResponseWriter, r *http.Request) {
 	if taskID != "" {
 		// ★ 通用侦察信号提取(ADR-013): 门槛/参数变体/隐藏入口, 零靶机特化。
 		s.recordReconSignals(ctx, taskID, req.Method, req.URL, req.StatusCode, req.ReqBody, req.RespBody)
+		// ★ ADR-016 Phase C 增量重规划: 新业务面回写应用模型(确定性, 幂等)。
+		s.harvestModelFromTraffic(ctx, taskID, req.Method, req.URL, req.StatusCode, req.RespBody)
 		s.sseHub.publish(taskID)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

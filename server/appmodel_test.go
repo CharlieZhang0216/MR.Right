@@ -72,6 +72,56 @@ func TestUnionStr(t *testing.T) {
 	}
 }
 
+// 建模低风险写白名单: 注册/登录/创建豁免; 删除/支付/转账一律不豁免。
+func TestModelingWriteWhitelist(t *testing.T) {
+	allow := []string{
+		`curl -X POST http://t/auth/register -d '{"username":"test2"}'`,
+		`curl -X POST http://t/api/orders -d '{"item":"x"}'`, // create 语义? 无关键词 → 不豁免
+		`curl -X POST http://t/signup -d 'u=a&p=b'`,
+		`curl -c jar -X POST http://t/auth/login -d 'u=a&p=b'`,
+	}
+	// 注: 第二条无白名单关键词, 应不豁免 —— 单独断言
+	if modelingWriteWhitelisted(allow[1]) {
+		t.Error("plain POST without whitelist keyword should not be exempted")
+	}
+	for _, c := range []string{allow[0], allow[2], allow[3]} {
+		if !modelingWriteWhitelisted(c) {
+			t.Errorf("should whitelist: %s", c)
+		}
+	}
+	deny := []string{
+		`curl -X DELETE http://t/api/orders/1`,
+		`curl -X POST http://t/api/register -d '{}' && curl -X POST http://t/api/transfer -d '{}'`,
+		`curl -X POST http://t/orders/1/refund`,
+		`curl http://t/health`, // 无写语义
+	}
+	for _, c := range deny {
+		if modelingWriteWhitelisted(c) {
+			t.Errorf("should NOT whitelist: %s", c)
+		}
+	}
+}
+
+// 前端非 /api 路由收割: href/action/fetch 字面量提取(根因③确定性兜底)。
+func TestFrontendModulePathRe(t *testing.T) {
+	body := `<a href="/graphql">GraphQL</a> <a href="/admin">Admin</a>
+	<form action="/orders/create"> <script>fetch("/notes/list")</script>
+	<link href="/static/app.css"> <a href="/api/v1/x">api</a>`
+	hits := map[string]bool{}
+	for _, m := range reFrontendModulePath.FindAllStringSubmatch(body, -1) {
+		p := m[1]
+		if p == "" {
+			p = m[2]
+		}
+		hits[p] = true
+	}
+	for _, want := range []string{"/graphql", "/admin", "/orders/create", "/notes/list"} {
+		if !hits[want] {
+			t.Errorf("missing harvest: %s (got %v)", want, hits)
+		}
+	}
+}
+
 // 模型 JSON 往返: schema 字段完整保留。
 func TestAppModelJSONRoundtrip(t *testing.T) {
 	m := appModel{

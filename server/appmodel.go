@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -89,7 +91,7 @@ Modeling intents MUST be read-only reconnaissance:
 - Run enum-endpoints WITH credentials against the ROOT prefix (no --prefix) AND each observed prefix; run entry-probe. If probes return mostly 401/302, re-run WITH --token/--cookie — unauthenticated probes prove nothing.
 - List objects (GET collections) to learn entities, fields, states; read detail pages to learn per-object actions/buttons.
 - Identify roles from UI (nav items gated by role, admin menus) and from any exposed user lists.
-- Do NOT attack, tamper, or exploit in this phase. Do NOT register accounts or create data yet (later phase).
+- Do NOT attack, tamper, or exploit in this phase. Low-risk writes ARE allowed when needed for modeling: registering a second test account (unlocks the role matrix and cross-account surface) and creating minimal test objects (unlocks object states/lifecycles) — these are auto-approved and audited. Never delete/pay/transfer/modify existing data.
 
 Model completeness gate (declare complete=true ONLY when):
 - Every navigation-reachable page/module has been fetched and its endpoints mapped;
@@ -499,6 +501,99 @@ func (s *Server) modelSituation(ctx context.Context, taskID string) string {
 		}
 	}
 	return sb.String()
+}
+
+// ---------- Phase C 增量回写(发现新面 → 模型热更新) ----------
+
+// reFrontendModulePath: 前端引用的非 /api 路由字面量(导航 href/表单 action/
+// fetch 路径)。与 reFrontendAPI(/api/ 专用)互补 —— acme-portal 归因根因③:
+// /graphql 明文链接在 nav 下拉里却零触达, 因为旧提取只认 /api/ 前缀。
+var reFrontendModulePath = regexp.MustCompile(`(?:href|action|src)\s*=\s*["'](/[a-zA-Z][a-zA-Z0-9_/-]{1,60})["']|fetch\(\s*["'](/[a-zA-Z][a-zA-Z0-9_/-]{1,60})["']`)
+
+// modelingActive: 任务是否存在未结束的建模意图(Phase A 进行中判定)。
+func (s *Server) modelingActive(ctx context.Context, taskID string) bool {
+	var n int
+	_ = s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM intents WHERE task_id=$1 AND mode='model'
+		  AND status IN ('pending','claimed','running')`, taskID).Scan(&n)
+	return n > 0
+}
+
+// harvestModelFromTraffic: Phase C 增量重规划的确定性通道 ——
+// 渗透阶段流量中出现模型未收录的业务路由时, 自动补录为模块(端点进模型),
+// 下一轮 refreshTestPlan 会为其编译新矩阵格。零 LLM 成本, 幂等。
+// 只在建模闸门已过(Phase C)后启用, 避免与 Phase A 的 LLM 建模互相覆盖。
+func (s *Server) harvestModelFromTraffic(ctx context.Context, taskID, method, rawURL string, status int, respBody string) {
+	if taskID == "" || status < 200 || status >= 400 {
+		return
+	}
+	if !s.appModelComplete(ctx, taskID) || s.modelingActive(ctx, taskID) {
+		return
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Path == "" || isStaticPath(u.Path) {
+		return
+	}
+	m := s.loadAppModel(ctx, taskID)
+	if m == nil {
+		return
+	}
+	changed := false
+	addModulePath := func(p string) {
+		p = normalizePath(p)
+		segs := strings.Split(strings.Trim(p, "/"), "/")
+		if len(segs) == 0 || segs[0] == "" || segs[0] == "api" {
+			return // /api/* 由 surface 信号与 LLM 建模覆盖
+		}
+		base := "/" + segs[0]
+		for _, mod := range m.Modules {
+			if strings.EqualFold(mod.BasePath, base) || strings.EqualFold(mod.Name, segs[0]) {
+				// 已知模块: 补端点(并集)
+				ep := strings.ToUpper(method) + " " + p
+				before := len(mod.Endpoints)
+				mod.Endpoints = unionStr(mod.Endpoints, []string{ep})
+				if len(mod.Endpoints) != before {
+					changed = true
+				}
+				return
+			}
+		}
+		// 新面: 补录模块(角色未知 → 继承可用角色, 不标 gap)
+		var roles []string
+		for _, r := range m.Roles {
+			if strings.EqualFold(r.Access, "reachable") {
+				roles = append(roles, r.Name)
+			}
+		}
+		m.Modules = append(m.Modules, modelModule{
+			Name: segs[0], BasePath: base,
+			Endpoints: []string{strings.ToUpper(method) + " " + p},
+			Roles:     roles, UIVisible: false,
+		})
+		m.Notes = unionStr(m.Notes, []string{"discovered during pentest: " + base})
+		changed = true
+	}
+	addModulePath(u.Path)
+	// 前端资源: 收割导航/表单/fetch 引用的非 /api 路由(根因③的确定性兜底)
+	lower := strings.ToLower(u.Path)
+	if strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".html") || lower == "/" {
+		for _, mt := range reFrontendModulePath.FindAllStringSubmatch(respBody, 200) {
+			p := mt[1]
+			if p == "" {
+				p = mt[2]
+			}
+			if p != "" && !isStaticPath(p) {
+				addModulePath(p)
+			}
+		}
+	}
+	if changed {
+		s.saveAppModel(ctx, taskID, m, true)
+		s.logActivity(ctx, taskID, "", "model", map[string]any{
+			"msg": "model hot-updated from pentest traffic (incremental replanning)",
+			"modules": len(m.Modules),
+		})
+	}
 }
 
 // ---------- 控制台 API ----------

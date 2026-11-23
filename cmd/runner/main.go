@@ -543,7 +543,8 @@ Keep every step's output — your report's evidence is cross-checked against rea
 const modelingMethodology = `
 
 == MODELING MODE methodology (Phase A: read-only business reconnaissance) ==
-You are a TEST ENGINEER mapping the application BEFORE any penetration testing. Do NOT attack, tamper, or exploit. Do NOT register accounts or create/modify data in this phase.
+You are a TEST ENGINEER mapping the application BEFORE any penetration testing. Do NOT attack, tamper, or exploit.
+LOW-RISK WRITES are allowed when needed to build the model: registering a SECOND test account (to learn the role matrix and cross-account surface) and creating minimal test objects (to learn object states/lifecycles) are permitted and auto-approved; record them as kind="state" assets. Do NOT delete, pay, transfer, or modify existing data.
 Work in this order, combining checks into single bash calls to save turns:
 1. AUTHENTICATE with known credentials (cookie jar AND Bearer token; note which the app honors). If no credentials work, map the unauthenticated surface and report that as a gap.
 2. HARVEST EVERY ENTRY: fetch the root page and EVERY navigation link INCLUDING dropdown/"More" menus — extract ALL href/src/action attributes from the HTML (hidden entries like /graphql or /admin often live in dropdowns). Fetch each linked page.
@@ -828,7 +829,7 @@ func (c *Client) salvageReport(intentID string, msgs []map[string]string) *agent
 
 // execGuarded: precheck(guard) → deny直接拦 / approve走审批长轮询 / allow直接执行。
 func (c *Client) execGuarded(intentID, cmd string) (output string, exitCode int, blocked bool) {
-	dec, err := c.precheck(cmd)
+	dec, err := c.precheck(intentID, cmd)
 	if err != nil {
 		return "precheck error: " + err.Error(), -1, true
 	}
@@ -916,8 +917,8 @@ type decision struct {
 	Message string `json:"message"`
 }
 
-func (c *Client) precheck(cmd string) (*decision, error) {
-	rb, code, err := c.post("/api/internal/precheck", map[string]string{"command": cmd})
+func (c *Client) precheck(intentID, cmd string) (*decision, error) {
+	rb, code, err := c.post("/api/internal/precheck", map[string]string{"command": cmd, "intent_id": intentID})
 	if err != nil {
 		return nil, err
 	}

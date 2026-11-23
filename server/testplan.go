@@ -255,6 +255,41 @@ func (s *Server) refreshPlanStatus(ctx context.Context, taskID string) {
 	}
 }
 
+// refreshTestPlan: 模型热更新后重编译矩阵 —— 保留已测格状态, 新模块补新格,
+// 派生轮数重算(只升不降)。每轮 planner 决策前调用, 幂等。
+func (s *Server) refreshTestPlan(ctx context.Context, taskID string) {
+	m := s.loadAppModel(ctx, taskID)
+	if m == nil {
+		return
+	}
+	var b budget
+	var budgetB []byte
+	if err := s.pool.QueryRow(ctx, `SELECT budget FROM tasks WHERE id=$1`, taskID).Scan(&budgetB); err == nil {
+		_ = json.Unmarshal(budgetB, &b)
+	}
+	fresh := compileTestPlan(m, b)
+	if fresh == nil {
+		return
+	}
+	old := s.loadTestPlan(ctx, taskID)
+	if old != nil {
+		prev := map[string]string{}
+		for _, c := range old.Cells {
+			prev[c.Module+"/"+c.Dim] = c.Status
+		}
+		for i := range fresh.Cells {
+			c := &fresh.Cells[i]
+			if st, ok := prev[c.Module+"/"+c.Dim]; ok && st == "tested" {
+				c.Status = "tested" // 已测格不因重编译回退
+			}
+		}
+		if fresh.DerivedRounds < old.DerivedRounds {
+			fresh.DerivedRounds = old.DerivedRounds
+		}
+	}
+	s.saveTestPlan(ctx, taskID, fresh)
+}
+
 // ---------- planner 消费 ----------
 
 // planSituation: 测试矩阵渲染成 planner 段落 —— 未测格是派单方向,
