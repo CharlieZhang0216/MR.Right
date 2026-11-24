@@ -735,7 +735,7 @@ function stLabel(s){
   return LANG==='zh'?m[0]:m[1];
 }
 const ST_CLASS = {created:'b-plain', running:'b-ok', done:'b-acc', stopped:'b-warn', failed:'b-err'};
-function sevBadge(s){ const k=String(s||'info').toLowerCase(); return `<span class="bdg ${SEV_CLASS[k]||'b-info'}"><span class="dot"></span>${SEV_LABEL[k]||k}</span>`; }
+function sevBadge(s){ const k=String(s||'info').toLowerCase(); return `<span class="bdg ${esc(SEV_CLASS[k]||'b-info')}"><span class="dot"></span>${esc(SEV_LABEL[k]||k)}</span>`; }
 function stBadge(s){ const k=String(s||'created'); return `<span class="bdg ${ST_CLASS[k]||'b-plain'} ${k==='running'?'pulse':''}"><span class="dot"></span>${stLabel(k)}</span>`; }
 function trustBadge(f){
   const corr = f.corroborated;
@@ -1583,7 +1583,7 @@ function paneModel(tk){
           <span class="strong">${esc(mod.name)}</span>
           <span class="mono dim">${esc(mod.base_path||'')}</span>
           ${modBadge(mod.name)}
-          <span class="dim">${t('端点')} ${(mod.endpoints||[]).length} · ${t('角色')} ${(mod.roles||[]).join('/')||'—'}</span>
+          <span class="dim">${t('端点')} ${(mod.endpoints||[]).length} · ${t('角色')} ${esc((mod.roles||[]).join('/')||'—')}</span>
         </div>
         ${(mod.endpoints||[]).length?`<div class="mono dim" style="font-size:12px;margin-top:4px">${(mod.endpoints||[]).slice(0,8).map(esc).join(' · ')}${(mod.endpoints||[]).length>8?' …':''}</div>`:''}
       </div>`).join('')}</div>`:''}

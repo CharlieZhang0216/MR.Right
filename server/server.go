@@ -22,6 +22,7 @@ type Config struct {
 	DSN           string
 	DataDir       string
 	InternalToken string
+	EgressToken   string // Traffic ingestion only; never injected into runners.
 }
 
 type Server struct {
@@ -42,6 +43,9 @@ type Server struct {
 }
 
 func New(cfg Config) (*Server, error) {
+	if err := validateInternalCredentials(cfg); err != nil {
+		return nil, err
+	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DSN)
 	if err != nil {
 		return nil, err
@@ -73,10 +77,10 @@ func New(cfg Config) (*Server, error) {
 
 	s := &Server{
 		cfg: cfg, pool: pool, jwtKey: key,
-		planners:  map[string]context.CancelFunc{},
-		sandboxes: map[string]string{},
+		planners:      map[string]context.CancelFunc{},
+		sandboxes:     map[string]string{},
 		activeIntents: map[string]map[string]time.Time{},
-		sseHub:    NewSSEHub(),
+		sseHub:        NewSSEHub(),
 	}
 	go s.sseHub.run()
 	s.recoverOnStartup()

@@ -122,8 +122,8 @@ func extractGate(method, rawURL string, status int, respBody string) *gateSignal
 	if err != nil {
 		return nil
 	}
-	// 静态资源不产生 gate
-	if isStaticPath(u.Path) {
+	// 空对象/未替换模板是构造错误，不能产生可爬升业务门槛。
+	if isStaticPath(u.Path) || invalidCoveragePath(u.Path) {
 		return nil
 	}
 	body := strings.ToLower(respBody)
@@ -151,12 +151,113 @@ func extractGate(method, rawURL string, status int, respBody string) *gateSignal
 }
 
 func isStaticPath(p string) bool {
-	for _, ext := range []string{".js", ".css", ".png", ".jpg", ".jpeg", ".svg", ".gif", ".ico", ".woff", ".woff2", ".map", ".html"} {
+	for _, ext := range []string{".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".svg", ".gif", ".ico", ".woff", ".woff2", ".map", ".html"} {
 		if strings.HasSuffix(strings.ToLower(p), ext) {
 			return true
 		}
 	}
 	return p == "/" || p == ""
+}
+
+func isFrontendResource(p string) bool {
+	p = strings.ToLower(p)
+	return p == "/" || strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".mjs") || strings.HasSuffix(p, ".html")
+}
+
+// invalidCoveragePath 必须在 normalizePath 前运行；归一化只负责聚合，
+// 不能把脚本空值或未替换模板升级为真实对象证据。
+func invalidCoveragePath(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.Contains(p, "//") {
+		return true
+	}
+	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		seg = strings.ToLower(seg)
+		if nullLits[seg] || seg == "placeholder" || strings.ContainsAny(seg, "{}<>") || strings.HasPrefix(seg, ":") {
+			return true
+		}
+	}
+	return false
+}
+
+// coverageRequest 保留实际请求证据及已完成非建模意图的归属。
+// 空 Objective(建模/失败/未归属流量)可以做正向对照，不能证明测试维度。
+type coverageRequest struct {
+	Method, URL, ReqBody, RespBody, Objective string
+	AuthContext                               string // egress-authenticated digest or explicit anonymous; empty means unknown
+	Status                                    int
+	Denied                                    bool
+}
+
+func (s *Server) loadCoverageRequests(ctx context.Context, taskID string) ([]coverageRequest, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT t.method, t.url, t.status_code, t.denied, coalesce(t.req_body,''),
+		       coalesce(t.resp_body,''), coalesce(i.objective,''), coalesce(t.auth_context,'')
+		FROM traffic t LEFT JOIN intents i ON i.id=t.intent_id AND i.task_id=t.task_id
+		  AND i.status='done' AND i.mode<>'model'
+		WHERE t.task_id=$1 AND t.source='egress'`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var requests []coverageRequest
+	for rows.Next() {
+		var r coverageRequest
+		if err := rows.Scan(&r.Method, &r.URL, &r.Status, &r.Denied, &r.ReqBody, &r.RespBody, &r.Objective, &r.AuthContext); err != nil {
+			return nil, err
+		}
+		requests = append(requests, r)
+	}
+	return requests, rows.Err()
+}
+
+func (r coverageRequest) path() string {
+	u, err := url.Parse(r.URL)
+	if r.Denied || err != nil || invalidCoveragePath(u.Path) || isStaticPath(u.Path) {
+		return ""
+	}
+	return u.Path
+}
+
+func splitModelEndpoint(ep string) (method, path string) {
+	parts := strings.Fields(ep)
+	if len(parts) == 2 {
+		return strings.ToUpper(parts[0]), cleanFrontendPath(parts[1])
+	}
+	return "", cleanFrontendPath(ep)
+}
+
+func writeCoverageMethod(method string) bool {
+	switch strings.ToUpper(method) {
+	case "POST", "PUT", "PATCH", "DELETE":
+		return true
+	}
+	return false
+}
+
+func requestMatchesEndpoint(r coverageRequest, method, path string) bool {
+	p := r.path()
+	return p != "" && (method == "" || strings.EqualFold(r.Method, method)) && templateEndpointMatch(p, path)
+}
+
+// plausibleCoverageResponse 区分真实业务/权限拒绝与404/405/故障/代理拒绝。
+// 4xx只表示一次可解释的测试尝试，不单独证明完整覆盖。
+func plausibleCoverageResponse(r coverageRequest, dim string) bool {
+	if r.path() == "" || (!writeCoverageMethod(r.Method) && !strings.EqualFold(r.Method, "GET")) {
+		return false
+	}
+	if r.Status >= 200 && r.Status < 300 {
+		return true
+	}
+	if r.RespBody == "" {
+		return false
+	}
+	if dim == "authz" && (r.Status == 401 || r.Status == 403) {
+		return true
+	}
+	if r.Status == 400 || r.Status == 409 || r.Status == 422 {
+		return true
+	}
+	return r.Status == 403 && extractGate(r.Method, r.URL, r.Status, r.RespBody) != nil
 }
 
 // ---------- 2. 上下文参数变体提取 ----------
@@ -203,7 +304,7 @@ func extractFrontendVariants(body string) []paramVariant {
 	if len(body) < 32 {
 		return nil
 	}
-	seen := map[string]map[string]bool{}   // name -> values
+	seen := map[string]map[string]bool{}    // name -> values
 	nearEPs := map[string]map[string]bool{} // name -> 共现端点
 	add := func(name, val string, pos int) {
 		if frontendNoiseKeys[strings.ToLower(name)] || len(val) == 0 {
@@ -383,23 +484,18 @@ func (s *Server) unexploredSurfaces(ctx context.Context, taskID string) []string
 		rows.Close()
 	}
 	if len(surfaces) == 0 {
-		return nil
+		return s.unexploredActions(ctx, taskID)
 	}
 	touched := map[string]bool{}
-	if rows, err := s.pool.Query(ctx, `SELECT url FROM traffic WHERE task_id=$1`, taskID); err == nil {
-		for rows.Next() {
-			var raw string
-			if rows.Scan(&raw) != nil {
-				continue
-			}
-			if u, err := url.Parse(raw); err == nil {
-				segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-				if len(segs) >= 2 && segs[0] == "api" {
-					touched["/api/"+segs[1]] = true
-				}
-			}
+	requests, _ := s.loadCoverageRequests(ctx, taskID)
+	for _, r := range requests {
+		if r.path() == "" || r.Status < 200 || r.Status >= 300 {
+			continue
 		}
-		rows.Close()
+		segs := strings.Split(strings.Trim(r.path(), "/"), "/")
+		if len(segs) >= 2 && segs[0] == "api" {
+			touched["/api/"+segs[1]] = true
+		}
 	}
 	var out []string
 	for _, sf := range surfaces {
@@ -434,41 +530,93 @@ func (s *Server) unexploredActions(ctx context.Context, taskID string) []string 
 		if rows.Scan(&v) != nil {
 			continue
 		}
-		segs := strings.Split(strings.Trim(v, "/"), "/")
-		for _, sg := range segs[1:] {
-			if sg != "{id}" && reActionSeg.MatchString(sg) {
-				candidates = append(candidates, v)
-				break
-			}
-		}
+		candidates = append(candidates, v)
 	}
 	rows.Close()
-	if len(candidates) == 0 {
-		return nil
-	}
+	requests, _ := s.loadCoverageRequests(ctx, taskID)
+	return actionCoverageGaps(candidates, s.loadAppModel(ctx, taskID), requests)
+}
+
+// actionCoverageGaps: 每个声明方法独立检查；无方法引用保守要求写方法。
+// 只有完成非建模意图的请求能清动作，建模/失败/未归属请求只能做对照。
+// 真实4xx尝试需独立的同具体对象/方法成功对照，不表示其他维度已测或安全。
+func actionCoverageGaps(candidates []string, m *appModel, requests []coverageRequest) []string {
+	var out []string
 	seen := map[string]bool{}
-	if rows, err := s.pool.Query(ctx, `SELECT url FROM traffic WHERE task_id=$1`, taskID); err == nil {
-		for rows.Next() {
-			var raw string
-			if rows.Scan(&raw) != nil {
+	for _, candidate := range candidates {
+		declaredMethod, path := splitModelEndpoint(candidate)
+		action := false
+		for _, seg := range strings.Split(strings.Trim(path, "/"), "/") {
+			action = action || reActionSeg.MatchString(seg)
+		}
+		if !action {
+			continue
+		}
+		methods := map[string]bool{}
+		if declaredMethod != "" {
+			methods[declaredMethod] = true
+		} else if m != nil {
+			for _, mod := range m.Modules {
+				for _, ep := range mod.Endpoints {
+					method, p := splitModelEndpoint(ep)
+					if p == path && method != "" {
+						methods[method] = true
+					}
+				}
+			}
+		}
+		if len(methods) == 0 {
+			methods[""] = true // path-only, any write method; never substitute for a declared method
+		}
+		var ordered []string
+		for method := range methods {
+			ordered = append(ordered, method)
+		}
+		sort.Strings(ordered)
+		for _, method := range ordered {
+			key := strings.TrimSpace(method + " " + path)
+			if seen[key] {
 				continue
 			}
-			if u, err := url.Parse(raw); err == nil {
-				seen[normalizePath(u.Path)] = true
+			seen[key] = true
+			tested := false
+			for i, r := range requests {
+				if strings.TrimSpace(r.Objective) == "" || method == "" && !writeCoverageMethod(r.Method) {
+					continue
+				}
+				if !requestMatchesEndpoint(r, method, path) || !plausibleCoverageResponse(r, "logic") {
+					continue
+				}
+				if r.Status < 300 || hasPositiveControl(requests, i) {
+					tested = true
+					break
+				}
+			}
+			if !tested {
+				out = append(out, key+" (frontend action endpoint, no completed test with valid method/object/response evidence — dispatch an action intent with a positive control)")
 			}
 		}
-		rows.Close()
-	}
-	var out []string
-	for _, c := range candidates {
-		if !seen[c] {
-			out = append(out, c+" (frontend action endpoint, ZERO traffic — dispatch a write-path intent)")
-		}
-	}
-	if len(out) > 12 {
-		out = out[:12]
 	}
 	return out
+}
+
+func hasPositiveControl(requests []coverageRequest, testIndex int) bool {
+	for i, r := range requests {
+		if i != testIndex && r.Status >= 200 && r.Status < 300 && sameCoverageObject(requests[testIndex], r) {
+			return true
+		}
+	}
+	return false
+}
+
+// 对照不能跨归一化{id}、主机或方法；query输入另行比较。
+func sameCoverageObject(a, b coverageRequest) bool {
+	if a.path() == "" || a.path() != b.path() || !strings.EqualFold(a.Method, b.Method) {
+		return false
+	}
+	au, aerr := url.Parse(a.URL)
+	bu, berr := url.Parse(b.URL)
+	return aerr == nil && berr == nil && strings.EqualFold(au.Scheme, bu.Scheme) && strings.EqualFold(au.Host, bu.Host) && au.User.String() == bu.User.String()
 }
 
 // extractTrafficVariants: 从真实请求 URL query 提取参数变体(带端点归属)。
@@ -522,18 +670,14 @@ func (s *Server) recordReconSignals(ctx context.Context, taskID, method, rawURL 
 	// 纯流量判定, 零 LLM 成本。背景: demo-notes 回归 173 条 gate 中 169 条是 401
 	// "请先登录", worker 登录后这些 gate 仍永久标 blocked, 导致维度永远无法
 	// 闭合、扩展轮烧到预算耗尽。解除后 blockedDimensions 不再计它们。
-	if status >= 200 && status < 300 && !isStaticPath(u.Path) {
+	if status >= 200 && status < 300 && !isStaticPath(u.Path) && !invalidCoveragePath(u.Path) {
 		s.resolveGates(ctx, taskID, strings.ToUpper(method)+" "+normalizePath(u.Path))
 	}
 
 	// param-variant: 前端资源(JS/HTML)响应体 + 真实流量 query
 	if status >= 200 && status < 300 {
-		ct := "" // 无 header 留痕, 用路径后缀判定前端资源
-		lower := strings.ToLower(u.Path)
-		if strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".html") || lower == "/" {
-			ct = "frontend"
-		}
-		if ct == "frontend" {
+		// 无 header 留痕，只放行实际前端资源，不把CSS/图片等static当API。
+		if isFrontendResource(u.Path) {
 			for _, pv := range extractFrontendVariants(respBody) {
 				meta, _ := json.Marshal(map[string]any{
 					"values": pv.Values, "where": pv.Where, "source": u.Path, "endpoints": pv.Endpoints,

@@ -4,17 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
 const jwtTTL = 7 * 24 * time.Hour
 
 func (s *Server) signJWT(username string) (string, error) {
+	if len(s.jwtKey) < 32 {
+		return "", errors.New("JWT signing key unavailable or too short")
+	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 		Subject:   username,
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
@@ -59,9 +64,74 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 // ---------- handlers ----------
 
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
-	var n int
-	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM users`).Scan(&n)
-	writeJSON(w, 200, map[string]any{"initialized": n > 0, "loggedIn": s.whoAmI(r) != ""})
+	initialized, err := bootstrapInitialized(r.Context(), s.pool)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "initialization status unavailable")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"initialized": initialized, "loggedIn": s.whoAmI(r) != ""})
+}
+
+type authQueryStore interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+type authInitStore interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
+func bootstrapInitialized(ctx context.Context, db authQueryStore) (bool, error) {
+	var initialized bool
+	err := db.QueryRow(ctx, `SELECT initialized OR EXISTS (SELECT 1 FROM users)
+		FROM auth_bootstrap WHERE singleton = true`).Scan(&initialized)
+	return initialized, err
+}
+
+var errAlreadyInitialized = errors.New("already initialized")
+
+// createBootstrapAdmin consumes the global sentinel and inserts a user atomically.
+// The row lock serializes all server instances; users remains a multi-user table.
+func createBootstrapAdmin(ctx context.Context, db authInitStore, username, hash string, sign func(string) (string, error)) (string, error) {
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return "", fmt.Errorf("begin bootstrap: %w", err)
+	}
+	defer tx.Rollback(context.Background())
+
+	var initialized bool
+	if err := tx.QueryRow(ctx, `SELECT initialized FROM auth_bootstrap
+		WHERE singleton = true FOR UPDATE`).Scan(&initialized); err != nil {
+		return "", fmt.Errorf("lock bootstrap: %w", err)
+	}
+	if initialized {
+		return "", errAlreadyInitialized
+	}
+	var hasUsers bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users)`).Scan(&hasUsers); err != nil {
+		return "", fmt.Errorf("check users: %w", err)
+	}
+	if hasUsers {
+		return "", errAlreadyInitialized
+	}
+	tag, err := tx.Exec(ctx, `UPDATE auth_bootstrap SET initialized = true
+		WHERE singleton = true AND initialized = false`)
+	if err != nil {
+		return "", fmt.Errorf("consume bootstrap: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return "", errors.New("bootstrap sentinel was not consumed")
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO users(username, pass_hash) VALUES($1,$2)`, username, hash); err != nil {
+		return "", fmt.Errorf("insert bootstrap user: %w", err)
+	}
+	tok, err := sign(username)
+	if err != nil {
+		return "", fmt.Errorf("sign bootstrap token: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("commit bootstrap: %w", err)
+	}
+	return tok, nil
 }
 
 func (s *Server) whoAmI(r *http.Request) string {
@@ -69,8 +139,12 @@ func (s *Server) whoAmI(r *http.Request) string {
 	return u
 }
 
-// authInit 首次设置管理员密码(仅当无用户时)。
+// authInit 首次设置管理员密码(仅当 bootstrap 未消费且无用户时)。
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
+	s.authInitWithStore(w, r, s.pool)
+}
+
+func (s *Server) authInitWithStore(w http.ResponseWriter, r *http.Request, db authInitStore) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -86,25 +160,20 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "password must be at least 8 chars")
 		return
 	}
-	var n int
-	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM users`).Scan(&n)
-	if n > 0 {
-		writeErr(w, 409, "already initialized")
-		return
-	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "hash failed")
 		return
 	}
-	// 主键唯一约束兜底: 并发下只会有一个成功
-	_, err = s.pool.Exec(r.Context(),
-		`INSERT INTO users(username, pass_hash) VALUES($1,$2)`, req.Username, string(hash))
+	tok, err := createBootstrapAdmin(r.Context(), db, req.Username, string(hash), s.signJWT)
 	if err != nil {
-		writeErr(w, 409, "already initialized")
+		if errors.Is(err, errAlreadyInitialized) {
+			writeErr(w, http.StatusConflict, "already initialized")
+		} else {
+			writeErr(w, http.StatusInternalServerError, "initialization failed")
+		}
 		return
 	}
-	tok, _ := s.signJWT(req.Username)
 	setTokenCookie(w, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
@@ -125,7 +194,11 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "invalid credentials")
 		return
 	}
-	tok, _ := s.signJWT(req.Username)
+	tok, err := s.signJWT(req.Username)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "token signing failed")
+		return
+	}
 	setTokenCookie(w, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }

@@ -19,9 +19,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
+	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -52,29 +56,9 @@ func compileTestPlan(m *appModel, b budget) *testPlan {
 	if m == nil || len(m.Modules) == 0 {
 		return nil
 	}
-	missing := map[string]bool{}
-	reachable := 0
-	for _, r := range m.Roles {
-		if strings.EqualFold(r.Access, "reachable") {
-			reachable++
-		} else {
-			missing[strings.ToLower(r.Name)] = true
-		}
-	}
 	p := &testPlan{Gaps: append([]string{}, m.Gaps...)}
 	for _, mod := range m.Modules {
-		gap := false
-		if len(mod.Roles) > 0 {
-			gap = true
-			for _, rn := range mod.Roles {
-				if !missing[strings.ToLower(rn)] {
-					gap = false
-					break
-				}
-			}
-		} else if reachable == 0 {
-			gap = true // 无任何可用凭据且模块未标角色 → 不可测
-		}
+		gap := !moduleHasReachableRole(m, mod)
 		for _, d := range cellDims {
 			c := planCell{Module: mod.Name, Dim: d, Status: "pending"}
 			if gap {
@@ -115,9 +99,10 @@ func compileTestPlan(m *appModel, b budget) *testPlan {
 // ---------- 覆盖判定(双口径) ----------
 
 // moduleCoverage: 模型模块 × 真实触达。触达证据两路:
-//   1) egress 流量路径前缀命中模块 base_path(ground truth);
-//   2) 渗透意图 objective / 发现标题语料含模块名或 base_path(兜底:
-//      HTTPS CONNECT 留痕只有 host:443 无路径, 见 ADR-015c 已知限制)。
+//  1. egress 流量路径前缀命中模块 base_path(ground truth);
+//  2. 渗透意图 objective / 发现标题语料含模块名或 base_path(兜底:
+//     HTTPS CONNECT 留痕只有 host:443 无路径, 见 ADR-015c 已知限制)。
+//
 // 返回(已触达模块, 未触达模块, gap 模块)。
 func (s *Server) moduleCoverage(ctx context.Context, taskID string) (touched, untouched, gapMods []string) {
 	m := s.loadAppModel(ctx, taskID)
@@ -147,43 +132,16 @@ func (s *Server) moduleCoverage(ctx context.Context, taskID string) (touched, un
 		rows.Close()
 	}
 	text := corpus.String()
-	// 流量路径集合
+	// 模块 touched 仍是展示口径；矩阵维度不从它推导。
 	var paths []string
-	if rows, err := s.pool.Query(ctx, `SELECT url FROM traffic WHERE task_id=$1`, taskID); err == nil {
-		for rows.Next() {
-			var raw string
-			if rows.Scan(&raw) == nil {
-				if u, err := url.Parse(raw); err == nil && u.Path != "" {
-					paths = append(paths, strings.ToLower(u.Path))
-				}
-			}
-		}
-		rows.Close()
-	}
-	// gap 模块: 全部角色 missing
-	missing := map[string]bool{}
-	reachable := 0
-	for _, r := range m.Roles {
-		if strings.EqualFold(r.Access, "reachable") {
-			reachable++
-		} else {
-			missing[strings.ToLower(r.Name)] = true
+	requests, _ := s.loadCoverageRequests(ctx, taskID)
+	for _, r := range requests {
+		if r.path() != "" && r.Status >= 200 && r.Status < 300 {
+			paths = append(paths, strings.ToLower(r.path()))
 		}
 	}
 	for _, mod := range m.Modules {
-		isGap := false
-		if len(mod.Roles) > 0 {
-			isGap = true
-			for _, rn := range mod.Roles {
-				if !missing[strings.ToLower(rn)] {
-					isGap = false
-					break
-				}
-			}
-		} else if reachable == 0 {
-			isGap = true
-		}
-		if isGap {
+		if !moduleHasReachableRole(m, mod) {
 			gapMods = append(gapMods, mod.Name)
 			continue
 		}
@@ -236,32 +194,242 @@ func (s *Server) loadTestPlan(ctx context.Context, taskID string) *testPlan {
 	return &p
 }
 
-// refreshPlanStatus: 用真实触达证据刷新矩阵格子状态(pending→tested)。
+// refreshPlanStatus: 用独立实际请求/对照重算矩阵测试尝试状态。
 // gap 格不变(凭据缺口不是测出来的); 每轮 planner 决策前调用, 幂等。
 func (s *Server) refreshPlanStatus(ctx context.Context, taskID string) {
 	p := s.loadTestPlan(ctx, taskID)
 	if p == nil {
 		return
 	}
-	touched, _, _ := s.moduleCoverage(ctx, taskID)
-	tm := map[string]bool{}
-	for _, t := range touched {
-		tm[strings.ToLower(t)] = true
-	}
-	changed := false
-	for i := range p.Cells {
-		c := &p.Cells[i]
-		if c.Status == "pending" && tm[strings.ToLower(c.Module)] {
-			c.Status = "tested"
-			changed = true
-		}
-	}
-	if changed {
+	m := s.loadAppModel(ctx, taskID)
+	requests, err := s.loadCoverageRequests(ctx, taskID)
+	if err == nil && refreshPlanCells(p, m, requests) {
 		s.saveTestPlan(ctx, taskID, p)
 	}
 }
 
-// refreshTestPlan: 模型热更新后重编译矩阵 —— 保留已测格状态, 新模块补新格,
+func moduleHasReachableRole(m *appModel, mod modelModule) bool {
+	if m == nil {
+		return false
+	}
+	for _, r := range m.Roles {
+		if !modelRoleReachable(r) {
+			continue
+		}
+		if len(mod.Roles) == 0 {
+			return true
+		}
+		for _, name := range mod.Roles {
+			if strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(r.Name)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// 不用 POST/order/admin 这类泛词代替实际测试维度。
+var planDimEvidence = map[string]*regexp.Regexp{
+	"authz":  regexp.MustCompile(`(?i)\bauthz\b|\bidor\b|cross[- ](?:account|tenant|owner|role|user)|access[- ]control|authoriz|unauthoriz|越权|权限校验`),
+	"tamper": regexp.MustCompile(`(?i)tamper|mass[- ]assignment|over[- ]posting|field[- ]manipulation|篡改`),
+	"logic":  regexp.MustCompile(`(?i)\blogic\b|business[- ]logic|workflow[- ]abuse|state[- ]machine|out[- ]of[- ]order|\brace\b|\bparallel\b|replay|double[- ](?:spend|credit|refund|submit)|numeric|precision|negative (?:amount|quantity)|业务逻辑|状态机|竞态|重放`),
+}
+
+// 一个意图只能归属一个维度；同维度的同义词可以共现，多维混杂不填格。
+func planObjectiveDimension(objective string) string {
+	dim := ""
+	for _, d := range cellDims {
+		if planDimEvidence[d].MatchString(objective) {
+			if dim != "" {
+				return ""
+			}
+			dim = d
+		}
+	}
+	return dim
+}
+
+type coverageInput struct {
+	query, body any
+	parsed      bool
+	nonempty    bool
+}
+
+// 保留数字精度，同时把1/1.0等序列化差异归为同值；区别数字与字符串。
+type coverageNumber string
+
+func normalizeCoverageJSON(v any) any {
+	switch v := v.(type) {
+	case json.Number:
+		literal := string(v)
+		if len(literal) > 128 {
+			return v
+		}
+		if i := strings.IndexAny(literal, "eE"); i >= 0 {
+			exponent, err := strconv.Atoi(literal[i+1:])
+			if err != nil || exponent > 1000 || exponent < -1000 {
+				return v // 攻击输入可能有极大指数，保守原值比较，不放大内存
+			}
+		}
+		if n, ok := new(big.Rat).SetString(literal); ok {
+			return coverageNumber(n.RatString())
+		}
+	case map[string]any:
+		for k, value := range v {
+			v[k] = normalizeCoverageJSON(value)
+		}
+	case []any:
+		for i, value := range v {
+			v[i] = normalizeCoverageJSON(value)
+		}
+	}
+	return v
+}
+
+// 无Content-Type留痕：只认完整JSON容器、显式key=value form或合法query。
+// 空{} / []不提供篡改字段；原始/不可解析body仍可用于相同输入的对照比较。
+func requestCoverageInput(r coverageRequest) coverageInput {
+	in := coverageInput{parsed: true}
+	u, err := url.Parse(r.URL)
+	if err != nil {
+		return coverageInput{parsed: false}
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		in.query, in.parsed = u.RawQuery, false
+	} else {
+		in.query = q
+		for name := range q {
+			if name == "" {
+				in.parsed = false
+			} else {
+				in.nonempty = true
+			}
+		}
+	}
+	body := strings.TrimSpace(r.ReqBody)
+	if body == "" {
+		return in
+	}
+	in.body = body
+	if json.Valid([]byte(body)) {
+		var v any
+		decoder := json.NewDecoder(strings.NewReader(body))
+		decoder.UseNumber()
+		if decoder.Decode(&v) == nil {
+			switch v := v.(type) {
+			case map[string]any:
+				in.body = nil
+				if len(v) > 0 {
+					in.body, in.nonempty = normalizeCoverageJSON(v), true
+				}
+				return in
+			case []any:
+				in.body = nil
+				if len(v) > 0 {
+					in.body, in.nonempty = normalizeCoverageJSON(v), true
+				}
+				return in
+			}
+		}
+	} else if !strings.HasPrefix(body, "{") && !strings.HasPrefix(body, "[") && strings.Contains(body, "=") {
+		if form, err := url.ParseQuery(body); err == nil && len(form) > 0 {
+			valid := true
+			for name := range form {
+				valid = valid && name != ""
+			}
+			if valid {
+				in.body, in.nonempty = form, true
+				return in
+			}
+		}
+	}
+	in.parsed = false
+	return in
+}
+
+func sameCoverageInput(a, b coverageInput) bool {
+	return reflect.DeepEqual(a.query, b.query) && reflect.DeepEqual(a.body, b.body)
+}
+
+// 对照必须是独立请求，成功2xx、同具体对象和方法，且认证上下文已知。
+// authz只改变认证；tamper需要实际非空字段/值变化；logic需要实际重放或变化写。
+func hasDimensionControl(requests []coverageRequest, testIndex int, dim string) bool {
+	r := requests[testIndex]
+	auth := strings.TrimSpace(r.AuthContext)
+	if auth == "" || dim != "authz" && !writeCoverageMethod(r.Method) {
+		return false
+	}
+	input := requestCoverageInput(r)
+	for i, control := range requests {
+		controlAuth := strings.TrimSpace(control.AuthContext)
+		if i == testIndex || control.Status < 200 || control.Status >= 300 || controlAuth == "" || !sameCoverageObject(r, control) {
+			continue
+		}
+		baseline := requestCoverageInput(control)
+		sameInput := sameCoverageInput(input, baseline)
+		switch dim {
+		case "authz":
+			if auth != controlAuth && sameInput {
+				return true
+			}
+		case "tamper":
+			if auth == controlAuth && input.parsed && baseline.parsed && input.nonempty && !sameInput {
+				return true
+			}
+		case "logic":
+			if auth == controlAuth && (sameInput || input.parsed && baseline.parsed && input.nonempty) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// refreshPlanCells: 完成非建模意图只提供单一维度，独立请求对照提供实际证据。
+// tested仅表示维度相关尝试，不是安全结论；缺认证、单请求、混杂意图均pending。
+// 按证据重算非gap格，可降回pending；missing-role gap永远不靠触达清掉。
+func refreshPlanCells(p *testPlan, m *appModel, requests []coverageRequest) bool {
+	if p == nil || m == nil {
+		return false
+	}
+	changed := false
+	for i := range p.Cells {
+		c := &p.Cells[i]
+		if c.Status == "gap" || planDimEvidence[c.Dim] == nil {
+			continue
+		}
+		status, reason := "pending", ""
+		for _, mod := range m.Modules {
+			if !strings.EqualFold(c.Module, mod.Name) || !moduleHasReachableRole(m, mod) {
+				continue
+			}
+			for j, r := range requests {
+				if planObjectiveDimension(r.Objective) != c.Dim || !plausibleCoverageResponse(r, c.Dim) {
+					continue
+				}
+				for _, ep := range mod.Endpoints {
+					method, path := splitModelEndpoint(ep)
+					if requestMatchesEndpoint(r, method, path) && hasDimensionControl(requests, j, c.Dim) {
+						status = "tested"
+						reason = "dimension-specific test attempt with independent request/control evidence; not a safety verdict"
+						break
+					}
+				}
+				if status == "tested" {
+					break
+				}
+			}
+		}
+		if c.Status != status || c.Reason != reason {
+			c.Status, c.Reason = status, reason
+			changed = true
+		}
+	}
+	return changed
+}
+
+// refreshTestPlan: 模型热更新后重编译矩阵，按实际请求重算，不继承旧tested。
 // 派生轮数重算(只升不降)。每轮 planner 决策前调用, 幂等。
 func (s *Server) refreshTestPlan(ctx context.Context, taskID string) {
 	m := s.loadAppModel(ctx, taskID)
@@ -271,7 +439,9 @@ func (s *Server) refreshTestPlan(ctx context.Context, taskID string) {
 	// ★ 第⑧项: 发现层确定性兜底 —— 前端引用了但 LLM 建模漏掉的面,
 	// 用客观清单补进模型再编译矩阵。否则漏面 = 零派单 = 假全面
 	// (run-A 漏 holdings → redeem 双花整条链从未被测)。
-	if s.backfillModelModules(ctx, taskID, m) {
+	changed := s.backfillModelModules(ctx, taskID, m)
+	changed = s.promoteRolesByCredentials(ctx, taskID, m) || changed
+	if changed {
 		var complete bool
 		_ = s.pool.QueryRow(ctx, `SELECT complete FROM app_models WHERE task_id=$1`, taskID).Scan(&complete)
 		s.saveAppModel(ctx, taskID, m, complete)
@@ -281,27 +451,27 @@ func (s *Server) refreshTestPlan(ctx context.Context, taskID string) {
 	if err := s.pool.QueryRow(ctx, `SELECT budget FROM tasks WHERE id=$1`, taskID).Scan(&budgetB); err == nil {
 		_ = json.Unmarshal(budgetB, &b)
 	}
+	old := s.loadTestPlan(ctx, taskID)
+	requests, err := s.loadCoverageRequests(ctx, taskID)
+	if err != nil {
+		requests = nil // 不能沿用旧tested掩盖证据读取失败
+	}
+	if fresh := recompileTestPlan(m, b, old, requests); fresh != nil {
+		s.saveTestPlan(ctx, taskID, fresh)
+	}
+}
+
+func recompileTestPlan(m *appModel, b budget, old *testPlan, requests []coverageRequest) *testPlan {
 	fresh := compileTestPlan(m, b)
 	if fresh == nil {
-		return
+		return nil
 	}
-	old := s.loadTestPlan(ctx, taskID)
-	if old != nil {
-		prev := map[string]string{}
-		for _, c := range old.Cells {
-			prev[c.Module+"/"+c.Dim] = c.Status
-		}
-		for i := range fresh.Cells {
-			c := &fresh.Cells[i]
-			if st, ok := prev[c.Module+"/"+c.Dim]; ok && st == "tested" {
-				c.Status = "tested" // 已测格不因重编译回退
-			}
-		}
-		if fresh.DerivedRounds < old.DerivedRounds {
-			fresh.DerivedRounds = old.DerivedRounds
-		}
+	if old != nil && fresh.DerivedRounds < old.DerivedRounds {
+		fresh.DerivedRounds = old.DerivedRounds
 	}
-	s.saveTestPlan(ctx, taskID, fresh)
+	// 只继承预算，不继承格状态或旧理由；真实证据可重建tested，凭据缺口仍gap。
+	refreshPlanCells(fresh, m, requests)
+	return fresh
 }
 
 // ---------- planner 消费 ----------
@@ -326,7 +496,13 @@ func (s *Server) planSituation(ctx context.Context, taskID string) string {
 	}
 	var sb strings.Builder
 	sb.WriteString("== COMPILED TEST PLAN (module × dimension matrix — the real scope derived from the application model) ==\n")
-	sb.WriteString(fmt.Sprintf("Tested cells: %d/%d. Derived round budget: %d.\n", len(tested), len(p.Cells), p.DerivedRounds))
+	sb.WriteString(fmt.Sprintf("Tested cells: %d/%d (dimension-related test attempts, NOT safety verdicts). Derived round budget: %d.\n", len(tested), len(p.Cells), p.DerivedRounds))
+	if len(p.Gaps) > 0 {
+		sb.WriteString("Explicit plan gaps (must remain in the final partial-coverage summary):\n")
+		for _, gap := range p.Gaps {
+			sb.WriteString("  - " + gap + "\n")
+		}
+	}
 	if len(pending) > 0 {
 		sb.WriteString("★ UNTESTED cells (dispatch intents against these BEFORE declaring done; spread across modules, do not deep-dive one module while others stay untested):\n")
 		for i, c := range pending {
@@ -352,18 +528,16 @@ func (s *Server) planSituation(ctx context.Context, taskID string) string {
 
 // planGaps: 未测格 + gap 格(扩展轮准入与 done-gate 用)。
 func (s *Server) planGaps(ctx context.Context, taskID string) []string {
-	p := s.loadTestPlan(ctx, taskID)
+	return planCellGaps(s.loadTestPlan(ctx, taskID))
+}
+
+func planCellGaps(p *testPlan) []string {
 	if p == nil {
 		return nil
 	}
-	var out []string
+	out := append([]string{}, p.Gaps...)
 	for _, c := range p.Cells {
-		// ★ gap 格也是硬缺口(可复用修复): "缺凭据所以没测"不等于"覆盖已闭合"。
-		// 旧逻辑只认 pending, 于是整模块被判 gap 时反而被当作无缺口 →
-		// 提前收敛(实测 demo-wealth run-D 第 5 轮就 frontier closed, 3 模块
-		// 9 格从未测过)。凭据可能在后续轮次拿到(注册/提权/泄露), 届时
-		// refreshTestPlan 会把 gap 重编译为 pending 继续派单。
-		if c.Status == "pending" || c.Status == "gap" {
+		if c.Status != "tested" {
 			out = append(out, c.Module+"/"+c.Dim)
 		}
 	}

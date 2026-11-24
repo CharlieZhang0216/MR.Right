@@ -33,13 +33,13 @@ import (
 // ---------- 模型 schema ----------
 
 type appModel struct {
-	Summary  string           `json:"summary"`
-	Entities []modelEntity    `json:"entities"`
-	Roles    []modelRole      `json:"roles"`
-	Flows    []modelFlow      `json:"flows"`
-	Modules  []modelModule    `json:"modules"`
-	Gaps     []string         `json:"gaps"` // 能力/凭据缺口(缺 admin 凭据等), 显式标注而非 negative
-	Notes    []string         `json:"notes"`
+	Summary  string        `json:"summary"`
+	Entities []modelEntity `json:"entities"`
+	Roles    []modelRole   `json:"roles"`
+	Flows    []modelFlow   `json:"flows"`
+	Modules  []modelModule `json:"modules"`
+	Gaps     []string      `json:"gaps"` // 能力/凭据缺口(缺 admin 凭据等), 显式标注而非 negative
+	Notes    []string      `json:"notes"`
 }
 
 type modelEntity struct {
@@ -324,7 +324,7 @@ func (s *Server) mergeModelAssets(ctx context.Context, taskID string, assets []w
 			found := false
 			for i := range m.Roles {
 				if strings.EqualFold(m.Roles[i].Name, mr.Name) {
-					if mr.Credentials != "" {
+					if usableRoleCredentials(mr.Credentials) {
 						m.Roles[i].Credentials = mr.Credentials
 						m.Roles[i].Access = "reachable"
 					}
@@ -333,8 +333,9 @@ func (s *Server) mergeModelAssets(ctx context.Context, taskID string, assets []w
 				}
 			}
 			if !found {
-				if mr.Access == "" {
-					mr.Access = "missing"
+				mr.Access = "missing"
+				if usableRoleCredentials(mr.Credentials) || strings.EqualFold(mr.Name, "anonymous") {
+					mr.Access = "reachable"
 				}
 				m.Roles = append(m.Roles, mr)
 			}
@@ -347,18 +348,8 @@ func (s *Server) mergeModelAssets(ctx context.Context, taskID string, assets []w
 			}
 		}
 	}
-	// ★ 角色可达性确定性推导(可复用, 不依赖 LLM 自觉上报 model-role):
-	// 只要任务已拿到任何可用凭据(credential 资产 / 注册登录成功流量),
-	// 就把"缺凭据"的角色标为 reachable。
-	//
-	// 为什么需要: 旧逻辑只在 worker 主动写回 kind="model-role" 时才更新
-	// Access。实测 demo-wealth 回归 run-D: worker 已成功注册 2 个账号并拿到
-	// admin 凭据(credential 资产), 但 model-role 上报 0 次 → 模型里
-	// user 永远 access=missing → recharges/transfers/uploads 三模块 9 格
-	// 全被判 gap → planGaps 只认 pending 不认 gap → 第 5 轮就
-	// "coverage frontier closed" 提前收敛(13 findings), 而同条件上一次
-	// 上报过 1 次 model-role 的任务跑了 17 轮 40 findings。
-	// 把"有没有凭据"这一客观事实交给确定性判据, 而非 LLM 的记性。
+	// 角色可达性只从明确绑定到该角色的可用凭据推导。
+	// 任意凭据/登录 2xx 都不能证明其他角色(尤其 admin)可达。
 	if s.promoteRolesByCredentials(ctx, taskID, m) {
 		changed = true
 	}
@@ -454,73 +445,126 @@ func (s *Server) backfillModelModules(ctx context.Context, taskID string, m *app
 		})
 	}
 	s.logActivity(ctx, taskID, "", "system", map[string]any{
-		"msg": "model modules backfilled from frontend references (deterministic discovery, LLM-independent)",
+		"msg":     "model modules backfilled from frontend references (deterministic discovery, LLM-independent)",
 		"modules": segs,
 	})
 	return true
 }
 
-// promoteRolesByCredentials: 有可用凭据就把 missing 角色提升为 reachable。
-// 判据(任一成立即认为"已持有会话能力"):
-//  1. 存在 kind=credential 资产(worker 显式记录的账号/口令/token);
-//  2. 注册/登录/取码类端点出现过 2xx(说明自助开户或登录已成功)。
-//
-// 保守边界: 只提升 access, 不臆造角色名、不改模块归属、不删 gap 记录 ——
-// 若某模块确实需要更高权限角色, 其 403 仍会由运行时 gate 机制如实反映。
+// promoteRolesByCredentials 不从登录成功猜角色。credential.meta.role 必须
+// 明确绑定模型中的角色；model-role.credentials 本身也是明确绑定渠道。
 func (s *Server) promoteRolesByCredentials(ctx context.Context, taskID string, m *appModel) bool {
 	if m == nil || len(m.Roles) == 0 {
 		return false
 	}
-	hasMissing := false
-	for _, r := range m.Roles {
-		if !strings.EqualFold(r.Access, "reachable") {
-			hasMissing = true
-			break
+	var assets []wbAsset
+	rows, err := s.pool.Query(ctx, `SELECT value, coalesce(meta,'') FROM assets WHERE task_id=$1 AND kind='credential'`, taskID)
+	if err == nil {
+		for rows.Next() {
+			a := wbAsset{Kind: "credential"}
+			if rows.Scan(&a.Value, &a.Meta) == nil {
+				assets = append(assets, a)
+			}
 		}
+		rows.Close()
 	}
-	if !hasMissing {
-		return false
-	}
-	var creds int
-	if err := s.pool.QueryRow(ctx,
-		`SELECT count(*) FROM assets WHERE task_id=$1 AND kind='credential'`, taskID).Scan(&creds); err != nil {
-		return false
-	}
-	if creds == 0 {
-		// 兜底: 自助注册/登录成功的客观留痕(端点名通用, 不绑定具体靶机)。
-		_ = s.pool.QueryRow(ctx, `
-			SELECT count(*) FROM traffic
-			WHERE task_id=$1 AND NOT denied AND status_code BETWEEN 200 AND 299
-			  AND method='POST'
-			  AND (url ~* '/(register|signup|sign-up|login|signin|sign-in|auth/token|session)(/|$|\?)')`,
-			taskID).Scan(&creds)
-	}
-	if creds == 0 {
-		return false
-	}
-	changed := false
-	for i := range m.Roles {
-		if strings.EqualFold(m.Roles[i].Access, "reachable") {
-			continue
-		}
-		// anonymous 无需凭据, 本就可测。
-		if strings.EqualFold(m.Roles[i].Name, "anonymous") {
-			m.Roles[i].Access = "reachable"
-			changed = true
-			continue
-		}
-		m.Roles[i].Access = "reachable"
-		if m.Roles[i].Credentials == "" || strings.HasPrefix(strings.ToLower(m.Roles[i].Credentials), "unknown") {
-			m.Roles[i].Credentials = "obtained at runtime (see credential assets)"
-		}
-		changed = true
-	}
+	changed := promoteBoundRoles(m, assets)
 	if changed {
 		s.logActivity(ctx, taskID, "", "system", map[string]any{
-			"msg": "roles promoted to reachable from credential evidence (deterministic, no model-role writeback needed)",
+			"msg": "roles promoted from explicitly role-bound credential evidence",
 		})
 	}
 	return changed
+}
+
+func usableRoleCredentials(v string) bool {
+	return usableRoleCredentialsAtDepth(v, 0)
+}
+
+func usableRoleCredentialsAtDepth(v string, depth int) bool {
+	if depth > 4 {
+		return false // nested named assignments are not a credible credential format
+	}
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "" || nullLits[v] || v == "missing" || v == "unavailable" || v == "placeholder" || v == "n/a" {
+		return false
+	}
+	for _, prefix := range []string{"unknown", "no credential", "not available", "obtained at runtime", "see credential", "<"} {
+		if strings.HasPrefix(v, prefix) {
+			return false
+		}
+	}
+	// user:None / token=missing and delimiter-only structures are not secrets.
+	parts := strings.FieldsFunc(v, func(r rune) bool {
+		return r == ':' || r == '/' || r == '=' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	if len(parts) == 0 || strings.HasSuffix(v, ":") || strings.HasPrefix(v, ":") {
+		return false
+	}
+	for _, part := range parts {
+		if nullLits[part] || part == "unknown" || part == "placeholder" || part == "missing" || part == "unavailable" || strings.ContainsAny(part, "{}<>") {
+			return false
+		}
+	}
+	// A named credential assignment must contain a value. Do not mistake the
+	// padding of an opaque base64 token for an empty named assignment.
+	for _, field := range strings.Split(v, ";") {
+		if name, value, ok := strings.Cut(strings.TrimSpace(field), "="); ok {
+			switch strings.TrimSpace(name) {
+			case "token", "access_token", "password", "pass", "pwd", "secret", "cookie", "authorization", "session", "user", "username", "email":
+				if !usableRoleCredentialsAtDepth(value, depth+1) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func promoteBoundRoles(m *appModel, assets []wbAsset) bool {
+	if m == nil {
+		return false
+	}
+	bound := map[string]string{}
+	for _, a := range assets {
+		if a.Kind != "credential" || !usableRoleCredentials(a.Value) {
+			continue
+		}
+		var meta struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal([]byte(a.Meta), &meta) == nil && strings.TrimSpace(meta.Role) != "" {
+			bound[strings.ToLower(strings.TrimSpace(meta.Role))] = a.Value
+		}
+	}
+	changed := false
+	for i := range m.Roles {
+		r := &m.Roles[i]
+		cred := r.Credentials
+		if !usableRoleCredentials(cred) {
+			cred = bound[strings.ToLower(strings.TrimSpace(r.Name))]
+		}
+		if !strings.EqualFold(strings.TrimSpace(r.Name), "anonymous") && !usableRoleCredentials(cred) {
+			if strings.EqualFold(r.Access, "reachable") {
+				r.Access = "missing"
+				changed = true
+			}
+			continue
+		}
+		if !strings.EqualFold(r.Access, "reachable") || (usableRoleCredentials(cred) && r.Credentials != cred) {
+			r.Access = "reachable"
+			if usableRoleCredentials(cred) {
+				r.Credentials = cred
+			}
+			changed = true
+		}
+	}
+	return changed
+}
+
+func modelRoleReachable(r modelRole) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Name), "anonymous") ||
+		(strings.EqualFold(r.Access, "reachable") && usableRoleCredentials(r.Credentials))
 }
 
 func unionStr(a, b []string) []string {
@@ -541,6 +585,7 @@ func unionStr(a, b []string) []string {
 // ---------- 持久化 ----------
 
 func (s *Server) saveAppModel(ctx context.Context, taskID string, m *appModel, complete bool) {
+	promoteBoundRoles(m, nil)
 	mb, err := json.Marshal(m)
 	if err != nil {
 		return
@@ -562,6 +607,7 @@ func (s *Server) loadAppModel(ctx context.Context, taskID string) *appModel {
 	if json.Unmarshal(mb, &m) != nil {
 		return nil
 	}
+	promoteBoundRoles(&m, nil)
 	return &m
 }
 
@@ -662,6 +708,9 @@ func (s *Server) modelSituation(ctx context.Context, taskID string) string {
 		}
 		sb.WriteString("Entities: " + strings.Join(names, ", ") + "\n")
 	}
+	if missing := missingModelRoles(m); len(missing) > 0 {
+		sb.WriteString("MISSING ROLE CREDENTIALS: " + strings.Join(missing, ", ") + ". Request these specific roles from the user; do not guess or reuse another role's credentials. Record role binding in model-role.credentials or credential.meta.role. Until supplied, preserve missing-role gaps and report partial coverage.\n")
+	}
 	if len(m.Gaps) > 0 {
 		sb.WriteString("Capability gaps (NOT negative results — these surfaces are UNTESTABLE until the gap is closed; report them as gaps, never as safe):\n")
 		for _, g := range m.Gaps {
@@ -669,6 +718,32 @@ func (s *Server) modelSituation(ctx context.Context, taskID string) string {
 		}
 	}
 	return sb.String()
+}
+
+func missingModelRoles(m *appModel) []string {
+	if m == nil {
+		return nil
+	}
+	reachable := map[string]bool{}
+	names := map[string]bool{}
+	for _, r := range m.Roles {
+		name := strings.ToLower(strings.TrimSpace(r.Name))
+		names[name] = true
+		reachable[name] = modelRoleReachable(r)
+	}
+	for _, mod := range m.Modules {
+		for _, name := range mod.Roles {
+			names[strings.ToLower(strings.TrimSpace(name))] = true
+		}
+	}
+	var missing []string
+	for name := range names {
+		if name != "" && !reachable[name] {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(missing)
+	return missing
 }
 
 // ---------- Phase C 增量回写(发现新面 → 模型热更新) ----------
@@ -698,70 +773,76 @@ func (s *Server) harvestModelFromTraffic(ctx context.Context, taskID, method, ra
 	if !s.appModelComplete(ctx, taskID) || s.modelingActive(ctx, taskID) {
 		return
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Path == "" || isStaticPath(u.Path) {
-		return
-	}
 	m := s.loadAppModel(ctx, taskID)
-	if m == nil {
-		return
+	if harvestModelTraffic(m, method, rawURL, status, respBody) {
+		s.saveAppModel(ctx, taskID, m, true)
+		s.logActivity(ctx, taskID, "", "model", map[string]any{
+			"msg":     "model hot-updated from pentest traffic (incremental replanning)",
+			"modules": len(m.Modules),
+		})
+	}
+}
+
+// harvestModelTraffic 是 Phase C 实际使用的收割核。前端可以贡献路由引用，
+// 但资源自身不是 API；引用未声明 method 时也不能继承资源 GET 方法。
+func harvestModelTraffic(m *appModel, method, rawURL string, status int, respBody string) bool {
+	u, err := url.Parse(rawURL)
+	if m == nil || err != nil || u.Path == "" || status < 200 || status >= 400 {
+		return false
+	}
+	frontend := isFrontendResource(u.Path) && strings.EqualFold(method, "GET") && status < 300
+	if isStaticPath(u.Path) && !frontend {
+		return false
 	}
 	changed := false
-	addModulePath := func(p string) {
+	addModulePath := func(p, epMethod string) {
+		if isStaticPath(p) || invalidCoveragePath(p) {
+			return
+		}
 		p = normalizePath(p)
 		segs := strings.Split(strings.Trim(p, "/"), "/")
 		if len(segs) == 0 || segs[0] == "" || segs[0] == "api" {
-			return // /api/* 由 surface 信号与 LLM 建模覆盖
+			return // /api/* 保留 frontend-endpoint assets → backfill 渠道
 		}
 		base := "/" + segs[0]
-		for _, mod := range m.Modules {
+		ep := p
+		if epMethod != "" {
+			ep = strings.ToUpper(epMethod) + " " + p
+		}
+		for i := range m.Modules {
+			mod := &m.Modules[i] // 必须更新实际 slice 元素而非 range 值拷贝
 			if strings.EqualFold(mod.BasePath, base) || strings.EqualFold(mod.Name, segs[0]) {
-				// 已知模块: 补端点(并集)
-				ep := strings.ToUpper(method) + " " + p
 				before := len(mod.Endpoints)
 				mod.Endpoints = unionStr(mod.Endpoints, []string{ep})
-				if len(mod.Endpoints) != before {
-					changed = true
-				}
+				changed = changed || len(mod.Endpoints) != before
 				return
 			}
 		}
-		// 新面: 补录模块(角色未知 → 继承可用角色, 不标 gap)
 		var roles []string
 		for _, r := range m.Roles {
-			if strings.EqualFold(r.Access, "reachable") {
+			if modelRoleReachable(r) {
 				roles = append(roles, r.Name)
 			}
 		}
 		m.Modules = append(m.Modules, modelModule{
-			Name: segs[0], BasePath: base,
-			Endpoints: []string{strings.ToUpper(method) + " " + p},
-			Roles:     roles, UIVisible: false,
+			Name: segs[0], BasePath: base, Endpoints: []string{ep}, Roles: roles,
 		})
 		m.Notes = unionStr(m.Notes, []string{"discovered during pentest: " + base})
 		changed = true
 	}
-	addModulePath(u.Path)
-	// 前端资源: 收割导航/表单/fetch 引用的非 /api 路由(根因③的确定性兜底)
-	lower := strings.ToLower(u.Path)
-	if strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".html") || lower == "/" {
+	if !isStaticPath(u.Path) {
+		addModulePath(u.Path, method)
+	}
+	if frontend {
 		for _, mt := range reFrontendModulePath.FindAllStringSubmatch(respBody, 200) {
 			p := mt[1]
 			if p == "" {
 				p = mt[2]
 			}
-			if p != "" && !isStaticPath(p) {
-				addModulePath(p)
-			}
+			addModulePath(p, "")
 		}
 	}
-	if changed {
-		s.saveAppModel(ctx, taskID, m, true)
-		s.logActivity(ctx, taskID, "", "model", map[string]any{
-			"msg": "model hot-updated from pentest traffic (incremental replanning)",
-			"modules": len(m.Modules),
-		})
-	}
+	return changed
 }
 
 // ---------- 控制台 API ----------

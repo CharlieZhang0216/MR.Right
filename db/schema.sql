@@ -205,9 +205,92 @@ ALTER TABLE intents  ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal
 -- B: 服务端证据佐证(与 traffic 留痕交叉核验; NULL=未核验)
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS corroborated boolean;
 
+-- ============ 迁移: negative result 流量反证 (2026-11-18 极限深测驱动) ============
+-- 证伪结论("race-safe"/"hardened")与 positive finding 一样需要独立审计:
+-- 同端点存在成功违例流量时标 CONTRADICTED, 提示人工/planner 重测。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS contradicted     boolean NOT NULL DEFAULT false;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS contradiction_note text    NOT NULL DEFAULT '';
+
 -- ============ 外网目标扫描迁移(幂等) ============
 -- 授权断言留痕: scope 含外部目标(公网 IP/域名)时, 建任务必须携带授权确认。
 -- acknowledged_at = 用户勾选「我持有书面授权」的时间; authz_note = 授权说明(可选)。
 -- 注: 列名不用 authorization(PostgreSQL 保留字)。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS acknowledged_at timestamptz;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS authz_note      text NOT NULL DEFAULT '';
+
+-- ============ 迁移: 流量意图归属 (2026-11-20 报告证据溯源) ============
+-- traffic.intent_id: 该请求发生时任务正在执行的意图(时间窗归属)。
+-- runner 在意图开始/结束时上报 step, server 据此维护活动意图集;
+-- internalTraffic 入库时按 created_at 落在哪个意图的执行窗内归属。
+-- 旧数据为 ''(报告佐证留痕回退到任务级端点匹配)。
+ALTER TABLE traffic ADD COLUMN IF NOT EXISTS intent_id text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS traffic_intent_idx ON traffic(task_id, intent_id) WHERE intent_id <> '';
+
+-- ============ 迁移: 应用模型驱动规划 (ADR-016 两阶段范式) ============
+-- Phase A 业务建模探查的结构化产物(实体/角色/流程/模块/权限门)。
+-- 按任务落库: resume 不重建模型; complete=建模闸门判定(确定性判据)。
+-- 覆盖度对模型计算(模块×维度矩阵), 替代抽象关键词自欺口径。
+CREATE TABLE IF NOT EXISTS app_models (
+  task_id    text PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  model      jsonb NOT NULL DEFAULT '{}',
+  complete   boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+-- Phase B 编译产物: 测试矩阵(模块×维度) + 派生轮数。授权边界不可扩,
+-- 测试计划可编译可见可审(scope 双层语义)。
+CREATE TABLE IF NOT EXISTS test_plans (
+  task_id    text PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  plan       jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE test_plans ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='test_plans' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON test_plans
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
+ALTER TABLE app_models ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='app_models' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON app_models
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
+
+-- ============ 迁移: 全局一次性管理员 bootstrap ==========
+-- 独立单例行, 不改变 users 的多用户能力; 已有用户的数据库永久关闭 bootstrap。
+-- authInit 在同一事务中锁此行并条件消费; 初始化失败回滚, 后续删用户也不重开。
+CREATE TABLE IF NOT EXISTS auth_bootstrap (
+  singleton   boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  initialized boolean NOT NULL DEFAULT false
+);
+INSERT INTO auth_bootstrap(singleton, initialized)
+  SELECT true, EXISTS (SELECT 1 FROM users)
+ON CONFLICT (singleton) DO UPDATE
+  SET initialized = auth_bootstrap.initialized OR EXCLUDED.initialized;
+
+-- ============ 迁移: 独立 egress 留痕来源 ==========
+-- 历史记录保留为 legacy, 不自动晋升为独立证据。首次迁移仅清除旧的
+-- 流量派生判断, 保留原始发现和 runner 自检。后续启动不重置新判断。
+DO $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(771894015);
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'traffic' AND column_name = 'source'
+  ) THEN
+    ALTER TABLE traffic ADD COLUMN source text NOT NULL DEFAULT 'legacy';
+    UPDATE findings SET corroborated = NULL, contradicted = false, contradiction_note = '';
+  END IF;
+END $$;
+ALTER TABLE traffic ADD COLUMN IF NOT EXISTS auth_context text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS traffic_trusted_task_idx ON traffic(task_id, id) WHERE source = 'egress';

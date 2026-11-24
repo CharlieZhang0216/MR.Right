@@ -16,6 +16,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -26,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +44,7 @@ type config struct {
 	server       string
 	relayTarget  string // 控制面 host:port(中继固定目标)
 	internalTok  string
+	reportTok    string // Independent traffic credential; not a proxy password.
 	cacheTTL     time.Duration
 	maxBodyStore int
 	// 前端资源(JS/HTML)留痕上限: 业务参数开关常位于 bundle 后半段,
@@ -79,7 +83,7 @@ type Proxy struct {
 	scopeDNS   map[string]scopeDNSRow
 	// ★ ADR-015: 每任务独立 scope 是放行决策的唯一依据(此前是并集放行 +
 	// host 反查归属, 双任务并发互扩白名单)。数据面凭据携带 taskID,
-	// 放行只查该任务自己的条目; taskForHost 仅剩留痕兜底。
+	// 放行和留痕只使用验证过的任务身份；无身份留痕保持未归属。
 	taskScopes []taskScope
 }
 
@@ -94,12 +98,16 @@ func main() {
 	flag.StringVar(&cfg.socksListen, "socks", envOr("EGRESS_SOCKS", "0.0.0.0:1080"), "socks5 listen addr")
 	flag.StringVar(&cfg.relayListen, "relay", envOr("EGRESS_RELAY", "0.0.0.0:8792"), "control-plane relay listen addr")
 	flag.StringVar(&cfg.server, "server", envOr("MRRIGHT_SERVER", "http://127.0.0.1:8790"), "control plane url")
-	flag.StringVar(&cfg.internalTok, "token", os.Getenv("MRRIGHT_INTERNAL_TOKEN"), "internal api token")
+	flag.StringVar(&cfg.internalTok, "token", os.Getenv("MRRIGHT_INTERNAL_TOKEN"), "runner/proxy token")
+	flag.StringVar(&cfg.reportTok, "report-token", os.Getenv("MRRIGHT_EGRESS_TOKEN"), "independent traffic ingestion token")
 	flag.StringVar(&cfg.relayTarget, "relay-target", envOr("MRRIGHT_RELAY_TARGET", "host.docker.internal:8790"), "relay upstream (control plane host:port)")
 	cfg.cacheTTL = 30 * time.Second
 	cfg.maxBodyStore = 16 << 10
 	cfg.frontendBodyStore = 512 << 10
 	flag.Parse()
+	if cfg.internalTok == "" || len(cfg.reportTok) < 32 || cfg.reportTok == cfg.internalTok {
+		log.Fatal("runner token and a distinct MRRIGHT_EGRESS_TOKEN (at least 32 characters) are required")
+	}
 
 	p := &Proxy{cfg: cfg}
 	// egress 自身转发到目标必须直连(它自己就是代理, 绝不能再走 HTTP_PROXY 环境变量,
@@ -404,36 +412,13 @@ type scopeDNSRow struct {
 	at  time.Time
 }
 
-// taskForHost: 无身份场景的流量归属兜底(仅留痕, 不参与放行决策)。
-// 有身份的请求直接用 cred.taskID, 不再走这个启发式。
-func (p *Proxy) taskForHost(hostport string) string {
-	host, _ := splitHostPort(hostport)
-	var ips []net.IP
-	if ip := net.ParseIP(host); ip != nil {
-		ips = []net.IP{ip}
-	} else {
-		if addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), host); err == nil {
-			for _, a := range addrs {
-				ips = append(ips, a.IP)
-			}
-		}
-	}
-	p.scopeMu.RLock()
-	defer p.scopeMu.RUnlock()
-	for _, ts := range p.taskScopes {
-		if scope.MatchHost(ts.entries, hostport, ips) {
-			return ts.taskID
-		}
-	}
-	return ""
-}
-
-// attrTask: 留痕归属 —— 有身份直取, 无身份回退 host 启发式。
-func (p *Proxy) attrTask(cred proxyCred, hostport string) string {
-	if cred.taskID != "" {
+// attrTask: only authenticated proxy identity can attribute traffic. A denied
+// unauthenticated request remains unattributed; a host match is not task identity.
+func (p *Proxy) attrTask(cred proxyCred, _ string) string {
+	if cred.ok {
 		return cred.taskID
 	}
-	return p.taskForHost(hostport)
+	return ""
 }
 
 func (p *Proxy) ruleDeny(host string) string {
@@ -483,7 +468,8 @@ func matchHostRule(r rule, host string) bool {
 		p := strings.ToLower(r.Pattern)
 		return host == strings.TrimPrefix(p, ".") || strings.HasSuffix(host, p)
 	case "regex":
-		return strings.Contains(host, strings.ToLower(r.Pattern))
+		re, err := regexp.Compile(r.Pattern)
+		return err == nil && re.MatchString(host)
 	}
 	return false
 }
@@ -707,7 +693,7 @@ func (p *Proxy) sniffTunnel(client, target net.Conn, cred proxyCred, host string
 			TaskID: p.attrTask(cred, host), Host: host,
 			Method: req.Method, URL: "http://" + host + path, StatusCode: code,
 			ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.respBodyLimit(req.URL.Path)),
-			DurationMs: time.Since(start).Milliseconds(),
+			DurationMs: time.Since(start).Milliseconds(), AuthContext: p.authContext(req),
 		})
 	}
 }
@@ -1057,16 +1043,38 @@ func (p *Proxy) runRelay() {
 // ---------- 留痕上报 ----------
 
 type trafficReport struct {
-	TaskID     string `json:"task_id"`
-	Host       string `json:"host"`
-	Method     string `json:"method"`
-	URL        string `json:"url"`
-	StatusCode int    `json:"status_code"`
-	Denied     bool   `json:"denied"`
-	DenyReason string `json:"deny_reason"`
-	ReqBody    string `json:"req_body"`
-	RespBody   string `json:"resp_body"`
-	DurationMs int64  `json:"duration_ms"`
+	TaskID      string `json:"task_id"`
+	Host        string `json:"host"`
+	Method      string `json:"method"`
+	URL         string `json:"url"`
+	StatusCode  int    `json:"status_code"`
+	Denied      bool   `json:"denied"`
+	DenyReason  string `json:"deny_reason"`
+	ReqBody     string `json:"req_body"`
+	RespBody    string `json:"resp_body"`
+	DurationMs  int64  `json:"duration_ms"`
+	AuthContext string `json:"auth_context"`
+}
+
+// authContext fingerprints only target authentication headers, never proxy
+// credentials. It proves an observed context variation, not a user's identity.
+// Opaque TLS/SOCKS records have no request headers and retain an unknown value.
+func (p *Proxy) authContext(r *http.Request) string {
+	if r == nil || len(p.cfg.reportTok) < 32 {
+		return ""
+	}
+	auth, cookies := r.Header.Values("Authorization"), r.Header.Values("Cookie")
+	if len(auth) == 0 && len(cookies) == 0 {
+		return "anonymous"
+	}
+	mac := hmac.New(sha256.New, []byte(p.cfg.reportTok))
+	for _, field := range [][]string{auth, cookies} {
+		for _, value := range field {
+			fmt.Fprintf(mac, "%d:%s;", len(value), value)
+		}
+		mac.Write([]byte{0})
+	}
+	return fmt.Sprintf("hmac-sha256:%x", mac.Sum(nil))
 }
 
 func (p *Proxy) reportTraffic(r *http.Request, cred proxyCred, host string, code int, denied bool, ruleName string, reqBody, respBody []byte, dur time.Duration) {
@@ -1075,7 +1083,7 @@ func (p *Proxy) reportTraffic(r *http.Request, cred proxyCred, host string, code
 		Host:   host, Method: r.Method, URL: r.URL.String(), StatusCode: code,
 		Denied: denied, DenyReason: ruleName,
 		ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.respBodyLimit(r.URL.Path)),
-		DurationMs: dur.Milliseconds(),
+		DurationMs: dur.Milliseconds(), AuthContext: p.authContext(r),
 	}
 	p.postReport(rep)
 }
@@ -1098,20 +1106,32 @@ func (p *Proxy) reportConnect(cred proxyCred, host string, denied bool, ruleName
 	p.postReport(trafficReport{TaskID: p.attrTask(cred, host), Host: host, Method: "CONNECT", URL: "https://" + host, Denied: denied, DenyReason: ruleName})
 }
 
-func (p *Proxy) postReport(rep trafficReport) {
-	if p.reportClient == nil {
-		return // 防御: 未初始化上报 client 时静默跳过, 绝不因留痕失败而崩溃主流程
+func (p *Proxy) postReport(rep trafficReport) error {
+	if p.reportClient == nil || len(p.cfg.reportTok) < 32 || p.cfg.reportTok == p.cfg.internalTok {
+		return fmt.Errorf("independent traffic reporting is not configured")
 	}
-	body, _ := json.Marshal(rep)
-	req, _ := http.NewRequest("POST", p.cfg.server+"/api/internal/traffic", bytes.NewReader(body))
+	body, err := json.Marshal(rep)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("POST", p.cfg.server+"/api/internal/traffic", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Token", p.cfg.internalTok)
+	req.Header.Set("X-Internal-Token", p.cfg.reportTok)
 	resp, err := p.reportClient.Do(req)
 	if err != nil {
 		log.Printf("[egress] report failed: %v", err)
-		return
+		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		err := fmt.Errorf("traffic ingestion http %d", resp.StatusCode)
+		log.Printf("[egress] report failed: %v", err)
+		return err
+	}
+	return nil
 }
 
 func clip(b []byte, n int) string {

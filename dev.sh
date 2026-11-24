@@ -65,6 +65,29 @@ fi
 INTERNAL_TOKEN=$(cat data/.internal_token)
 export MRRIGHT_INTERNAL_TOKEN="$INTERNAL_TOKEN"
 
+# Independent traffic credential: never injected into task runners. Existing
+# files are read only; exclusive creation avoids overwriting a saved secret.
+if [ -z "$MRRIGHT_EGRESS_TOKEN" ]; then
+  MRRIGHT_EGRESS_TOKEN=$(python3 -c '
+import os, secrets
+path = "data/.egress_token"
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+except FileExistsError:
+    pass
+else:
+    with os.fdopen(fd, "w") as f:
+        f.write(secrets.token_hex(32) + "\n")
+with open(path) as f:
+    print(f.read().strip())
+')
+fi
+if [ ${#MRRIGHT_EGRESS_TOKEN} -lt 32 ] || [ "$MRRIGHT_EGRESS_TOKEN" = "$INTERNAL_TOKEN" ]; then
+  printf '%s\n' 'A distinct MRRIGHT_EGRESS_TOKEN of at least 32 characters is required.' >&2
+  exit 1
+fi
+export MRRIGHT_EGRESS_TOKEN
+
 build_images() {
   # 版本注入: VERSION 文件是单一事实来源, git commit/时间戳构建时固化进二进制
   local ver commit built

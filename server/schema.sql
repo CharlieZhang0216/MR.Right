@@ -265,3 +265,32 @@ BEGIN
       WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
   END IF;
 END $$;
+
+-- ============ 迁移: 全局一次性管理员 bootstrap ==========
+-- 独立单例行, 不改变 users 的多用户能力; 已有用户的数据库永久关闭 bootstrap。
+-- authInit 在同一事务中锁此行并条件消费; 初始化失败回滚, 后续删用户也不重开。
+CREATE TABLE IF NOT EXISTS auth_bootstrap (
+  singleton   boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  initialized boolean NOT NULL DEFAULT false
+);
+INSERT INTO auth_bootstrap(singleton, initialized)
+  SELECT true, EXISTS (SELECT 1 FROM users)
+ON CONFLICT (singleton) DO UPDATE
+  SET initialized = auth_bootstrap.initialized OR EXCLUDED.initialized;
+
+-- ============ 迁移: 独立 egress 留痕来源 ==========
+-- 历史记录保留为 legacy, 不自动晋升为独立证据。首次迁移仅清除旧的
+-- 流量派生判断, 保留原始发现和 runner 自检。后续启动不重置新判断。
+DO $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(771894015);
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'traffic' AND column_name = 'source'
+  ) THEN
+    ALTER TABLE traffic ADD COLUMN source text NOT NULL DEFAULT 'legacy';
+    UPDATE findings SET corroborated = NULL, contradicted = false, contradiction_note = '';
+  END IF;
+END $$;
+ALTER TABLE traffic ADD COLUMN IF NOT EXISTS auth_context text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS traffic_trusted_task_idx ON traffic(task_id, id) WHERE source = 'egress';

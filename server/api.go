@@ -49,11 +49,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Goal   string   `json:"goal"`
 		Scope  []string `json:"scope"`
 		Budget struct {
-			MaxRounds    int `json:"max_rounds"`
-			Workers      int `json:"workers"`
-			MaxTurns     int `json:"max_turns"`
-			ExtendRounds int `json:"extend_rounds"` // ADR-010 动态扩展轮(0=默认2, 负数=禁用)
-			Modeling     string `json:"modeling"`    // ADR-016 Phase A 建模("off"=禁用, 默认启用)
+			MaxRounds    int    `json:"max_rounds"`
+			Workers      int    `json:"workers"`
+			MaxTurns     int    `json:"max_turns"`
+			ExtendRounds int    `json:"extend_rounds"` // ADR-010 动态扩展轮(0=默认2, 负数=禁用)
+			Modeling     string `json:"modeling"`      // ADR-016 Phase A 建模("off"=禁用, 默认启用)
 		} `json:"budget"`
 		Start         bool   `json:"start"`
 		Acknowledged  bool   `json:"acknowledged"`  // 外部目标授权断言(必勾)
@@ -101,7 +101,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	s.logActivity(r.Context(), id, "", "system", map[string]any{"msg": "task created", "scope": req.Scope})
 	if external {
 		s.logActivity(r.Context(), id, "", "system", map[string]any{
-			"msg": "external-target authorization asserted",
+			"msg":          "external-target authorization asserted",
 			"acknowledged": req.Acknowledged, "authorization": req.Authorization,
 		})
 	}
@@ -488,7 +488,7 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 	if limit > 2000 {
 		limit = 2000
 	}
-	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at FROM traffic`
+	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at, source FROM traffic`
 	if where != "" {
 		q += where
 	} else {
@@ -509,18 +509,18 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for rows.Next() {
 		var id int64
-		var tid, host, method, url, denyReason string
+		var tid, host, method, url, denyReason, source string
 		var code int
 		var denied bool
 		var dur int64
 		var ts time.Time
-		if err := rows.Scan(&id, &tid, &host, &method, &url, &code, &denied, &denyReason, &dur, &ts); err != nil {
+		if err := rows.Scan(&id, &tid, &host, &method, &url, &code, &denied, &denyReason, &dur, &ts, &source); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
 			"id": id, "task_id": tid, "host": host, "method": method, "url": url,
 			"status_code": code, "denied": denied, "deny_reason": denyReason,
-			"duration_ms": dur, "created_at": ts,
+			"duration_ms": dur, "created_at": ts, "source": source,
 		})
 	}
 	writeJSON(w, 200, map[string]any{

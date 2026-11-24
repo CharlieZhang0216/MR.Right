@@ -118,7 +118,13 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 	if extend < 0 {
 		extend = 0 // 负数显式禁用
 	}
-	maxAllowed := b.MaxRounds + extend
+	// 本次执行的绝对预算天花板只计算一次。新模块可消耗有界派生额度，
+	// done/空派单重试不能每轮重新追加 extend 或无限抬高轮数。
+	roundCeiling := b.MaxRounds
+	if derivedCap := min(b.MaxRounds*2, 40); derivedCap > roundCeiling {
+		roundCeiling = derivedCap
+	}
+	roundCeiling += extend
 
 	// ★ ADR-015b 轮次水位: 续跑(重启恢复/stop→start)从 intents 水位续接,
 	// 不再从 1 重计 —— 否则重启一次预算就翻倍, 且 situation 轮次语境失真。
@@ -151,121 +157,156 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 			s.saveTestPlan(ctx, taskID, p)
 			if p.DerivedRounds > b.MaxRounds {
 				s.logActivity(ctx, taskID, "", "system", map[string]any{
-					"msg": "round budget derived from application model",
+					"msg":      "round budget derived from application model",
 					"original": b.MaxRounds, "derived": p.DerivedRounds,
 					"cells": len(p.Cells), "modeling_rounds": p.ModelingRounds,
 				})
 				b.MaxRounds = p.DerivedRounds
-				maxAllowed = b.MaxRounds + extend
 			}
 		}
 	}
 
-	for round := startRound; round <= maxAllowed; round++ {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		// ★ ADR-016: 每轮重编译矩阵(模型可能已被 Phase C 流量热更新)
-		// 并刷新格子状态(真实触达证据, 幂等)。新面 → 新格 → 新派单方向。
-		s.refreshTestPlan(ctx, taskID)
-		s.refreshPlanStatus(ctx, taskID)
-		if p := s.loadTestPlan(ctx, taskID); p != nil && p.DerivedRounds > b.MaxRounds {
-			b.MaxRounds = p.DerivedRounds
-			maxAllowed = b.MaxRounds + extend
-		}
-
-		// 扩展轮准入检查: 覆盖已闭合就不再烧预算。
-		// ★ ADR-016: 矩阵未测格也是硬缺口 —— 抽象维度全绿但整模块未触达
-		// 时不允许收敛(acme-portal 归因根因④的结构性修复)。
-		if round > b.MaxRounds {
-			gaps := s.coverageGaps(ctx, taskID)
-			gaps = append(gaps, s.planGaps(ctx, taskID)...)
-			if len(gaps) == 0 {
-				s.finishTask(taskID, "done", fmt.Sprintf("coverage frontier closed after %d rounds; no unexplored attack surface remains", round-1))
-				return
+	status, result := runPlannerRounds(ctx, startRound, b.MaxRounds, extend, roundCeiling, plannerRoundOps{
+		refresh: func() int {
+			s.refreshTestPlan(ctx, taskID)
+			s.refreshPlanStatus(ctx, taskID)
+			if p := s.loadTestPlan(ctx, taskID); p != nil {
+				return p.DerivedRounds
 			}
-			s.logActivity(ctx, taskID, "", "system", map[string]any{
-				"msg": "extension round granted (coverage gaps remain)", "round": round, "gaps": gaps,
-			})
-		}
+			return b.MaxRounds
+		},
+		gaps: func() []string {
+			gaps := append(s.coverageGaps(ctx, taskID), s.planGaps(ctx, taskID)...)
+			for _, role := range missingModelRoles(s.loadAppModel(ctx, taskID)) {
+				gaps = append(gaps, "missing-role:"+role)
+			}
+			return gaps
+		},
+		decide: func(round, limit int, notice string) (*plannerDecision, error) {
+			situation := s.buildSituation(ctx, taskID, scope, round) + notice
+			decision, err := s.askPlanner(ctx, prov, title, goal, scope, situation, round, limit)
+			if err == nil {
+				s.recordLLMUsage(ctx, taskID, "planner", prov, decision.usage)
+			}
+			return decision, err
+		},
+		execute: func(round int, decision *plannerDecision) error {
+			return s.executePlannerRound(ctx, taskID, round, b, decision)
+		},
+	})
+	if ctx.Err() == nil && status != "" {
+		s.finishTask(taskID, status, result)
+	}
+}
 
-		situation := s.buildSituation(ctx, taskID, scope, round)
-		decision, err := s.askPlanner(ctx, prov, title, goal, scope, situation, round, maxAllowed)
+// plannerRoundOps 只隔离外部IO，使实际轮次/终止闸门可离线回归；不改变
+// Server/DB/LLM契约。partial沿用stopped终态，不引入新的生命周期状态。
+type plannerRoundOps struct {
+	refresh func() int
+	gaps    func() []string
+	decide  func(round, limit int, notice string) (*plannerDecision, error)
+	execute func(round int, decision *plannerDecision) error
+}
+
+func runPlannerRounds(ctx context.Context, startRound, baseRounds, extend, ceiling int, ops plannerRoundOps) (string, string) {
+	limit := min(baseRounds+extend, ceiling)
+	stalls := 0
+	notice := ""
+	for round := startRound; round <= limit; round++ {
+		if ctx.Err() != nil {
+			return "", ""
+		}
+		if derived := ops.refresh(); derived > baseRounds {
+			baseRounds = min(derived, ceiling-extend)
+			limit = min(baseRounds+extend, ceiling)
+		}
+		if round > baseRounds && len(ops.gaps()) == 0 {
+			return "done", fmt.Sprintf("coverage frontier closed after %d rounds", round-1)
+		}
+		decision, err := ops.decide(round, limit, notice)
+		if ctx.Err() != nil {
+			return "", ""
+		}
 		if err != nil {
-			// 用户 stop / 进程关停导致的 ctx 取消不是任务失败 —— 不覆盖
-			// stopPlanner 已写入的 stopped 状态(否则终态显示 failed 误导复盘)。
+			return "failed", "planner llm error: " + err.Error()
+		}
+		if decision == nil {
+			return "failed", "planner returned no decision"
+		}
+		if decision.done || len(decision.intents) == 0 {
+			gaps := ops.gaps() // done和空派单均不可绕过确定性缺口闸门
+			if len(gaps) == 0 {
+				return "done", decision.summaryOr("coverage frontier closed; exploration converged")
+			}
+			stalls++
+			if stalls >= 2 || round >= limit {
+				return "stopped", partialCoverageResult("planner returned done/no executable directions", gaps)
+			}
+			notice = "\nDETERMINISTIC COMPLETION VETO: unresolved gaps: " + strings.Join(gaps, ", ") + ". Dispatch evidence-backed tests for testable gaps; request the exact missing roles instead of guessing. If blocked, report partial coverage, NEVER coverage complete.\n"
+			continue // 最多一次补规划，仍消耗固定轮次预算
+		}
+		stalls = 0
+		notice = ""
+		if err := ops.execute(round, decision); err != nil {
 			if ctx.Err() != nil {
-				return
+				return "", ""
 			}
-			s.finishTask(taskID, "failed", "planner llm error: "+err.Error())
-			return
-		}
-		s.recordLLMUsage(ctx, taskID, "planner", prov, decision.usage)
-
-		if decision.done {
-			s.finishTask(taskID, "done", decision.summary)
-			return
-		}
-		if len(decision.intents) == 0 {
-			// 无新方向 = 收敛
-			s.finishTask(taskID, "done", decision.summaryOr("no new directions; exploration converged"))
-			return
-		}
-
-		s.logActivity(ctx, taskID, "", "plan", map[string]any{
-			"round": round, "reasoning": decision.reasoning, "intents": decision.intents,
-		})
-
-		// 落库意图(含 mode)
-		var ids []string
-		hasDeep := false
-		for i, in := range decision.intents {
-			if i >= b.Workers {
-				break // 每轮最多并发 workers 条
-			}
-			mode := "normal"
-			if in.Mode == "deep" && !hasDeep {
-				mode = "deep"
-				hasDeep = true // 每轮最多一条 deep(提示词已约定, 这里硬限制兜底)
-			}
-			var id string
-			err := s.pool.QueryRow(ctx, `
-				INSERT INTO intents(task_id, round, seq, objective, target, mode)
-				VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,
-				taskID, round, i+1, in.Objective, in.Target, mode).Scan(&id)
-			if err != nil {
-				log.Printf("[planner %s] insert intent: %v", taskID, err)
-				continue
-			}
-			ids = append(ids, id)
-			s.logActivity(ctx, taskID, id, "system", map[string]any{"msg": "intent created", "objective": in.Objective, "target": in.Target, "mode": mode})
-		}
-		if len(ids) == 0 {
-			s.finishTask(taskID, "failed", "could not persist intents")
-			return
-		}
-
-		// 起沙箱 runner 执行本轮意图。
-		// turn 预算按意图粒度由 runner 处理(claim 下发 mode, deep 翻倍),
-		// 沙箱环境变量保持基础值 —— 避免"轮级×意图级"双重翻倍。
-		// ★ ADR-013: 基础 turn 下限 12(原 8/10 装不下"爬前置+利用"长链);
-		// 任务显式配置更高值时尊重配置。deep 意图在 runner 内再翻倍。
-		turns := b.MaxTurns
-		if turns < 12 {
-			turns = 12
-		}
-		if err := s.runSandbox(ctx, taskID, ids, turns); err != nil {
-			s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "sandbox round failed: " + err.Error()})
-			// 单轮失败不终止任务, 下一轮 planner 会看到失败状态
-			for _, id := range ids {
-				_, _ = s.pool.Exec(ctx, `UPDATE intents SET status='failed', updated_at=now() WHERE id=$1 AND status IN ('pending','claimed','running')`, id)
-			}
+			return "failed", err.Error()
 		}
 	}
-	s.finishTask(taskID, "done", fmt.Sprintf("budget exhausted after %d rounds (incl. extension)", maxAllowed))
+	if ctx.Err() != nil {
+		return "", ""
+	}
+	ops.refresh() // 最后一轮执行证据也必须进入预算耗尽闸门
+	if gaps := ops.gaps(); len(gaps) > 0 {
+		return "stopped", partialCoverageResult("budget exhausted", gaps)
+	}
+	return "done", fmt.Sprintf("budget exhausted after %d rounds; deterministic coverage gaps closed", limit)
+}
+
+func partialCoverageResult(reason string, gaps []string) string {
+	return "partial coverage: " + reason + "; unresolved gaps: " + strings.Join(gaps, ", ")
+}
+
+func (s *Server) executePlannerRound(ctx context.Context, taskID string, round int, b budget, decision *plannerDecision) error {
+	s.logActivity(ctx, taskID, "", "plan", map[string]any{
+		"round": round, "reasoning": decision.reasoning, "intents": decision.intents,
+	})
+	var ids []string
+	hasDeep := false
+	for i, in := range decision.intents {
+		if i >= b.Workers {
+			break
+		}
+		mode := "normal"
+		if in.Mode == "deep" && !hasDeep {
+			mode = "deep"
+			hasDeep = true
+		}
+		var id string
+		err := s.pool.QueryRow(ctx, `
+			INSERT INTO intents(task_id, round, seq, objective, target, mode)
+			VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,
+			taskID, round, i+1, in.Objective, in.Target, mode).Scan(&id)
+		if err != nil {
+			log.Printf("[planner %s] insert intent: %v", taskID, err)
+			continue
+		}
+		ids = append(ids, id)
+		s.logActivity(ctx, taskID, id, "system", map[string]any{"msg": "intent created", "objective": in.Objective, "target": in.Target, "mode": mode})
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("could not persist intents")
+	}
+	// 保留原沙箱策略：deep仅意图级翻倍，单轮失败留痕后继续。
+	turns := max(b.MaxTurns, 12)
+	if err := s.runSandbox(ctx, taskID, ids, turns); err != nil {
+		s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "sandbox round failed: " + err.Error()})
+		for _, id := range ids {
+			_, _ = s.pool.Exec(ctx, `UPDATE intents SET status='failed', updated_at=now() WHERE id=$1 AND status IN ('pending','claimed','running')`, id)
+		}
+	}
+	return nil
 }
 
 func (s *Server) plannerContext(ctx context.Context, taskID string) (*llm.Provider, budget, []string, string, string, error) {

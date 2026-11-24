@@ -72,28 +72,21 @@ func TestUnionStr(t *testing.T) {
 	}
 }
 
-// 建模低风险写白名单: 注册/登录/创建豁免; 删除/支付/转账一律不豁免。
+// 建模豁免只允许有限字面量登录; 注册、创建和文件输出保持审批。
 func TestModelingWriteWhitelist(t *testing.T) {
-	allow := []string{
-		`curl -X POST http://t/auth/register -d '{"username":"test2"}'`,
-		`curl -X POST http://t/api/orders -d '{"item":"x"}'`, // create 语义? 无关键词 → 不豁免
-		`curl -X POST http://t/signup -d 'u=a&p=b'`,
-		`curl -c jar -X POST http://t/auth/login -d 'u=a&p=b'`,
-	}
-	// 注: 第二条无白名单关键词, 应不豁免 —— 单独断言
-	if modelingWriteWhitelisted(allow[1]) {
-		t.Error("plain POST without whitelist keyword should not be exempted")
-	}
-	for _, c := range []string{allow[0], allow[2], allow[3]} {
-		if !modelingWriteWhitelisted(c) {
-			t.Errorf("should whitelist: %s", c)
-		}
+	if !modelingWriteWhitelisted(`curl -q -X POST http://t/auth/login -d 'u=a&p=b'`) {
+		t.Error("literal login should qualify for the narrow exception")
 	}
 	deny := []string{
+		`curl -q -X POST http://t/auth/register -d '{"username":"test2"}'`,
+		`curl -q -X POST http://t/api/orders -d '{"item":"x"}'`,
+		`curl -q -X POST http://t/signup -d 'u=a&p=b'`,
+		`curl -q -c jar -X POST http://t/auth/login -d 'u=a&p=b'`,
+		`curl -X POST http://t/auth/login -d 'u=a&p=b'`,
 		`curl -X DELETE http://t/api/orders/1`,
 		`curl -X POST http://t/api/register -d '{}' && curl -X POST http://t/api/transfer -d '{}'`,
 		`curl -X POST http://t/orders/1/refund`,
-		`curl http://t/health`, // 无写语义
+		`curl http://t/health`,
 	}
 	for _, c := range deny {
 		if modelingWriteWhitelisted(c) {

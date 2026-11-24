@@ -41,6 +41,7 @@ services:
     environment:
       MRRIGHT_PG_DSN: "postgres://mrright:${MRRIGHT_PG_PASSWORD:-mrright-dev}@postgres:5432/mrright?sslmode=disable"
       MRRIGHT_INTERNAL_TOKEN: "${MRRIGHT_INTERNAL_TOKEN}"
+      MRRIGHT_EGRESS_TOKEN: "${MRRIGHT_EGRESS_TOKEN:?set a separate egress traffic credential or use dev.sh}"
       MRRIGHT_NET: mrright-runner-net
       DOCKER_HOST: "unix:///var/run/docker.sock"
       # 中和 ~/.docker/config.json proxies 注入的宿主代理(127.0.0.1:7890 容器内不可达):
@@ -117,6 +118,8 @@ services:
       MRRIGHT_SERVER: "http://server:8790"
       MRRIGHT_RELAY_TARGET: "server:8790"
       MRRIGHT_INTERNAL_TOKEN: "${MRRIGHT_INTERNAL_TOKEN}"
+      # Only server and egress receive this credential, never a task runner.
+      MRRIGHT_EGRESS_TOKEN: "${MRRIGHT_EGRESS_TOKEN:?set a separate egress traffic credential or use dev.sh}"
     networks:
       mrright-runner-net:
         aliases: [egress]

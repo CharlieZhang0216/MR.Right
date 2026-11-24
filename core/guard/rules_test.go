@@ -1,6 +1,10 @@
 package guard
 
-import "testing"
+import (
+	"fmt"
+	"sync"
+	"testing"
+)
 
 func rule(name, target, typ, pattern, action string, prio int, enabled bool) Rule {
 	return Rule{Name: name, Target: target, Type: typ, Pattern: pattern, Action: action, Priority: prio, Builtin: true, Enabled: enabled}
@@ -19,11 +23,11 @@ func TestEvaluateHost_DenyByFuzzyDomain(t *testing.T) {
 		action string
 	}{
 		{"www.fbi.gov", "deny"},
-		{"fbi.gov", "deny"},          // 精确根域也命中(fuzzy 去前导点)
+		{"fbi.gov", "deny"},            // 精确根域也命中(fuzzy 去前导点)
 		{"sub.beijing.gov.cn", "deny"}, // .gov.cn 由第二条规则命中
-		{"example.com", "allow"},     // 未命中 → 默认 allow(由 egress scope 白名单再兜底)
-		{"gov.example.com", "allow"}, // 前缀不是后缀, 不命中
-		{"notgov.com", "allow"},      // 后缀伪装不命中
+		{"example.com", "allow"},       // 未命中 → 默认 allow(由 egress scope 白名单再兜底)
+		{"gov.example.com", "allow"},   // 前缀不是后缀, 不命中
+		{"notgov.com", "allow"},        // 后缀伪装不命中
 	}
 	for _, c := range cases {
 		d := EvaluateHost(rules, c.host)
@@ -155,4 +159,41 @@ func TestSortByPriority_StableAndNonMutating(t *testing.T) {
 	if in[0].Name != "a" {
 		t.Error("sortByPriority 不应修改入参切片")
 	}
+}
+
+func TestRegexCacheConcurrentColdPatterns(t *testing.T) {
+	const workers, patterns = 32, 64
+	// Clear only this test's keys so every invocation exercises cold writes.
+	for i := 0; i < patterns; i++ {
+		reCache.Delete(fmt.Sprintf("^concurrent-cold-%d$", i))
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < patterns; i++ {
+				input := fmt.Sprintf("concurrent-cold-%d", i)
+				pattern := "^" + input + "$"
+				hostRule := rule("cold-host", "host", "regex", pattern, "deny", 1, true)
+				cmdRule := rule("cold-command", "tool_input", "regex", pattern, "approve", 1, true)
+				if got := EvaluateHost([]Rule{hostRule}, input); got.Action != "deny" {
+					t.Errorf("cold host pattern %q: %s", pattern, got.Action)
+				}
+				if got := EvaluateCommand([]Rule{cmdRule}, input); got.Action != "approve" {
+					t.Errorf("cold command pattern %q: %s", pattern, got.Action)
+				}
+				if compile(pattern) != compile(pattern) {
+					t.Errorf("pattern %q did not return the shared cached regexp", pattern)
+				}
+				if compile("[invalid-concurrent-cold") != nil {
+					t.Error("invalid regex must still return nil")
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
 }

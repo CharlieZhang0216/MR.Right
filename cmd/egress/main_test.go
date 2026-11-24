@@ -153,7 +153,7 @@ func TestMatchHostRule(t *testing.T) {
 		{"fuzzy_domain", ".gov", "fbi.gov", true},
 		{"fuzzy_domain", ".gov", "gov.example.com", false},
 		{"fuzzy_domain", "example.com", "example.com", true},
-		{"regex", "evil", "notevil.com", true}, // egress 的 regex 简化为子串包含
+		{"regex", "evil", "notevil.com", true}, // Unanchored regexp intentionally permits substring matches.
 		{"regex", "evil", "good.com", false},
 		{"unknown", "x", "x", false},
 	}

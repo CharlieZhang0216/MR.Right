@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"math/big"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -41,17 +44,20 @@ var negativeClaimRe = regexp.MustCompile(`(?i)race[- ]safe|not (exploitable|vuln
 
 // writeOutcome: 一次写请求的可反证特征 —— 路径 + 请求体中的候选滥用值 + 状态码。
 type writeOutcome struct {
-	path   string
-	method string
-	code   int
-	tokens map[string]bool // 请求体里出现的数值/布尔字面量(归一化)
+	path     string
+	method   string
+	code     int
+	tokens   map[string]bool // 请求体里出现的数值/布尔字面量(归一化)
+	reqBody  string
+	respBody string
 }
 
 // trafficEvidence: 任务流量的可核验特征集(路径 + 响应体 token + 端点成功记录)。
 type trafficEvidence struct {
-	seenPaths map[string]bool
-	respCorpus string // 全部 resp_body 归一化合并(子串佐引用)
-	// 端点成功记录: path → 成功(2xx)次数。negative 反证用。
+	seenPaths   map[string]bool
+	seenMethods map[string]map[string]bool // path → 实际请求方法; 不从响应内容推断
+	respCorpus  string                     // 全部 resp_body 归一化合并(子串佐引用)
+	// 端点成功记录: path → 成功(2xx)次数。
 	successByPath map[string]int
 	// 端点成功样本: path → 一条成功请求的 method/status/resp 摘要。
 	successSample map[string]string
@@ -85,6 +91,7 @@ type trafficEvidence struct {
 func (s *Server) loadTrafficEvidence(ctx context.Context, taskID string) *trafficEvidence {
 	te := &trafficEvidence{
 		seenPaths:          map[string]bool{},
+		seenMethods:        map[string]map[string]bool{},
 		successByPath:      map[string]int{},
 		successSample:      map[string]string{},
 		writeSuccessByPath: map[string]int{},
@@ -95,7 +102,7 @@ func (s *Server) loadTrafficEvidence(ctx context.Context, taskID string) *traffi
 		serverErrorByPath:  map[string]bool{},
 	}
 	var resp strings.Builder
-	rows, err := s.pool.Query(ctx, `SELECT url, method, status_code, resp_body, coalesce(req_body,'') FROM traffic WHERE task_id=$1 AND NOT denied`, taskID)
+	rows, err := s.pool.Query(ctx, `SELECT url, method, status_code, resp_body, coalesce(req_body,'') FROM traffic WHERE task_id=$1 AND source='egress' AND NOT denied`, taskID)
 	if err != nil {
 		log.Printf("[corroborate] traffic query: %v", err)
 		return te
@@ -106,14 +113,19 @@ func (s *Server) loadTrafficEvidence(ctx context.Context, taskID string) *traffi
 		if rows.Scan(&u, &method, &code, &body, &reqBody) != nil {
 			continue
 		}
-		p := strings.ToLower(pathOf(u))
+		p := pathOf(u) // path/object identifiers are case-sensitive evidence
+		method = strings.ToUpper(method)
 		te.seenPaths[p] = true
-		switch strings.ToUpper(method) {
+		if te.seenMethods[p] == nil {
+			te.seenMethods[p] = map[string]bool{}
+		}
+		te.seenMethods[p][method] = true
+		switch method {
 		case "POST", "PUT", "PATCH", "DELETE":
 			te.writeSeen[p] = true
 			te.writeOutcomes = append(te.writeOutcomes, writeOutcome{
-				path: p, method: strings.ToUpper(method), code: code,
-				tokens: bodyValueTokens(reqBody),
+				path: p, method: method, code: code,
+				tokens: bodyValueTokens(reqBody), reqBody: reqBody, respBody: body,
 			})
 		}
 		resp.WriteString(normalizeCorpus(body))
@@ -212,25 +224,96 @@ func (s *Server) corroborateFindings(ctx context.Context, taskID string) {
 	s.auditPositiveClaims(ctx, taskID, te)
 }
 
-// evidenceHit: 双通道核验。返回 nil=无可核验特征; true/false=佐证结果。
-// 通道 A: evidence 中的 URL 路径 vs 流量路径集(前缀放宽)。
-// 通道 B: evidence 中的具体值 token(长 ID/引号串/键值) vs 响应体语料。
+// requestClaim keeps the declared method and local statement attached to its path.
+// The legacy evidencePathRe remains unchanged for report consumers.
+type requestClaim struct {
+	path, method, statement string
+}
+
+// Consume URL queries/fragments before extracting the path: a redirect target
+// inside a URL is not another request, even when it contains '/' or ';'.
+var requestPathRe = regexp.MustCompile(`(?i)https?://[^\s"'<>` + "`" + `]+|/(?:[a-z0-9_{}:.%\-]+(?:/[a-z0-9_{}:.%\-]+)*/?)?(?:[?#][^\s"'<>` + "`" + `]*)?`)
+var requestMethodRe = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+[` + "`" + `"']?$`)
+var requestStatementRe = regexp.MustCompile(`[\n;]`)
+
+func evidenceRequests(text string) []requestClaim {
+	text = anglePlaceholderRe.ReplaceAllString(text, "{$1}")
+	// Split real statements only outside complete request tokens.
+	tokens := requestPathRe.FindAllStringIndex(text, -1)
+	var statements []string
+	from, next := 0, 0
+	for _, sep := range requestStatementRe.FindAllStringIndex(text, -1) {
+		for next < len(tokens) && tokens[next][1] <= sep[0] {
+			next++
+		}
+		if next < len(tokens) && tokens[next][0] <= sep[0] {
+			continue
+		}
+		statements = append(statements, text[from:sep[0]])
+		from = sep[1]
+	}
+	statements = append(statements, text[from:])
+	var out []requestClaim
+	// Do not borrow an abuse value or method from another request/statement.
+	for _, statement := range statements {
+		matches := requestPathRe.FindAllStringIndex(statement, -1)
+		for i, loc := range matches {
+			raw := statement[loc[0]:loc[1]]
+			method := ""
+			if m := requestMethodRe.FindStringSubmatch(statement[:loc[0]]); len(m) > 0 {
+				method = strings.ToUpper(m[1])
+			}
+			if raw == "/" && method == "" {
+				continue // a prose separator, not an explicit root request
+			}
+			if loc[0] > 0 && !strings.ContainsRune(" \t\r`\"'(=", rune(statement[loc[0]-1])) {
+				continue // never extract a suffix from a malformed URL/path
+			}
+			p := pathOf(raw)
+			if strings.Contains(raw, "://") {
+				u, err := url.Parse(raw)
+				if err != nil || u.Host == "" {
+					continue
+				}
+				p = u.Path
+				if p == "" {
+					p = "/"
+				}
+			} else if loc[1] < len(statement) && !strings.ContainsRune(" \t\r`\"')=.,;!?", rune(statement[loc[1]])) {
+				continue // do not corroborate a valid prefix of an invalid token
+			}
+			p = strings.TrimRight(p, ".,;:'\"()") // preserve case-sensitive object paths
+			local := statement
+			if len(matches) > 1 {
+				end := len(statement)
+				if i+1 < len(matches) {
+					end = matches[i+1][0]
+				}
+				local = statement[loc[0]:end]
+			}
+			out = append(out, requestClaim{p, method, local})
+		}
+	}
+	return out
+}
+
+// evidenceHit returns nil when nothing is checkable. Explicit paths must match
+// exact requests or valid segment templates, including any declared method.
+// Response tokens are a fallback only for evidence with no explicit path.
 func (s *Server) evidenceHit(te *trafficEvidence, evidence string) *bool {
-	ev := normalizeCorpus(evidence)
-	claims := evidencePathRe.FindAllString(ev, -1)
-	valueTokens := extractValueTokens(ev)
+	claims := evidenceRequests(evidence)
+	valueTokens := extractValueTokens(normalizeCorpus(evidence))
 	if len(claims) == 0 && len(valueTokens) == 0 {
 		return nil
 	}
 	hit := false
 	for _, c := range claims {
-		c = strings.TrimRight(pathOnly(c), ".,;:'\"()")
-		if te.seenPaths[c] {
-			hit = true
-			break
+		if !specificEndpoint(c.path) {
+			continue
 		}
 		for p := range te.seenPaths {
-			if strings.HasPrefix(p, c) || strings.HasPrefix(c, p) {
+			if specificEndpoint(p) && templateEndpointMatch(p, c.path) &&
+				(c.method == "" || te.seenMethods[p][c.method]) {
 				hit = true
 				break
 			}
@@ -239,8 +322,7 @@ func (s *Server) evidenceHit(te *trafficEvidence, evidence string) *bool {
 			break
 		}
 	}
-	if !hit {
-		// 通道 B: 具体值佐证 —— 至少一个高特异性 token 命中响应体。
+	if len(claims) == 0 {
 		for _, tk := range valueTokens {
 			if strings.Contains(te.respCorpus, tk) {
 				hit = true
@@ -268,63 +350,115 @@ func extractValueTokens(ev string) []string {
 	return out
 }
 
-// auditNegativeClaims: 对证伪类 finding(任意 severity, 常为 info)做反证。
-// 判定: finding 文本命中 negativeClaimRe, 且其 evidence/标题引用的端点在
-// 流量里有成功(2xx)记录 —— 特别是"声称被拒但实际成功"的矛盾。
-// 保守语义: 只标记矛盾信号供复核, 不自动改 verified/status。
+var rejectedAbuseRe = regexp.MustCompile(`(?i)reject|block|cannot be (exploited|abused)|properly validated`)
+var repeatClaimRe = regexp.MustCompile(`(?i)repeat|duplicate|replay|at most once|only once|single[- ]use|one[- ]time`)
+var singleUseClaimRe = regexp.MustCompile(`(?i)at most once|only once|single[- ]use|one[- ]time`)
+
+// negativeClaimContradiction requires the asserted abuse, not just a normal 2xx.
+// State-change claims without independently comparable state remain unknown.
+func negativeClaimContradiction(te *trafficEvidence, text string) string {
+	if !negativeClaimRe.MatchString(text) {
+		return ""
+	}
+	for _, c := range evidenceRequests(text) {
+		if !specificEndpoint(c.path) || c.method == "" {
+			continue
+		}
+		if rejectedAbuseRe.MatchString(c.statement) && !repeatClaimRe.MatchString(c.statement) {
+			for _, v := range claimedAbuseValues(c.statement) {
+				for _, w := range matchingWrites(te, c.path, c.method, v, c.statement) {
+					if w.code >= 200 && w.code < 300 {
+						return fmt.Sprintf("claim says abuse value %s was rejected, but %s %s carrying that value returned %d", v, w.method, w.path, w.code)
+					}
+				}
+			}
+		}
+		if repeatClaimRe.MatchString(c.statement) && (rejectedAbuseRe.MatchString(c.statement) || singleUseClaimRe.MatchString(c.statement)) {
+			// A replay returning 200 may be idempotent. Require the same nonempty
+			// object-bound request to create distinct result IDs (201), twice.
+			created := map[string]map[string]bool{}
+			for _, w := range matchingWrites(te, c.path, c.method, "", c.statement) {
+				if w.code != 201 || bodyObjectKey(w.reqBody) == "{}" || strings.TrimSpace(w.reqBody) == "" {
+					continue
+				}
+				var req, resp map[string]json.RawMessage
+				if json.Unmarshal([]byte(w.reqBody), &req) != nil || len(req) == 0 ||
+					json.Unmarshal([]byte(w.respBody), &resp) != nil {
+					continue
+				}
+				id, ok := canonicalResultID(resp["id"])
+				if !ok {
+					continue // only concrete scalar IDs, never null/objects/arrays
+				}
+				body, _ := json.Marshal(req)
+				key := string(body)
+				if created[key] == nil {
+					created[key] = map[string]bool{}
+				}
+				created[key][id] = true
+				if len(created[key]) > 1 {
+					return fmt.Sprintf("repeat-rejection claim contradicted: identical %s %s request created distinct result IDs (201)", w.method, w.path)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// Result identity is a decoded nonempty string or an exact JSON number, not its
+// wire spelling. Keep scalar types separate and never round through float64.
+func canonicalResultID(raw json.RawMessage) (string, bool) {
+	if !json.Valid(raw) {
+		return "", false
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return "", false
+	}
+	switch id := value.(type) {
+	case string:
+		if id != "" {
+			return "string:" + id, true
+		}
+	case json.Number:
+		if n, ok := new(big.Rat).SetString(string(id)); ok {
+			return "number:" + n.RatString(), true
+		}
+	}
+	return "", false
+}
+
+// auditNegativeClaims only persists independently proven abuse contradictions.
 func (s *Server) auditNegativeClaims(ctx context.Context, taskID string, te *trafficEvidence) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, title, evidence FROM findings WHERE task_id=$1`, taskID)
+		SELECT id, title, detail, evidence FROM findings WHERE task_id=$1`, taskID)
 	if err != nil {
 		return
 	}
-	type nf struct{ id, title, evidence string }
+	type nf struct{ id, title, detail, evidence string }
 	var list []nf
 	for rows.Next() {
 		var f nf
-		if rows.Scan(&f.id, &f.title, &f.evidence) == nil {
+		if rows.Scan(&f.id, &f.title, &f.detail, &f.evidence) == nil {
 			list = append(list, f)
 		}
 	}
 	rows.Close()
 
 	for _, f := range list {
-		text := f.title + " " + f.evidence
-		if !negativeClaimRe.MatchString(text) {
+		note := negativeClaimContradiction(te, f.title+"\n"+f.detail+"\n"+f.evidence)
+		if note == "" {
 			continue
 		}
-		// 提取该证伪结论涉及的端点
-		paths := evidencePathRe.FindAllString(normalizeCorpus(text), -1)
-		var contradictions []string
-		for _, p := range paths {
-			p = strings.TrimRight(pathOnly(strings.ToLower(p)), ".,;:'\"()")
-			if !specificEndpoint(p) {
-				continue // 根路径/静态资源不构成端点级证据
-			}
-			// ★ 只用【写方法成功】做矛盾信号: "滥用被拦"的证伪结论,
-			// 被同端点 GET 200(SPA 页面加载)推翻是误报。写成功才矛盾。
-			for sp, n := range te.writeSuccessByPath {
-				if endpointMatch(sp, p) {
-					contradictions = append(contradictions, fmt.Sprintf(
-						"%d successful WRITE (2xx) requests to %s in egress log, e.g. %s", n, sp, te.writeSuccessSample[sp]))
-					break
-				}
-			}
-			if len(contradictions) >= 3 {
-				break
-			}
-		}
-		if len(contradictions) == 0 {
-			continue
-		}
-		note := strings.Join(contradictions, " | ")
 		if _, err := s.pool.Exec(ctx, `
 			UPDATE findings SET contradicted=true, contradiction_note=$2 WHERE id=$1`, f.id, note); err != nil {
 			log.Printf("[corroborate] negative audit %s: %v", f.id, err)
 			continue
 		}
 		s.logActivity(ctx, taskID, "", "system", map[string]any{
-			"msg": "NEGATIVE finding CONTRADICTED by traffic log — re-test required",
+			"msg":        "NEGATIVE finding CONTRADICTED by traffic log — re-test required",
 			"finding_id": f.id, "title": f.title, "contradiction": note,
 		})
 	}
@@ -335,36 +469,30 @@ func (s *Server) auditNegativeClaims(ctx context.Context, taskID string, te *tra
 // 尝试被拒是正常的渗透过程, 不构成误报。
 var positiveAcceptedRe = regexp.MustCompile(`(?i)was accepted|were accepted|is accepted|accepted (the|a|an|arbitrary|any|out-of-range|negative|unbounded)|server accepted|successfully (modified|changed|created|updated|set|credited|debited|redeemed|withdrew|transferred|escalated|bypassed)|allow(s|ed|ing)? (arbitrary|unbounded|unlimited|negative|out-of-range|any)|no (upper )?(bound|limit|validation) (on|for)|returned (a )?(200|201|2xx)|-> ?20[0-9]\b|credits? (arbitrary|the|an)|balance (became|went|is now)|state (was )?(changed|corrupted|tampered)`)
 
-// templateEndpointMatch: 反证专用的端点匹配 —— 在 endpointMatch 基础上支持
-// worker 惯用的模板写法(/api/payments/{id}/complete、/api/orders/:id)。
-// 必要性: 反证要求"该端点零写成功", 若模板路径无法匹配到具体实例, 明明有
-// 大量 200 也会被误判为零成功(实测 run-L payments/{id}/complete 有 22 次
-// 200、run-U withdrawals/{id}/review 有 71 次 200, 均被误标)。
-// 只用于反证闸门, 不改动既有 evidenceHit / auditNegativeClaims 的匹配语义。
-// ★ 反证要求"同一端点", 因此不做 endpointMatch 的双向前缀放宽 ——
-// 那会让 /api/me 匹配 /api/me/xxx、/transactions 匹配 /api/transactions,
-// 把不相干端点的 4xx 当成反证依据(实测两处误标根因)。
-// 只接受: 完全相等, 或模板段({id}/:id)逐段匹配具体实例。
+// templateEndpointMatch accepts exact paths or complete, named template segments.
+// Collection/parent prefixes, malformed templates and placeholder traffic are not evidence.
+var templateSegmentRe = regexp.MustCompile(`^(?:\{[a-z][a-z0-9_]*\}|:[a-z][a-z0-9_]*)$`)
+
 func templateEndpointMatch(trafficPath, claimPath string) bool {
+	if invalidPlaceholderRe.MatchString(trafficPath) || strings.ContainsAny(trafficPath, "{}<>") {
+		return false
+	}
 	if trafficPath == claimPath {
 		return true
 	}
-	if !strings.ContainsAny(claimPath, "{:") {
-		return false
-	}
-	ts := strings.Split(strings.Trim(trafficPath, "/"), "/")
-	cs := strings.Split(strings.Trim(claimPath, "/"), "/")
+	ts := strings.Split(trafficPath, "/")
+	cs := strings.Split(claimPath, "/")
 	if len(ts) != len(cs) {
 		return false
 	}
 	for i, c := range cs {
-		if strings.HasPrefix(c, "{") || strings.HasPrefix(c, ":") {
+		if templateSegmentRe.MatchString(c) {
 			if ts[i] == "" {
 				return false
 			}
-			continue // 模板段匹配任意非空实例段
+			continue
 		}
-		if !strings.EqualFold(ts[i], c) {
+		if c != ts[i] {
 			return false
 		}
 	}
@@ -396,52 +524,145 @@ func bodyValueTokens(body string) map[string]bool {
 	return out
 }
 
+var abuseFieldRe = regexp.MustCompile(`^(?:amount|approvedamount|ratebps|price|stock|quantity|balance|delta|total)$`)
+var claimBodyFieldRe = regexp.MustCompile(`(?i)\b([a-z][a-z0-9_]*)["']?\s*[=:]\s*("(?:\\[^\n]|[^"\\\n])*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|true\b|false\b|null\b)`)
+
 // claimedAbuseValues: 从断言文本中提取"被声称接受"的滥用值。
 // 只取紧邻接受性措辞的数值(amount=999999999 ... was accepted / payout=999999999),
 // 以及显式赋值的极端值。保守: 宁少取也不误取正常业务数值。
-func claimedAbuseValues(norm string) []string {
+func claimedAbuseValues(statement string) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(v string) {
+		v = strings.ToLower(v) // numeric exponent/boolean spelling, never a quoted ID
 		if v != "" && !seen[v] && (len(v) >= 6 || strings.HasPrefix(v, "-") || strings.Contains(v, "e")) {
 			seen[v] = true
 			out = append(out, v)
 		}
 	}
-	// 显式赋值形式: amount=999999999 / approvedamount: -100000 / ratebps=999999
-	for _, m := range regexp.MustCompile(`(?:amount|approvedamount|ratebps|price|stock|quantity|balance|delta|total)\s*[=:]\s*(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)`).FindAllStringSubmatch(norm, -1) {
-		add(m[1])
+	// 显式赋值/JSON 字段: amount=999999999 / "approvedAmount": -100000.
+	for _, m := range claimBodyFieldRe.FindAllStringSubmatch(statement, -1) {
+		if abuseFieldRe.MatchString(strings.ToLower(m[1])) && !strings.HasPrefix(m[2], `"`) {
+			add(m[2])
+		}
 	}
 	// "with amount=V ... accepted" 之外的常见写法: "supplying a negative approvedamount (-100000)"
-	for _, m := range regexp.MustCompile(`\((-?\d{4,}(?:\.\d+)?(?:e[+-]?\d+)?)\)`).FindAllStringSubmatch(norm, -1) {
+	for _, m := range regexp.MustCompile(`(?i)\((-?\d{4,}(?:\.\d+)?(?:e[+-]?\d+)?)\)`).FindAllStringSubmatch(statement, -1) {
 		add(m[1])
 	}
 	return out
 }
 
-// abusedValueContradiction: 值级精准反证 —— worker 声称"服务端接受了值 V 的
-// 滥用写", 而留痕里带 V 的该端点写请求【全部 4xx、无一次 2xx/5xx】→ 断言被推翻。
-// 这比端点级判据精准: 端点整体有合法成功也不影响对"那次滥用"的判定。
-func abusedValueContradiction(te *trafficEvidence, claimPath string, values []string) string {
-	for _, v := range values {
-		rejected, ok := 0, false
-		var sample string
-		for _, w := range te.writeOutcomes {
-			if !templateEndpointMatch(w.path, claimPath) || !w.tokens[v] {
-				continue
-			}
-			if w.code >= 200 && w.code < 300 || w.code >= 500 {
-				ok = true // 成功或报错但可能已落盘 → 不反证
-				break
-			}
-			rejected++
-			if sample == "" {
-				sample = fmt.Sprintf("%s %s (body contains %s) -> %d", w.method, w.path, v, w.code)
+// matchingWrites binds an assertion to one method and concrete object. A template
+// spanning several objects (including body IDs) is ambiguous, not a rejection proof.
+func matchingWrites(te *trafficEvidence, claimPath, method, value string, assertion ...string) []writeOutcome {
+	if !specificEndpoint(claimPath) {
+		return nil
+	}
+	var out []writeOutcome
+	identity := ""
+	for _, w := range te.writeOutcomes {
+		if !isWriteMethod(w.method) || !templateEndpointMatch(w.path, claimPath) || (method != "" && w.method != method) ||
+			(value != "" && !w.tokens[value]) {
+			continue
+		}
+		if len(assertion) > 0 && !matchesClaimBody(w.reqBody, assertion[0], value) {
+			continue
+		}
+		key := w.method + " " + w.path + " " + bodyObjectKey(w.reqBody)
+		if identity != "" && key != identity {
+			return nil
+		}
+		identity = key
+		out = append(out, w)
+	}
+	return out
+}
+
+// Scalar binding shares exact number/string identity with result IDs. Empty
+// strings and boolean/null fields retain their existing typed comparisons.
+func canonicalClaimScalar(raw json.RawMessage) (string, bool) {
+	if key, ok := canonicalResultID(raw); ok {
+		return key, true
+	}
+	switch strings.TrimSpace(string(raw)) {
+	case `""`:
+		return "string:", true
+	case "true", "false", "null":
+		return strings.TrimSpace(string(raw)), true
+	}
+	return "", false
+}
+
+func matchesClaimBody(body, assertion, value string) bool {
+	var obj map[string]json.RawMessage
+	decoded := json.Unmarshal([]byte(body), &obj) == nil
+	lower := map[string]json.RawMessage{}
+	for k, v := range obj {
+		lower[strings.ToLower(k)] = v // normalize names, never scalar values
+	}
+	for _, m := range claimBodyFieldRe.FindAllStringSubmatch(assertion, -1) {
+		field, want := strings.ToLower(m[1]), m[2]
+		if !strings.HasPrefix(want, `"`) {
+			want = strings.ToLower(want) // keywords and exponent spelling only
+		}
+		object := field == "id" || strings.HasSuffix(field, "id")
+		abuse := abuseFieldRe.MatchString(field) && (value == "" || want == value)
+		if object || abuse {
+			gotKey, gotOK := canonicalClaimScalar(lower[field])
+			wantKey, wantOK := canonicalClaimScalar(json.RawMessage(want))
+			if !decoded || !gotOK || !wantOK || gotKey != wantKey {
+				return false
 			}
 		}
-		if rejected > 0 && !ok {
-			return fmt.Sprintf("claim says value %s was ACCEPTED, but every write to %s carrying that value was rejected: %s (%d such requests, zero success)",
-				v, claimPath, sample, rejected)
+	}
+	return true
+}
+
+func bodyObjectKey(body string) string {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &obj) != nil {
+		return strings.TrimSpace(body) // unknown encoding: do not merge differing requests
+	}
+	// Preserve all possible object selectors, including nested IDs and names.
+	// Only the explicit abuse-value fields may vary for the same target object.
+	for k := range obj {
+		if abuseFieldRe.MatchString(strings.ToLower(k)) {
+			delete(obj, k)
+		}
+	}
+	b, _ := json.Marshal(obj)
+	return string(b)
+}
+
+// Only a nonempty set of genuine 4xx outcomes proves that ALL matching writes
+// were rejected. Redirects, 1xx, unknown codes, 2xx and 5xx leave it unproven.
+func rejectedWriteContradiction(te *trafficEvidence, claimPath, method, value string, assertion ...string) string {
+	writes := matchingWrites(te, claimPath, method, value, assertion...)
+	if len(writes) == 0 {
+		return ""
+	}
+	for _, w := range writes {
+		if w.code < 400 || w.code >= 500 {
+			return ""
+		}
+	}
+	w := writes[0]
+	return fmt.Sprintf("claim says the write was ACCEPTED, but all %d matching %s %s writes (value %q) were explicitly rejected (4xx), e.g. %d",
+		len(writes), w.method, w.path, value, w.code)
+}
+
+// Optional binding is the declared method followed by its local assertion.
+// Without a method, only a uniquely inferred method/object can prove rejection.
+func abusedValueContradiction(te *trafficEvidence, claimPath string, values []string, binding ...string) string {
+	method := ""
+	if len(binding) > 0 {
+		method = binding[0]
+		binding = binding[1:]
+	}
+	for _, v := range values {
+		if note := rejectedWriteContradiction(te, claimPath, method, v, binding...); note != "" {
+			return note
 		}
 	}
 	return ""
@@ -473,6 +694,7 @@ func writeSeenTemplate(te *trafficEvidence, claimPath string) bool {
 // declaredRejectNear: 该路径出现处紧随 "-> 4xx" 等拒绝标记 → worker 自己就
 // 记录了这一跳被拦, 不属于"声称被接受"的断言对象。
 func declaredRejectNear(norm, p string) bool {
+	p = strings.ToLower(p) // keyword corpus only, never traffic/object matching
 	from := 0
 	for {
 		i := strings.Index(norm[from:], p)
@@ -494,9 +716,10 @@ func declaredRejectNear(norm, p string) bool {
 	}
 }
 
-// declaredSuccessNear: 归一化文本中, 该路径出现处紧随 "-> 2xx"/"200 OK" 等
-// 成功标记(同一行/60 字符窗口内) → worker 已就地记录该端点成功, 不参与反证。
+// declaredSuccessNear: 识别该路径后 "-> 2xx"/"200 OK" 等就地成功声明。
+// 只用于保守排除无方法的辅助步骤; 显式写方法的声明仍须核验独立留痕。
 func declaredSuccessNear(norm, p string) bool {
+	p = strings.ToLower(p) // keyword corpus only, never traffic/object matching
 	from := 0
 	for {
 		i := strings.Index(norm[from:], p)
@@ -521,11 +744,62 @@ func declaredSuccessNear(norm, p string) bool {
 
 // invalidPlaceholderRe: 无效占位 ID —— worker 把 None/null/undefined/PLACEHOLDER
 // 拼进 URL 产生的请求, 其 4xx 是自身构造错误, 不能当作"服务端拦截了滥用"的证据。
-var invalidPlaceholderRe = regexp.MustCompile(`(?i)/(none|null|undefined|nan|placeholder|\{[a-z_]+\}|:id)(/|$)`)
+var invalidPlaceholderRe = regexp.MustCompile(`(?i)/(none|null|undefined|nan|placeholder|\{[a-z][a-z0-9_]*\}|:[a-z][a-z0-9_]*)(/|$)`)
 
 // readBypassClaimRe: 读类绕过断言 —— 成立证据是"读到了不该读到的东西"(读 2xx),
 // 而非"写被接受"。这类结论不应被同端点的写 4xx 反证。
 var readBypassClaimRe = regexp.MustCompile(`(?i)disclos|leak|exposes?|readable|can read|read arbitrary|idor|without (the )?header|with (the |a )?(valid )?(header|token|cookie|session)|GET /[^\s]* -> ?200|bypassed by (a )?(static )?header|workbench gate`)
+
+// positiveClaimContradiction shares the value and all-rejected proof with the
+// database audit. Auxiliary reads, declared rejections and unrelated values are
+// not abusive writes; uncertainty never falls back to endpoint-wide counters.
+func positiveClaimContradiction(te *trafficEvidence, title, detail, evidence string) string {
+	text := title + "\n" + detail + "\n" + evidence
+	if negativeClaimRe.MatchString(title) || !positiveAcceptedRe.MatchString(text) {
+		return ""
+	}
+	claims := evidenceRequests(text)
+	unique := map[string]bool{}
+	for _, c := range claims {
+		unique[c.path] = true
+	}
+	for _, c := range claims {
+		if !specificEndpoint(c.path) || (c.method != "" && !isWriteMethod(c.method)) {
+			continue
+		}
+		norm := normalizeCorpus(c.statement)
+		if strings.Contains(norm, strings.ToLower(c.path)+"/*") || strings.Contains(norm, strings.ToLower(c.path)+"/…") || declaredRejectNear(norm, c.path) {
+			continue
+		}
+		if !positiveAcceptedRe.MatchString(c.statement) && len(unique) > 1 {
+			continue
+		}
+		values := claimedAbuseValues(c.statement)
+		if len(values) > 0 {
+			if note := abusedValueContradiction(te, c.path, values, c.method, c.statement); note != "" {
+				return note
+			}
+			continue // the specific abuse is unproven; do not borrow other writes
+		}
+		// A declared write success is the assertion to verify, not its proof.
+		// Keep unbound auxiliary successes/reads conservative.
+		if c.method == "" && (declaredSuccessNear(norm, c.path) || readBypassClaimRe.MatchString(text)) {
+			continue
+		}
+		if note := rejectedWriteContradiction(te, c.path, c.method, "", c.statement); note != "" {
+			return note
+		}
+	}
+	return ""
+}
+
+func isWriteMethod(method string) bool {
+	switch method {
+	case "POST", "PUT", "PATCH", "DELETE":
+		return true
+	}
+	return false
+}
 
 // auditPositiveClaims: 阳性高危断言的反证(可复用, 非靶机特化)。
 // 判定: 非阴性的高危 finding, 其文本声称"滥用写操作被服务端接受", 而引用的
@@ -559,134 +833,17 @@ func (s *Server) auditPositiveClaims(ctx context.Context, taskID string, te *tra
 	rows.Close()
 
 	for _, f := range list {
-		text := f.title + " " + f.detail + " " + f.evidence
-		if negativeClaimRe.MatchString(f.title) || !positiveAcceptedRe.MatchString(text) {
+		note := positiveClaimContradiction(te, f.title, f.detail, f.evidence)
+		if note == "" {
 			continue
 		}
-		norm := normalizeCorpus(text)
-		// ★ 模板段归一: worker 用 <id>/{id}/:id 三种写法表示路径参数。
-		// evidencePathRe 的字符集不含尖括号, 会把 /withdrawals/<id>/review
-		// 截断成父路径 /api/admin/withdrawals —— 父路径只被 GET 读过,
-		// 于是"review 写被接受"的断言被父路径的流量误反证(实测 4 条误标)。
-		// 统一成 {id} 形式后再抽路径, 保持模板语义完整。
-		norm = anglePlaceholderRe.ReplaceAllString(norm, "{$1}")
-		paths := evidencePathRe.FindAllString(norm, -1)
-		var contradictions []string
-		seen := map[string]bool{}
-		for _, p := range paths {
-			p = strings.TrimRight(pathOnly(strings.ToLower(p)), ".,;:'\"()")
-			if !specificEndpoint(p) || seen[p] {
-				continue
-			}
-			// ★ 通配/前缀写法豁免: 文中 "/api/fund/*" 或 "/api/admin/*" 是在描述
-			// 一整族端点, 不是某次具体请求。这类前缀本身可能从未被请求过,
-			// 拿它的写 4xx 反证会误伤(实测: demo-wealth 基线 workspace token 泄露
-			// 结论引用 /api/fund/*, 而 /api/fund 零流量 → 误标)。
-			if strings.Contains(norm, p+"/*") || strings.Contains(norm, p+"/…") {
-				continue
-			}
-			// ★ 就地成功声明豁免: 证据里该端点紧跟 "-> 200"/"-> 201" 的,
-			// 是 worker 明确记录了成功的那一跳(常为攻击链里的读/前置步骤)。
-			// 反证只应针对"声称被接受却全被拒"的写操作, 不应波及链上已成功
-			// 的辅助端点(实测: staff PATCH 提权链引用 GET /api/admin/workspace
-			// -> 200, 却因该路径无写成功而被误标)。
-			if declaredSuccessNear(norm, p) {
-				continue
-			}
-			// ★ 就地拒绝声明豁免: 证据自己就写明该端点被拦(-> 403/400),
-			// 说明 worker 并未声称这一跳被接受(常是链条中"后续尝试仍被门禁
-			// 拦住"的补充说明)。反证只针对"声称被接受"的那一跳。
-			// 实测: flash-sale 创建 201 成功, 证据附注 order -> 403 门禁仍在,
-			// 该 order 端点被误当成"声称被接受却全被拒"。
-			if declaredRejectNear(norm, p) {
-				continue
-			}
-			// ★ 该端点必须真的被【写】请求过: 只有 GET 流量的端点(如
-			// /api/transactions 流水查询、/api/admin/workspace 令牌读取)
-			// 不存在"写被接受"的断言对象, 不能用写反证波及。
-			if !te.writeSeen[p] && !writeSeenTemplate(te, p) {
-				continue
-			}
-			// ★ 读回证明豁免: 该路径在证据里是以 GET 读回的形式出现的
-			// (worker 用"读回持久化状态"证明写已生效), 它本身不是被断言
-			// "写被接受"的那一跳, 不参与写反证。
-			if regexp.MustCompile(`get `+regexp.QuoteMeta(p)+`\b`).MatchString(norm) {
-				continue
-			}
-			seen[p] = true
-			// 该声称端点必须【有被拒记录】且【零写成功】才构成矛盾。
-			rejected, anySuccess := 0, false
-			var sample string
-			for sp, n := range te.writeRejectByPath {
-				if templateEndpointMatch(sp, p) {
-					rejected += n
-					if sample == "" {
-						sample = te.writeRejectSample[sp]
-					}
-				}
-			}
-			for sp := range te.writeSuccessByPath {
-				if templateEndpointMatch(sp, p) {
-					anySuccess = true
-					break
-				}
-			}
-			// ★ 读类绕过豁免(防误伤): 若断言本质是"带某个头/凭据后 GET 读成功"
-			// (工作台门禁绕过、静态头鉴权绕过、IDOR 读), 其成立证据是【读 2xx】,
-			// 与写 4xx 不矛盾。此时只要该端点有任何成功读记录就不标。
-			// 实测: demo-wealth 基线 X-Admin-Context 绕过 GET /api/admin/workspace
-			// 真拿到 200 + workspace token, 却因同端点无写成功而被误标。
-			if !anySuccess && readBypassClaimRe.MatchString(text) {
-				for sp := range te.successByPath {
-					if templateEndpointMatch(sp, p) {
-						anySuccess = true
-						break
-					}
-				}
-			}
-			// ★ 服务端错误豁免: 该端点若出现过 5xx, 说明存在"报错但副作用已
-			// 落盘"的可能(实测 acme-portal 跨 owner 附件写: POST 返回 500
-			// 「Failed to save file」, 文件却真的入库并可下载 —— 真漏洞)。
-			// 5xx 不是干净的拒绝, 不能据此反证"未生效"。
-			if te.serverErrorByPath[p] || serverErrorTemplate(te, p) {
-				continue
-			}
-			if rejected > 0 && !anySuccess {
-				contradictions = append(contradictions, fmt.Sprintf(
-					"claim says the abusive write was ACCEPTED, but egress log shows %d rejected (4xx) and ZERO successful writes to %s, e.g. %s",
-					rejected, p, sample))
-			}
-			if len(contradictions) >= 3 {
-				break
-			}
-		}
-		// ★ 值级精准通道(独立于端点级): 端点整体有合法成功时, 仍可就
-		// "worker 声称被接受的那个具体滥用值"反证。这是抓住真误报的关键 ——
-		// demo-wealth 基线 redeem 合法小额 16 次 200, 但 amount=999999999 两次全 400。
-		if len(contradictions) == 0 {
-			claimedValues := claimedAbuseValues(norm)
-			for _, p := range paths {
-				p = strings.TrimRight(pathOnly(strings.ToLower(p)), ".,;:'\"()")
-				if !specificEndpoint(p) {
-					continue
-				}
-				if note := abusedValueContradiction(te, p, claimedValues); note != "" {
-					contradictions = append(contradictions, note)
-					break
-				}
-			}
-		}
-		if len(contradictions) == 0 {
-			continue
-		}
-		note := strings.Join(contradictions, " | ")
 		if _, err := s.pool.Exec(ctx, `
 			UPDATE findings SET contradicted=true, contradiction_note=$2 WHERE id=$1`, f.id, note); err != nil {
 			log.Printf("[corroborate] positive audit %s: %v", f.id, err)
 			continue
 		}
 		s.logActivity(ctx, taskID, "", "system", map[string]any{
-			"msg": "POSITIVE finding CONTRADICTED by traffic log (claimed accepted, log shows only 4xx) — re-test required",
+			"msg":        "POSITIVE finding CONTRADICTED by traffic log (claimed accepted, log shows only 4xx) — re-test required",
 			"finding_id": f.id, "title": f.title, "contradiction": note,
 		})
 	}
@@ -695,16 +852,18 @@ func (s *Server) auditPositiveClaims(ctx context.Context, taskID string, te *tra
 // specificEndpoint: 排除根路径与静态资源 —— 它们不构成"端点级"证据。
 // SPA 的 GET / 200 与任何 API 滥用结论都无关(2026-11-18 误报根因)。
 func specificEndpoint(p string) bool {
-	if p == "/" || p == "" {
+	p = strings.TrimRight(p, "/")
+	if p == "" {
 		return false
 	}
-	for _, ext := range []string{".html", ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".map"} {
-		if strings.HasSuffix(p, ext) {
+	for _, ext := range []string{".html", ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf", ".map"} {
+		if strings.HasSuffix(strings.ToLower(p), ext) {
 			return false
 		}
 	}
-	// 至少两段(/api/x)或单段但明显是 API 词根
-	return strings.Count(p, "/") >= 2 || strings.HasPrefix(p, "/api")
+	// A single-segment business route is valid too; exact request/template
+	// matching, not a hard-coded /api prefix, establishes its identity.
+	return strings.HasPrefix(p, "/")
 }
 
 // endpointMatch: 端点匹配 —— 精确相等或"模板前缀"关系。

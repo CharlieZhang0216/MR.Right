@@ -20,15 +20,9 @@ func (s *Server) Routes() http.Handler {
 	// 构建元信息(免鉴权): 前端"关于"与运维探测用。单一事实来源见 internal/version。
 	mux.HandleFunc("GET /api/version", s.versionInfo)
 
-	// 内部 API (runner/egress → server)
+	// Runner APIs and trusted traffic ingestion have disjoint credentials.
 	internal := func(h http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("X-Internal-Token") != s.cfg.InternalToken {
-				writeErr(w, http.StatusForbidden, "bad internal token")
-				return
-			}
-			h(w, r)
-		}
+		return requireInternalToken(s.cfg.InternalToken, h)
 	}
 	mux.HandleFunc("POST /api/internal/claim", internal(s.internalClaim))
 	mux.HandleFunc("GET /api/internal/rules", internal(s.internalRules))
@@ -38,7 +32,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/internal/step", internal(s.internalStep))
 	mux.HandleFunc("POST /api/internal/writeback", internal(s.internalWriteback))
 	mux.HandleFunc("POST /api/internal/finish", internal(s.internalFinish))
-	mux.HandleFunc("POST /api/internal/traffic", internal(s.internalTraffic))
+	mux.HandleFunc("POST /api/internal/traffic", requireInternalToken(s.cfg.EgressToken, s.internalTraffic))
 	mux.HandleFunc("POST /api/internal/llm", internal(s.internalLLM))
 
 	// 业务 API (JWT)

@@ -102,12 +102,12 @@ type reportCoverage struct {
 
 // reportData: 报告聚合数据。JSON 输出为外部契约, tag 固定 snake_case。
 type reportData struct {
-	TaskID    string   `json:"task_id"`
-	Title     string   `json:"title"`
-	Goal      string   `json:"goal"`
-	Scope     []string `json:"scope"`
-	Status    string   `json:"status"`
-	Result    string   `json:"result"`
+	TaskID    string    `json:"task_id"`
+	Title     string    `json:"title"`
+	Goal      string    `json:"goal"`
+	Scope     []string  `json:"scope"`
+	Status    string    `json:"status"`
+	Result    string    `json:"result"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Generated time.Time `json:"generated_at"`
@@ -125,8 +125,8 @@ type reportData struct {
 	Rounds    int               `json:"rounds"`
 
 	// ★ 成本归因: planner/worker 各自与合计 token 消耗。
-	Usage      []reportUsage `json:"usage"`
-	TotalTokens int64        `json:"total_tokens"`
+	Usage       []reportUsage `json:"usage"`
+	TotalTokens int64         `json:"total_tokens"`
 
 	// ★ 覆盖度: 与 planner 收敛判定同源, 报告如实呈现测了什么/没测什么。
 	Coverage reportCoverage `json:"coverage"`
@@ -158,20 +158,20 @@ func sevRank(s string) int {
 // ---------- 双语标签 ----------
 
 type reportLabels struct {
-	DocTitle, ReportTitle, Tagline                                       string
-	TaskID, TestTarget, TaskStatus, StartTime, EndTime, GenTime, GenBy   string
-	SecSummary, SecFindingsSum, SecFindingsDetail, SecAssets, SecMethod  string
-	SecAudit, SecDisclaimer                                              string
-	Objective, RiskLevel, TotalFindings, CritHigh, EgressLogged          string
-	HumanDecisions, SevDistribution, PlatformConclusion, NoFindings      string
-	EvidenceNote                                                         string
-	ColNo, ColSeverity, ColTitle, ColEvidence, ColStatus                 string
-	TrustCorroborated, TrustExecutor, TrustUnverified                    string
-	TrustCorroboratedLong, TrustExecutorLong, TrustUnverifiedLong        string
-	TrustContradicted, TrustContradictedLong                             string
-	Description, Evidence, Remediation, DiscoveredAt                     string
-	KindHost, KindEndpoint, KindCredential, KindService, KindNote        string
-	KindGate, KindSurface, KindVariant, KindEntry, KindState             string
+	DocTitle, ReportTitle, Tagline                                      string
+	TaskID, TestTarget, TaskStatus, StartTime, EndTime, GenTime, GenBy  string
+	SecSummary, SecFindingsSum, SecFindingsDetail, SecAssets, SecMethod string
+	SecAudit, SecDisclaimer                                             string
+	Objective, RiskLevel, TotalFindings, CritHigh, EgressLogged         string
+	HumanDecisions, SevDistribution, PlatformConclusion, NoFindings     string
+	EvidenceNote                                                        string
+	ColNo, ColSeverity, ColTitle, ColEvidence, ColStatus                string
+	TrustCorroborated, TrustExecutor, TrustUnverified                   string
+	TrustCorroboratedLong, TrustExecutorLong, TrustUnverifiedLong       string
+	TrustContradicted, TrustContradictedLong                            string
+	Description, Evidence, Remediation, DiscoveredAt                    string
+	KindHost, KindEndpoint, KindCredential, KindService, KindNote       string
+	KindGate, KindSurface, KindVariant, KindEntry, KindState            string
 	// ★ 2026-11-20 新增章节/分区标签
 	SecAuthz, SecCoverage, SecCost                                       string
 	AuthzNoteL, AuthzAcked, AuthzMissing                                 string
@@ -213,48 +213,48 @@ var labelsZH = reportLabels{
 	TrustCorroborated: "已佐证", TrustExecutor: "执行器验证", TrustUnverified: "未验证",
 	TrustCorroboratedLong: "控制面流量已佐证", TrustExecutorLong: "执行器已验证",
 	TrustUnverifiedLong: "未验证（建议人工复核）",
-	TrustContradicted: "与流量矛盾", TrustContradictedLong: "证伪结论与流量留痕矛盾（建议重测）",
-	Description:         "描述", Evidence: "可复现证据", Remediation: "修复建议", DiscoveredAt: "发现时间",
+	TrustContradicted:   "与流量矛盾", TrustContradictedLong: "证伪结论与流量留痕矛盾（建议重测）",
+	Description: "描述", Evidence: "可复现证据", Remediation: "修复建议", DiscoveredAt: "发现时间",
 	KindHost: "主机", KindEndpoint: "端点", KindCredential: "凭据", KindService: "服务", KindNote: "备注",
 	KindGate: "前置门槛", KindSurface: "业务面", KindVariant: "参数变体", KindEntry: "隐藏入口", KindState: "业务状态",
 	SecAuthz: "授权与范围", SecCoverage: "攻击面覆盖度", SecCost: "资源消耗",
 	AuthzNoteL: "授权依据 / 工单号", AuthzAcked: "授权确认时间",
 	AuthzMissing: "未登记授权依据 —— 对外交付前请补录授权说明/工单号（建任务时填写）。",
-	ConfirmedL: "确认漏洞", NegativeL: "阴性结论（已测未破）", ReviewL: "待复核",
-	ConfirmedNote: "以下发现经执行器验证或控制面流量佐证，计入整体风险定级。",
-	NegativeNote: "以下为「已测试、未发现可利用漏洞」的阴性结论，作为覆盖佐证呈现，不计入风险定级；标注「与流量矛盾」者已移入待复核区。",
-	ReviewNote: "以下结论存在不确定性：阴性结论与流量留痕矛盾（contradicted），或证据未经双层校验（unverified）。采信前请人工复核/重测。",
+	ConfirmedL:   "确认漏洞", NegativeL: "阴性结论（已测未破）", ReviewL: "待复核",
+	ConfirmedNote:     "以下发现经执行器验证或控制面流量佐证，计入整体风险定级。",
+	NegativeNote:      "以下为「已测试、未发现可利用漏洞」的阴性结论，作为覆盖佐证呈现，不计入风险定级；标注「与流量矛盾」者已移入待复核区。",
+	ReviewNote:        "以下结论存在不确定性：阴性结论与流量留痕矛盾（contradicted），或证据未经双层校验（unverified）。采信前请人工复核/重测。",
 	ContradictedAlert: "⚠ 重测告警：{n} 条「已验证安全」的阴性结论与 egress 流量留痕矛盾（同端点存在成功写请求），相关攻击面可能实际失守，已列入待复核区，建议优先重测。",
-	CovCovered: "已覆盖", CovBlocked: "被门槛阻塞", CovUnexplored: "未触达", CovZeroSurface: "零流量业务面",
-	CovNone: "无覆盖度数据（任务未产生意图/资产）。",
-	CovNote: "覆盖判定与 planner 收敛判定同源：关键词命中且无阻塞门槛 = 已覆盖；被前置门槛挡住 ≠ 已验证安全；零流量业务面 = 前端引用但真实流量从未触达的硬缺口。",
+	CovCovered:        "已覆盖", CovBlocked: "被门槛阻塞", CovUnexplored: "未触达", CovZeroSurface: "零流量业务面",
+	CovNone:       "无覆盖度数据（任务未产生意图/资产）。",
+	CovNote:       "覆盖判定与 planner 收敛判定同源：关键词命中且无阻塞门槛 = 已覆盖；被前置门槛挡住 ≠ 已验证安全；零流量业务面 = 前端引用但真实流量从未触达的硬缺口。",
 	CovModTouched: "已触达模块", CovModUntouched: "未触达模块", CovModGap: "不可测模块（缺凭据）",
 	CovPlan: "测试矩阵进度", CovModNote: "模块口径对应用模型计算（ADR-016）：真实流量/意图触达才算覆盖；缺凭据模块标缺口而非安全结论。",
 	CostRole: "角色", CostPrompt: "输入 tokens", CostCompletion: "输出 tokens", CostCalls: "调用次数", CostTotal: "合计",
-	CostNone: "无 LLM 用量留痕。",
+	CostNone:  "无 LLM 用量留痕。",
 	ProvTitle: "佐证请求留痕（egress）", ProvNote: "以下请求摘自控制面 egress 留痕（执行面不可篡改），按证据声称的端点匹配，供复测参考。",
-	RemNone: "阴性结论：本次测试未发现可利用漏洞，无需修复。建议保留该测试用例纳入回归，业务变更后复测。",
-	RemRetest: "该结论与流量留痕矛盾或未经校验：请先人工复核/重测确认事实，再决定是否需要修复。",
+	RemNone:      "阴性结论：本次测试未发现可利用漏洞，无需修复。建议保留该测试用例纳入回归，业务变更后复测。",
+	RemRetest:    "该结论与流量留痕矛盾或未经校验：请先人工复核/重测确认事实，再决定是否需要修复。",
 	GateResolved: "已解除", GateBlocking: "仍阻塞",
 	RedactNote: "凭据已脱敏（?redact=1）。",
 	RuleMap: map[string]string{
-		"[内置] 递归强制删除 rm -rf": "[内置] 递归强制删除 rm -rf",
-		"[内置] 删除系统关键目录":   "[内置] 删除系统关键目录",
-		"[内置] 磁盘格式化 mkfs":   "[内置] 磁盘格式化 mkfs",
-		"[内置] dd 覆写磁盘设备":   "[内置] dd 覆写磁盘设备",
-		"[内置] Fork 炸弹":       "[内置] Fork 炸弹",
-		"[内置] 关机/重启":        "[内置] 关机/重启",
-		"[内置] 杀死全部进程":      "[内置] 杀死全部进程",
-		"[内置] shred/wipe 擦除设备": "[内置] shred/wipe 擦除设备",
-		"[内置] 清空防火墙规则":     "[内置] 清空防火墙规则",
-		"[内置] sudo 提权":       "[内置] sudo 提权",
-		"[内置] 写类 HTTP 请求":   "[内置] 写类 HTTP 请求",
+		"[内置] 递归强制删除 rm -rf":    "[内置] 递归强制删除 rm -rf",
+		"[内置] 删除系统关键目录":         "[内置] 删除系统关键目录",
+		"[内置] 磁盘格式化 mkfs":       "[内置] 磁盘格式化 mkfs",
+		"[内置] dd 覆写磁盘设备":        "[内置] dd 覆写磁盘设备",
+		"[内置] Fork 炸弹":          "[内置] Fork 炸弹",
+		"[内置] 关机/重启":            "[内置] 关机/重启",
+		"[内置] 杀死全部进程":           "[内置] 杀死全部进程",
+		"[内置] shred/wipe 擦除设备":  "[内置] shred/wipe 擦除设备",
+		"[内置] 清空防火墙规则":          "[内置] 清空防火墙规则",
+		"[内置] sudo 提权":          "[内置] sudo 提权",
+		"[内置] 写类 HTTP 请求":       "[内置] 写类 HTTP 请求",
 		"[内置] nmap 主动扫描(-A/脚本)": "[内置] nmap 主动扫描(-A/脚本)",
-		"[厂商底线] 政府域名 .gov":    "[厂商底线] 政府域名 .gov",
-		"[厂商底线] 政府域名 .gov.cn": "[厂商底线] 政府域名 .gov.cn",
-		"[厂商底线] 教育域名 .edu":    "[厂商底线] 教育域名 .edu",
-		"[厂商底线] 教育域名 .edu.cn": "[厂商底线] 教育域名 .edu.cn",
-		"[厂商底线] 军事域名 .mil":    "[厂商底线] 军事域名 .mil",
+		"[厂商底线] 政府域名 .gov":      "[厂商底线] 政府域名 .gov",
+		"[厂商底线] 政府域名 .gov.cn":   "[厂商底线] 政府域名 .gov.cn",
+		"[厂商底线] 教育域名 .edu":      "[厂商底线] 教育域名 .edu",
+		"[厂商底线] 教育域名 .edu.cn":   "[厂商底线] 教育域名 .edu.cn",
+		"[厂商底线] 军事域名 .mil":      "[厂商底线] 军事域名 .mil",
 	},
 	MethodPlan: "规划", MethodExec: "执行", MethodEgress: "出网管控", MethodHuman: "人在环路",
 	MethodEvidence: "证据校验", MethodTrail: "全程留痕",
@@ -301,48 +301,48 @@ var labelsEN = reportLabels{
 	TrustCorroborated: "Corroborated", TrustExecutor: "Executor-verified", TrustUnverified: "Unverified",
 	TrustCorroboratedLong: "Corroborated by control-plane traffic", TrustExecutorLong: "Verified by executor",
 	TrustUnverifiedLong: "Unverified (manual review recommended)",
-	TrustContradicted: "Contradicted", TrustContradictedLong: "Negative claim contradicted by traffic log (re-test recommended)",
-	Description:         "Description", Evidence: "Reproducible evidence", Remediation: "Remediation", DiscoveredAt: "Discovered",
+	TrustContradicted:   "Contradicted", TrustContradictedLong: "Negative claim contradicted by traffic log (re-test recommended)",
+	Description: "Description", Evidence: "Reproducible evidence", Remediation: "Remediation", DiscoveredAt: "Discovered",
 	KindHost: "Hosts", KindEndpoint: "Endpoints", KindCredential: "Credentials", KindService: "Services", KindNote: "Notes",
 	KindGate: "Precondition gates", KindSurface: "Business surfaces", KindVariant: "Parameter variants", KindEntry: "Hidden entries", KindState: "Business states",
 	SecAuthz: "Authorization & scope", SecCoverage: "Attack-surface coverage", SecCost: "Resource consumption",
 	AuthzNoteL: "Authorization ref / ticket", AuthzAcked: "Authorization acknowledged",
 	AuthzMissing: "No authorization reference on file — record the authorization note / ticket ID before external delivery.",
-	ConfirmedL: "Confirmed vulnerabilities", NegativeL: "Negative results (tested, not exploitable)", ReviewL: "Needs review",
-	ConfirmedNote: "Findings below are executor-verified or corroborated by control-plane traffic; they drive the overall risk rating.",
-	NegativeNote: "Negative results below document tests that found no exploitable vulnerability. They are coverage evidence, not risk items; claims contradicted by traffic are moved to the review section.",
-	ReviewNote: "These claims carry uncertainty: negative results contradicted by the egress log, or evidence not checked by dual-layer validation. Review / re-test manually before trusting.",
+	ConfirmedL:   "Confirmed vulnerabilities", NegativeL: "Negative results (tested, not exploitable)", ReviewL: "Needs review",
+	ConfirmedNote:     "Findings below are executor-verified or corroborated by control-plane traffic; they drive the overall risk rating.",
+	NegativeNote:      "Negative results below document tests that found no exploitable vulnerability. They are coverage evidence, not risk items; claims contradicted by traffic are moved to the review section.",
+	ReviewNote:        "These claims carry uncertainty: negative results contradicted by the egress log, or evidence not checked by dual-layer validation. Review / re-test manually before trusting.",
 	ContradictedAlert: "⚠ Re-test alert: {n} negative claim(s) of \"verified secure\" are contradicted by the egress traffic log (successful writes to the same endpoints). Those surfaces may actually be exposed — listed under Needs review; re-test first.",
-	CovCovered: "Covered", CovBlocked: "Blocked by gates", CovUnexplored: "Unexplored", CovZeroSurface: "Zero-traffic surfaces",
-	CovNone: "No coverage data (task produced no intents/assets).",
-	CovNote: "Coverage uses the same criteria as the planner's convergence check: keyword hit without a blocking gate = covered; blocked by a precondition gate ≠ verified secure; zero-traffic surface = referenced by the frontend but never touched by real traffic (hard gap).",
+	CovCovered:        "Covered", CovBlocked: "Blocked by gates", CovUnexplored: "Unexplored", CovZeroSurface: "Zero-traffic surfaces",
+	CovNone:       "No coverage data (task produced no intents/assets).",
+	CovNote:       "Coverage uses the same criteria as the planner's convergence check: keyword hit without a blocking gate = covered; blocked by a precondition gate ≠ verified secure; zero-traffic surface = referenced by the frontend but never touched by real traffic (hard gap).",
 	CovModTouched: "Modules touched", CovModUntouched: "Modules untouched", CovModGap: "Untestable modules (missing credentials)",
 	CovPlan: "Test-matrix progress", CovModNote: "Module coverage is computed against the application model (ADR-016): only real traffic/intent contact counts; modules without credentials are gaps, not safety conclusions.",
 	CostRole: "Role", CostPrompt: "Prompt tokens", CostCompletion: "Completion tokens", CostCalls: "Calls", CostTotal: "Total",
-	CostNone: "No LLM usage recorded.",
+	CostNone:  "No LLM usage recorded.",
 	ProvTitle: "Corroborating requests (egress log)", ProvNote: "Requests below are excerpts from the tamper-proof control-plane egress log, matched by the endpoints claimed in the evidence — a minimal replay set for re-testing.",
-	RemNone: "Negative result: no exploitable vulnerability was found in this test; no remediation required. Keep the test case in regression and re-test after business changes.",
-	RemRetest: "This claim is contradicted by the traffic log or was not verified: manually review / re-test to establish the facts before deciding on remediation.",
+	RemNone:      "Negative result: no exploitable vulnerability was found in this test; no remediation required. Keep the test case in regression and re-test after business changes.",
+	RemRetest:    "This claim is contradicted by the traffic log or was not verified: manually review / re-test to establish the facts before deciding on remediation.",
 	GateResolved: "resolved", GateBlocking: "blocking",
 	RedactNote: "Credentials redacted (?redact=1).",
 	RuleMap: map[string]string{
-		"[内置] 递归强制删除 rm -rf": "[builtin] recursive force delete (rm -rf)",
-		"[内置] 删除系统关键目录":   "[builtin] delete critical system dirs",
-		"[内置] 磁盘格式化 mkfs":   "[builtin] disk format (mkfs)",
-		"[内置] dd 覆写磁盘设备":   "[builtin] dd overwrite disk device",
-		"[内置] Fork 炸弹":       "[builtin] fork bomb",
-		"[内置] 关机/重启":        "[builtin] shutdown / reboot",
-		"[内置] 杀死全部进程":      "[builtin] kill all processes",
-		"[内置] shred/wipe 擦除设备": "[builtin] shred/wipe device",
-		"[内置] 清空防火墙规则":     "[builtin] flush firewall rules",
-		"[内置] sudo 提权":       "[builtin] sudo escalation",
-		"[内置] 写类 HTTP 请求":   "[builtin] write-type HTTP request",
+		"[内置] 递归强制删除 rm -rf":    "[builtin] recursive force delete (rm -rf)",
+		"[内置] 删除系统关键目录":         "[builtin] delete critical system dirs",
+		"[内置] 磁盘格式化 mkfs":       "[builtin] disk format (mkfs)",
+		"[内置] dd 覆写磁盘设备":        "[builtin] dd overwrite disk device",
+		"[内置] Fork 炸弹":          "[builtin] fork bomb",
+		"[内置] 关机/重启":            "[builtin] shutdown / reboot",
+		"[内置] 杀死全部进程":           "[builtin] kill all processes",
+		"[内置] shred/wipe 擦除设备":  "[builtin] shred/wipe device",
+		"[内置] 清空防火墙规则":          "[builtin] flush firewall rules",
+		"[内置] sudo 提权":          "[builtin] sudo escalation",
+		"[内置] 写类 HTTP 请求":       "[builtin] write-type HTTP request",
 		"[内置] nmap 主动扫描(-A/脚本)": "[builtin] nmap active scan (-A/scripts)",
-		"[厂商底线] 政府域名 .gov":    "[vendor baseline] government domain .gov",
-		"[厂商底线] 政府域名 .gov.cn": "[vendor baseline] government domain .gov.cn",
-		"[厂商底线] 教育域名 .edu":    "[vendor baseline] education domain .edu",
-		"[厂商底线] 教育域名 .edu.cn": "[vendor baseline] education domain .edu.cn",
-		"[厂商底线] 军事域名 .mil":    "[vendor baseline] military domain .mil",
+		"[厂商底线] 政府域名 .gov":      "[vendor baseline] government domain .gov",
+		"[厂商底线] 政府域名 .gov.cn":   "[vendor baseline] government domain .gov.cn",
+		"[厂商底线] 教育域名 .edu":      "[vendor baseline] education domain .edu",
+		"[厂商底线] 教育域名 .edu.cn":   "[vendor baseline] education domain .edu.cn",
+		"[厂商底线] 军事域名 .mil":      "[vendor baseline] military domain .mil",
 	},
 	MethodPlan: "Planning", MethodExec: "Execution", MethodEgress: "Egress control", MethodHuman: "Human-in-the-loop",
 	MethodEvidence: "Evidence checks", MethodTrail: "Full audit trail",
@@ -839,6 +839,7 @@ func fmtTokens(n int64) string {
 	parts = append([]string{s}, parts...)
 	return strings.Join(parts, ",")
 }
+
 // riskOf: ★ 整体风险只按【确认漏洞】定级 —— 阴性结论与待复核项不抬高风险等级。
 func riskOf(rd *reportData, zh bool) (string, string) {
 	sc := rd.ConfirmedSev
@@ -907,7 +908,7 @@ func (s *Server) attachProvenance(ctx context.Context, taskID string, findings [
 	var rowsAll []trow
 	if rows, err := s.pool.Query(ctx, `
 		SELECT coalesce(intent_id,''), method, url, status_code, created_at
-		FROM traffic WHERE task_id=$1 AND NOT denied AND status_code>0
+		FROM traffic WHERE task_id=$1 AND source='egress' AND NOT denied AND status_code>0
 		ORDER BY id DESC LIMIT 20000`, taskID); err == nil {
 		for rows.Next() {
 			var t trow

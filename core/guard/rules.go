@@ -7,6 +7,7 @@ package guard
 import (
 	"regexp"
 	"strings"
+	"sync"
 )
 
 type Rule struct {
@@ -28,18 +29,18 @@ type Decision struct {
 	Message string `json:"message"`
 }
 
-var reCache = map[string]*regexp.Regexp{}
+var reCache sync.Map // pattern -> *regexp.Regexp; entries are immutable
 
 func compile(pattern string) *regexp.Regexp {
-	if re, ok := reCache[pattern]; ok {
-		return re
+	if re, ok := reCache.Load(pattern); ok {
+		return re.(*regexp.Regexp)
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil
 	}
-	reCache[pattern] = re
-	return re
+	cached, _ := reCache.LoadOrStore(pattern, re)
+	return cached.(*regexp.Regexp)
 }
 
 func matchHost(rule Rule, host string) bool {

@@ -42,6 +42,7 @@ func main() {
 		DSN:           *dsn,
 		DataDir:       *dataDir,
 		InternalToken: internalToken,
+		EgressToken:   os.Getenv("MRRIGHT_EGRESS_TOKEN"),
 	})
 	if err != nil {
 		log.Fatalf("init: %v", err)

@@ -7,9 +7,12 @@ import "testing"
 func TestEvidenceHit_DynamicPaths(t *testing.T) {
 	te := &trafficEvidence{
 		seenPaths: map[string]bool{
-			"/api/orders/ord-5ae8527bbcdf305e02": true,
+			"/api/orders/ORD-5ae8527bbcdf305e02": true,
 			"/api/coupons/cp-member/claim":       true,
 			"/api/uploads":                       true,
+		},
+		seenMethods: map[string]map[string]bool{
+			"/api/orders/ORD-5ae8527bbcdf305e02": {"GET": true},
 		},
 		respCorpus:    "",
 		successByPath: map[string]int{},
@@ -96,6 +99,7 @@ func TestExtractValueTokens(t *testing.T) {
 		t.Errorf("长 ID 未提取: %v", toks)
 	}
 }
+
 // TestSpecificEndpoint: 根路径与静态资源不构成端点级证据
 // (2026-11-18 双靶机实测: SPA GET / 200 把 10 条 negative 全部误标 contradicted)。
 func TestSpecificEndpoint(t *testing.T) {
@@ -117,12 +121,12 @@ func TestEndpointMatch(t *testing.T) {
 		traffic, claim string
 		want           bool
 	}{
-		{"/api/orders/ord-123", "/api/orders", true},   // 具体实例
-		{"/api/orders", "/api/orders/ord-123", true},   // 声称含 ID
-		{"/api/orders", "/api/orders", true},           // 精确
-		{"/api/orders", "/api/order", false},           // 段边界: order ≠ orders
-		{"/api/ordership/x", "/api/orders", false},     // 前缀但非段边界
-		{"/api/me", "/api/admin/staff", false},         // 无关端点
+		{"/api/orders/ord-123", "/api/orders", true}, // 具体实例
+		{"/api/orders", "/api/orders/ord-123", true}, // 声称含 ID
+		{"/api/orders", "/api/orders", true},         // 精确
+		{"/api/orders", "/api/order", false},         // 段边界: order ≠ orders
+		{"/api/ordership/x", "/api/orders", false},   // 前缀但非段边界
+		{"/api/me", "/api/admin/staff", false},       // 无关端点
 	}
 	for _, c := range cases {
 		if got := endpointMatch(c.traffic, c.claim); got != c.want {
@@ -192,29 +196,9 @@ func TestPositiveClaimRe(t *testing.T) {
 	}
 }
 
-// positiveContradiction: auditPositiveClaims 的纯判定核(与 DB 解耦, 便于单测)。
-// 返回矛盾说明; 空串=不标。语义: 声称被接受的写端点【有 4xx 且零 2xx】才矛盾。
+// Exercise the actual production audit kernel, not a copied decision algorithm.
 func positiveContradiction(te *trafficEvidence, claimPath string) string {
-	rejected, anySuccess := 0, false
-	var sample string
-	for sp, n := range te.writeRejectByPath {
-		if endpointMatch(sp, claimPath) {
-			rejected += n
-			if sample == "" {
-				sample = te.writeRejectSample[sp]
-			}
-		}
-	}
-	for sp := range te.writeSuccessByPath {
-		if endpointMatch(sp, claimPath) {
-			anySuccess = true
-			break
-		}
-	}
-	if rejected > 0 && !anySuccess {
-		return sample
-	}
-	return ""
+	return positiveClaimContradiction(te, "Server accepted the abusive write", "", "POST "+claimPath+" was accepted")
 }
 
 // TestPositiveAudit_RejectedOnlyClaim: demo-wealth 基线误报的原型 ——
@@ -228,6 +212,10 @@ func TestPositiveAudit_RejectedOnlyClaim(t *testing.T) {
 		writeSuccessSample: map[string]string{},
 		writeRejectByPath:  map[string]int{"/api/holdings/holding-demo-current/redeem": 2},
 		writeRejectSample:  map[string]string{"/api/holdings/holding-demo-current/redeem": `POST ... -> 400 {"error":"赎回金额不正确"}`},
+		writeOutcomes: []writeOutcome{
+			{path: "/api/holdings/holding-demo-current/redeem", method: "POST", code: 400},
+			{path: "/api/holdings/holding-demo-current/redeem", method: "POST", code: 400},
+		},
 	}
 	if positiveContradiction(te, "/api/holdings/holding-demo-current/redeem") == "" {
 		t.Error("声称被接受但留痕只有 4xx, 应标矛盾")
@@ -246,6 +234,10 @@ func TestPositiveAudit_MixedOutcomeNotFlagged(t *testing.T) {
 		writeSuccessSample: map[string]string{p: "POST -> 200"},
 		writeRejectByPath:  map[string]int{p: 5},
 		writeRejectSample:  map[string]string{p: "POST -> 400"},
+		writeOutcomes: []writeOutcome{
+			{path: p, method: "POST", code: 400},
+			{path: p, method: "POST", code: 200},
+		},
 	}
 	if positiveContradiction(te, p) != "" {
 		t.Error("同端点存在写成功时不应标矛盾(防过度约束)")

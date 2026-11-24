@@ -191,7 +191,7 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"intent_id": req.IntentID, "task_id": taskID, "objective": objective,
 		"target": target, "goal": goal, "scope": scope, "mode": mode,
-		"known_assets":  known,
+		"known_assets": known,
 		"found_titles": foundTitles,
 	})
 }
@@ -209,48 +209,21 @@ func (s *Server) internalPrecheck(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	d := guard.EvaluateCommand(s.loadRules(ctx, "tool_input"), req.Command)
-	// ★ ADR-016 建模期低风险写白名单: Phase A 需要注册第二账号/建测试数据
-	// 才能建出角色矩阵与状态机 —— 纯只读建不出业务模型。白名单内的写操作
-	// 在建模意图中免人工审批(否则建模轮被审批等待烧光), 但全程审计留痕,
-	// 且仅限建模意图(mode='model') —— 渗透阶段的写操作仍走正常审批。
-	// deny 类规则(厂商底线)不受白名单影响。
-	if d.Action == "approve" && req.IntentID != "" && modelingWriteWhitelisted(req.Command) {
+	// 建模期仅对严格字面量 curl 登录请求豁免内置 HTTP 写审批。
+	// 注册、通用创建、复杂 shell 和未知选项仍需审批; 自定义审批及 deny
+	// 不受影响。这里只识别合作式 runner 的请求, 不替代执行面强制隔离。
+	if req.IntentID != "" && modelingWriteApprovalWhitelisted(d.Action, d.Rule, req.Command) {
 		var mode string
 		_ = s.pool.QueryRow(ctx, `SELECT mode FROM intents WHERE id=$1`, req.IntentID).Scan(&mode)
 		if mode == "model" {
 			s.logActivity(ctx, "", req.IntentID, "system", map[string]any{
-				"msg": "modeling write auto-approved (low-risk whitelist)",
+				"msg":  "modeling write auto-approved (low-risk whitelist)",
 				"rule": d.Rule, "command": truncateStr(req.Command, 200),
 			})
 			d.Action = "allow"
 		}
 	}
 	writeJSON(w, 200, d)
-}
-
-// modelingWriteKws: 低风险写语义关键词(注册/建测试对象/登录)。
-// 命中任一即视为建模必需的低风险写; 删除/支付/转账类不在白名单。
-var modelingWriteKws = []string{
-	"register", "signup", "sign-up", "sign_up", "注册",
-	"login", "signin", "sign-in", "auth/", "登录",
-	"create", "新建", "创建",
-}
-
-// modelingWriteWhitelisted: 命令是否命中低风险写白名单(纯函数, 可单测)。
-// 只豁免 approve 类; 含删除/危险动词语义的一律不豁免(保守)。
-func modelingWriteWhitelisted(cmd string) bool {
-	lower := strings.ToLower(cmd)
-	for _, danger := range []string{"delete", "drop ", "remove", "destroy", "refund", "transfer", "withdraw", "payment", "/pay"} {
-		if strings.Contains(lower, danger) {
-			return false
-		}
-	}
-	for _, kw := range modelingWriteKws {
-		if strings.Contains(lower, kw) {
-			return true
-		}
-	}
-	return false
 }
 
 // ---------- 审批(长轮询等待人工决定) ----------
@@ -387,7 +360,7 @@ func (s *Server) internalStep(w http.ResponseWriter, r *http.Request) {
 
 // intentForTraffic: 把一条流量归属到当时正在执行的意图。
 // 单意图(常态)精确; 并行多意图取最近开始者(启发式, 报告佐证仅取 ≤5 条样本,
-// 误差可接受); 无活动意图返回 ''(报告回退任务级端点匹配)。
+// 误差可接受); 无活动意图返回 ”(报告回退任务级端点匹配)。
 func (s *Server) intentForTraffic(taskID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -448,21 +421,10 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 		if sev == "" {
 			sev = "info"
 		}
-		// ★ 写回去重: 语义指纹(漏洞类别 + 归一化端点路径)作 dedup_key。
-		// 背景: 早期同一 IDOR 被不同意图重复报 5-6 遍, 淹没结果;
-		// 原「归一化标题」键在措辞略异时失效(真实案例: 同一 /profile/{id} IDOR
-		// 产生 3 条记录)。指纹只看类别与端点, 不随措辞变化。
-		// 冲突时不新增, 只在 severity 更高时升级已有记录。
-		key := findingFingerprint(f.Title)
-		tag, err := s.pool.Exec(ctx, `
-			INSERT INTO findings(task_id, intent_id, title, severity, detail, evidence, dedup_key, verified)
-			VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-			ON CONFLICT(task_id, dedup_key) WHERE dedup_key <> '' DO UPDATE SET
-				severity = CASE WHEN finding_sev_rank(EXCLUDED.severity) > finding_sev_rank(findings.severity)
-				                THEN EXCLUDED.severity ELSE findings.severity END,
-				detail   = CASE WHEN length(EXCLUDED.detail) > length(findings.detail)
-				                THEN EXCLUDED.detail ELSE findings.detail END,
-				verified = findings.verified OR EXCLUDED.verified`,
+		// 同极性语义去重; 无路径时保留标题中的模块/对象语义。
+		// 冲突时整套采用最新 observation, 不混搭旧证据或 OR verified。
+		key := findingDedupKey(f.Title, f.Detail, f.Evidence)
+		tag, err := s.pool.Exec(ctx, findingWritebackSQL,
 			req.TaskID, req.IntentID, f.Title, sev, f.Detail, f.Evidence, key, f.Verified)
 		if err != nil {
 			// 唯一索引可能因并发/旧数据冲突, 记录但不中断
@@ -516,35 +478,33 @@ func (s *Server) internalFinish(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) internalTraffic(w http.ResponseWriter, r *http.Request) {
 	req, err := decode[struct {
-		TaskID     string `json:"task_id"`
-		Host       string `json:"host"`
-		Method     string `json:"method"`
-		URL        string `json:"url"`
-		StatusCode int    `json:"status_code"`
-		Denied     bool   `json:"denied"`
-		DenyReason string `json:"deny_reason"`
-		ReqBody    string `json:"req_body"`
-		RespBody   string `json:"resp_body"`
-		DurationMs int64  `json:"duration_ms"`
+		TaskID      string `json:"task_id"`
+		Host        string `json:"host"`
+		Method      string `json:"method"`
+		URL         string `json:"url"`
+		StatusCode  int    `json:"status_code"`
+		Denied      bool   `json:"denied"`
+		DenyReason  string `json:"deny_reason"`
+		ReqBody     string `json:"req_body"`
+		RespBody    string `json:"resp_body"`
+		DurationMs  int64  `json:"duration_ms"`
+		AuthContext string `json:"auth_context"`
 	}](r)
 	if err != nil {
 		writeErr(w, 400, "bad request")
 		return
 	}
 	ctx := r.Context()
-	// 已知限制(ADR-012): egress 不知道 task, 关联到当前唯一 running task(若有);
-	// 多任务并发时需按连接归属隔离
+	// Task identity comes from egress proxy authentication. Unattributed
+	// traffic stays unattributed instead of borrowing the latest running task.
 	taskID := req.TaskID
-	if taskID == "" {
-		_ = s.pool.QueryRow(ctx, `SELECT id FROM tasks WHERE status='running' ORDER BY updated_at DESC LIMIT 1`).Scan(&taskID)
-	}
 	// ★ 意图归属(报告证据溯源): 按活动意图时间窗启发式归属; 无则 ''。
 	intentID := s.intentForTraffic(taskID)
 	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO traffic(task_id, host, method, url, status_code, denied, deny_reason, req_body, resp_body, duration_ms, intent_id)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		INSERT INTO traffic(task_id, host, method, url, status_code, denied, deny_reason, req_body, resp_body, duration_ms, intent_id, source, auth_context)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'egress',$12)`,
 		taskID, req.Host, req.Method, req.URL, req.StatusCode, req.Denied, req.DenyReason,
-		truncBody(req.ReqBody), truncRespBody(req.URL, req.RespBody), req.DurationMs, intentID); err != nil {
+		truncBody(req.ReqBody), truncRespBody(req.URL, req.RespBody), req.DurationMs, intentID, normalizeTrafficAuthContext(req.AuthContext)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -600,11 +560,11 @@ func (s *Server) llmProvider(ctx context.Context) (*llm.Provider, error) {
 
 func (s *Server) internalLLM(w http.ResponseWriter, r *http.Request) {
 	req, err := decode[struct {
-		TaskID   string        `json:"task_id"`
-		Role     string        `json:"role"`
-		System   string        `json:"system"`
-		Messages []llm.Message `json:"messages"`
-		MaxTokens int          `json:"max_tokens"`
+		TaskID    string        `json:"task_id"`
+		Role      string        `json:"role"`
+		System    string        `json:"system"`
+		Messages  []llm.Message `json:"messages"`
+		MaxTokens int           `json:"max_tokens"`
 	}](r)
 	if err != nil {
 		writeErr(w, 400, "bad request")

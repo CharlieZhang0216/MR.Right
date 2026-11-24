@@ -10,7 +10,7 @@ func TestCompileTestPlan(t *testing.T) {
 			{Name: "admin", BasePath: "/admin", Roles: []string{"admin"}},
 		},
 		Roles: []modelRole{
-			{Name: "manager", Access: "reachable"},
+			{Name: "manager", Access: "reachable", Credentials: "synthetic-manager:fixture-password"},
 			{Name: "admin", Access: "missing"},
 		},
 		Gaps: []string{"no admin credentials"},
@@ -63,7 +63,7 @@ func TestCompilePlanNoRoleModules(t *testing.T) {
 			t.Errorf("no reachable creds: cell should be gap, got %s", c.Status)
 		}
 	}
-	m.Roles = append(m.Roles, modelRole{Name: "user", Access: "reachable"})
+	m.Roles = append(m.Roles, modelRole{Name: "user", Access: "reachable", Credentials: "synthetic-user:fixture-password"})
 	p = compileTestPlan(m, budget{MaxRounds: 3, Workers: 1})
 	for _, c := range p.Cells {
 		if c.Status != "pending" {
@@ -74,15 +74,16 @@ func TestCompilePlanNoRoleModules(t *testing.T) {
 
 // 预算派生封顶: 异常大模型不烧穿预算。
 func TestDerivedRoundsCap(t *testing.T) {
-	m := &appModel{Roles: []modelRole{{Name: "u", Access: "reachable"}}}
+	m := &appModel{Roles: []modelRole{{Name: "u", Access: "reachable", Credentials: "synthetic-u:fixture-password"}}}
 	for i := 0; i < 100; i++ {
-		m.Modules = append(m.Modules, modelModule{Name: string(rune('a' + i%26)) + string(rune('0' + i/26)), Roles: []string{"u"}})
+		m.Modules = append(m.Modules, modelModule{Name: string(rune('a'+i%26)) + string(rune('0'+i/26)), Roles: []string{"u"}})
 	}
 	p := compileTestPlan(m, budget{MaxRounds: 3, Workers: 2})
 	if p.DerivedRounds > 40 {
 		t.Errorf("derived rounds should cap at 40, got %d", p.DerivedRounds)
 	}
 }
+
 // TestPlanGaps_GapCellsAreGaps: gap 格必须计入硬缺口 ——
 // "缺凭据所以没测"不等于"覆盖已闭合"。旧逻辑只认 pending, 导致整模块
 // 被判 gap 时反而被当作无缺口, 第 5 轮就提前收敛(demo-wealth run-D 实测)。
@@ -116,7 +117,7 @@ func TestCompileTestPlan_ReachableRoleNoGap(t *testing.T) {
 	m := &appModel{
 		Roles: []modelRole{
 			{Name: "anonymous", Access: "reachable"},
-			{Name: "user", Access: "reachable", Credentials: "obtained at runtime"},
+			{Name: "user", Access: "reachable", Credentials: "synthetic-user:fixture-password"},
 		},
 		Modules: []modelModule{
 			{Name: "recharges", Roles: []string{"user"}, Endpoints: []string{"POST /api/recharges"}},
