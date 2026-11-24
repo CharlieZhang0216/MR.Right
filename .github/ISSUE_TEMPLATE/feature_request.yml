@@ -1,0 +1,52 @@
+name: Feature request
+description: Propose a feature with redacted synthetic use cases, not live target evidence.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is a public feature discussion, not a security-report channel. For suspected vulnerabilities, follow [SECURITY.md](https://github.com/charliezhang0216/mr.right/blob/main/SECURITY.md). Use **Report a vulnerability** only if actually available; otherwise obtain an owner-confirmed private channel before sending details. Do not post vulnerability evidence here.
+
+        Explain the need with invented, redacted synthetic examples only. Do not include genuine target addresses, account details, customer data, task logs, traffic captures, screenshots, deployed DSNs, keys or tokens, and do not attach real artifacts. Review the [architecture](https://github.com/charliezhang0216/mr.right/blob/main/docs/ARCHITECTURE.md) before proposing claims about isolation, evidence or coverage.
+  - type: checkboxes
+    id: public_safety
+    attributes:
+      label: Public-request safety
+      options:
+        - label: This is a feature request, not disclosure of a suspected vulnerability.
+          required: true
+        - label: All examples are redacted and synthetic, with no real targets, accounts, logs, screenshots or secrets.
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and synthetic use case
+      description: Describe the limitation and authorized use case without identifying a real organization, system or user.
+      placeholder: An invented local workflow that the current behavior does not support.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the desired change and affected component. Do not assume unimplemented controls or guaranteed detection.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation and trust-boundary impact
+      description: Suggest no-secret tests using synthetic fixtures. Discuss unknown states, credential separation or coordinated migration if relevant; runtime checks are separately authorized, not presumed passed.
+      placeholder: |
+        Proposed synthetic regression:
+        Expected observable result and remaining limits:
+        Trust-boundary or migration impact, if any:
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and scope
+      description: Explain alternatives or a smaller change using safe synthetic examples only.
+    validations:
+      required: false

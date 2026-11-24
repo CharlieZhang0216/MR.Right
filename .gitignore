@@ -14,7 +14,11 @@
 # 环境与凭据
 .env
 .env.*
+!.env.example
 *.key
+*.pem
+*.dump
+*.dump.tmp
 
 # macOS / 编辑器
 .DS_Store
@@ -29,7 +33,10 @@
 /logs/
 dev.sh
 
-# 评测运行时产物(ground truth YAML 入库, 结果 JSON 不入库)
+# 自定义评测可能含账号/授权目标; 仅跟踪随仓库分发的合成靶场清单
+/evals/*.yaml
+/evals/*.yml
+!/evals/mr-range.yaml
 /evals/results/
 
 # Python 缓存
@@ -41,4 +48,8 @@ __pycache__/
 *.bak
 *.rej
 *~
-backups/
+/backups/
+
+# 未经公开审查的历史资料与自动化测试产物
+/private-artifacts/
+/artifacts/

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security reporting policy — not a public issue
+    url: https://github.com/charliezhang0216/mr.right/blob/main/SECURITY.md
+    about: Use Report a vulnerability only if available; otherwise arrange an owner-confirmed private channel before sending details. Never post vulnerability evidence in a public issue.

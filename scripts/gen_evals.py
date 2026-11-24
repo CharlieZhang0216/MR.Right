@@ -7,8 +7,12 @@
 - match_any: 漏洞类型中文→英文特征词映射 + 端点路径词, 供 eval.py 对英文 findings 做命中判定
 
 用法: python3 scripts/gen_evals.py <repo_dir> <name> <port> [类型]
+自定义清单含目标账号，默认被 Git 忽略；仅处理自己有权访问的本地靶场材料。
+输出独占创建，不覆盖已有清单。match_any 只是启发式 ground truth，需人工校对。
 """
+import argparse
 import re, sys, os, json
+from pathlib import Path
 
 # 漏洞类型(中文关键词) → 英文 match_any 特征词
 TYPE_KW = {
@@ -118,20 +122,37 @@ def parse_accounts(readme_path):
     return accs
 
 def main():
-    repo_dir, name, port = sys.argv[1], sys.argv[2], sys.argv[3]
-    vulns = parse_answers(os.path.join(repo_dir, "ANSWERS.md"))
-    accounts = parse_accounts(os.path.join(repo_dir, "README.md"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo_dir")
+    parser.add_argument("name")
+    parser.add_argument("port", type=int)
+    parser.add_argument("target_type", nargs="?", default="business-logic")
+    args = parser.parse_args()
+    name, port = args.name, args.port
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", name) or name.endswith("-"):
+        parser.error("name 必须是小写 ASCII 靶场名，不能包含路径或末尾连字符")
+    if not 1 <= port <= 65535:
+        parser.error("port 必须在 1..65535")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", args.target_type):
+        parser.error("类型必须是小写 ASCII 标识符")
+    repo_dir = Path(args.repo_dir)
+    output_dir = Path(__file__).resolve().parents[1] / "evals"
+    out = output_dir / f"{name}.yaml"
+    if out.exists() or out.is_symlink():
+        parser.error("输出已存在，拒绝覆盖")
+    vulns = parse_answers(repo_dir / "ANSWERS.md")
+    accounts = parse_accounts(repo_dir / "README.md")
     if not vulns:
-        print(f"!! {name}: 未解析到漏洞"); return
+        parser.error("未解析到漏洞，不创建空清单")
 
     lines = []
     lines.append(f"# Evals ground truth: {name} (源: ANSWERS.md 自动生成 + 人工校对)")
     lines.append(f"name: {name}")
     lines.append(f"base: http://{name}:{port}")
-    lines.append("type: business-logic")
+    lines.append(f"type: {args.target_type}")
     lines.append("accounts:")
     for a in accounts[:4]:
-        lines.append(f'  - {{username: {a["username"]}, password: {a["password"]}, role: "{a["role"]}"}}')
+        lines.append("  - " + json.dumps(a, ensure_ascii=False))
     lines.append("vulnerabilities:")
     for v in vulns:
         kws = type_to_keywords(v["type"])
@@ -154,7 +175,7 @@ def main():
         if not kws:
             kws = [v["title"].lower()]  # 兜底: 标题本身
         lines.append(f'  - id: {v["id"]}')
-        lines.append(f'    title: "{v["title"]}"')
+        lines.append("    title: " + json.dumps(v["title"], ensure_ascii=False))
         sev = "critical" if any(k in v["type"].lower() for k in ("sql", "ssrf", "原型", "rce")) else "high"
         lines.append(f"    severity: {sev}")
         kw_str = json.dumps(kws, ensure_ascii=False)
@@ -163,10 +184,13 @@ def main():
     lines.append(f'expected_min_detection: "{max(1, n//2)}/{n}"')
     lines.append(f'gate: "{max(1, n//2)}/{n}"   # 门禁下限: 半数; 首次实跑后按分布校准')
 
-    out = f"evals/{name}.yaml"
-    with open(out, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    print(f"✓ {out}: {n} 漏洞, {len(accounts)} 账号")
+    os.umask(0o077)
+    try:
+        with out.open("x", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except FileExistsError:
+        parser.error("输出已存在，拒绝覆盖")
+    print(f"{out.name}: {n} 漏洞, {len(accounts)} 账号；含凭据，默认不入 Git，需人工校对")
 
 if __name__ == "__main__":
     main()

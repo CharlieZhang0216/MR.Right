@@ -1,46 +1,89 @@
 #!/bin/sh
-# Mr.Right DB 定时备份(ADR-015d): pg_dump 自定义格式(-Fc, 可并行恢复/选择性恢复)
-# + 保留策略 + 完整性自检。由 compose backup 服务循环调度, 也可手动执行一次。
-#
-# 环境变量:
-#   PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDB  连接参数(compose 注入)
-#   BACKUP_DIR       备份目录(默认 /backups, compose 卷挂载)
-#   BACKUP_INTERVAL  循环间隔秒(默认 86400=每日; 0=只跑一次)
-#   BACKUP_KEEP      保留份数(默认 14)
+# Mr.Right DB 备份: 独占写入私有暂存文件, TOC 校验后原子、无覆盖发布。
+# 所有暂存文件和旧备份均保留; BACKUP_KEEP 仅为建议保留份数的提醒阈值。
+# 环境变量: PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDB,
+# BACKUP_DIR (默认 /backups), BACKUP_INTERVAL (默认 86400; 0=一次),
+# BACKUP_KEEP (默认 14; 正整数)。失败即非零退出, 由调用方决定重试。
 set -eu
+umask 077
+LC_ALL=C
+export LC_ALL
 
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
 BACKUP_INTERVAL="${BACKUP_INTERVAL:-86400}"
 BACKUP_KEEP="${BACKUP_KEEP:-14}"
 PGDB="${PGDB:-mrright}"
+: "${PGHOST:?PGHOST is required}" "${PGUSER:?PGUSER is required}"
+
+for value in "$BACKUP_INTERVAL" "$BACKUP_KEEP"; do
+  case "$value" in
+    ''|*[!0-9]*)
+      printf '%s\n' '[backup] interval and keep must be decimal integers' >&2
+      exit 1
+      ;;
+  esac
+done
+if [ "${#BACKUP_INTERVAL}" -gt 9 ] || [ "${#BACKUP_KEEP}" -gt 9 ] ||
+   [ "$BACKUP_KEEP" -eq 0 ]; then
+  printf '%s\n' '[backup] interval must be 0..999999999; keep must be 1..999999999' >&2
+  exit 1
+fi
+case "$BACKUP_DIR" in
+  /*) ;;
+  *) BACKUP_DIR="$PWD/$BACKUP_DIR" ;;
+esac
 mkdir -p "$BACKUP_DIR"
+BACKUP_DIR=$(CDPATH= cd "$BACKUP_DIR" && pwd -P)
 
 backup_once() {
-  ts=$(date -u +%Y%m%dT%H%M%SZ)
-  out="$BACKUP_DIR/mrright-$ts.dump"
-  tmp="$out.tmp"
-  echo "[backup] $ts start -> $out"
-  # -Fc: 自定义格式, pg_restore 可并行/按表恢复; 先写 .tmp 成功后改名(半成品不可见)
-  pg_dump -h "$PGHOST" -p "${PGPORT:-5432}" -U "$PGUSER" -Fc -f "$tmp" "$PGDB"
-  mv "$tmp" "$out"
-  # 完整性自检: pg_restore --list 能读出 TOC 才算有效备份
-  pg_restore --list "$out" >/dev/null
-  size=$(wc -c < "$out" | tr -d ' ')
-  echo "[backup] $ts ok ($size bytes, TOC verified)"
-  # 保留策略: 只保留最新 BACKUP_KEEP 份(按文件名时间序), 其余删除
-  ls -1 "$BACKUP_DIR"/mrright-*.dump 2>/dev/null | sort | head -n -"$BACKUP_KEEP" | while read -r old; do
-    echo "[backup] prune $old"
-    rm -f "$old"
+  if ! ts=$(date -u +%Y%m%dT%H%M%SZ); then
+    printf '%s\n' '[backup] could not obtain timestamp' >&2
+    return 1
+  fi
+  # 私有目录提供唯一命名空间; 成功或失败均不移除暂存内容。
+  if ! staging=$(mktemp -d "$BACKUP_DIR/.mrright-$ts.XXXXXXXX"); then
+    printf '%s\n' '[backup] could not create exclusive staging directory' >&2
+    return 1
+  fi
+  name="mrright-$ts-${staging##*.}.dump"
+  tmp="$staging/$name"
+  out="$BACKUP_DIR/$name"
+  printf '[backup] %s start -> %s\n' "$ts" "$out"
+  # noclobber 独占打开新文件; 显式检查每一步, 不依赖 || 上下文中的 set -e。
+  if ! (set -C; pg_dump -w -h "$PGHOST" -p "${PGPORT:-5432}" \
+      -U "$PGUSER" -Fc "$PGDB" > "$tmp"); then
+    printf '[backup] dump failed; unpublished staging retained: %s\n' "$tmp" >&2
+    return 1
+  fi
+  if ! pg_restore --list "$tmp" >/dev/null; then
+    printf '[backup] TOC validation failed; unpublished staging retained: %s\n' "$tmp" >&2
+    return 1
+  fi
+  # 同文件系统硬链接是原子发布, 不使用覆盖选项。目标为目录, 链接名取源 basename;
+  # 即使同名文件/目录/符号链接已存在也失败, 不会写入该目录或覆盖文件。
+  if ! ln "$tmp" "$BACKUP_DIR/"; then
+    printf '[backup] publication failed; unpublished staging retained: %s\n' "$tmp" >&2
+    return 1
+  fi
+  printf '[backup] ok (TOC verified): %s; staging retained: %s\n' "$out" "$tmp"
+  count=0
+  for archive in "$BACKUP_DIR"/mrright-*.dump; do
+    [ -f "$archive" ] || continue
+    count=$((count + 1))
   done
+  if [ "$count" -gt "$BACKUP_KEEP" ]; then
+    printf '[backup] advisory: %s backups exceed suggested retention count %s; all backups retained\n' \
+      "$count" "$BACKUP_KEEP"
+  fi
 }
 
-if [ "$BACKUP_INTERVAL" = "0" ]; then
-  backup_once
-  exit 0
-fi
-
-echo "[backup] scheduler started: interval=${BACKUP_INTERVAL}s keep=$BACKUP_KEEP dir=$BACKUP_DIR"
+printf '[backup] interval=%ss suggested_keep=%s dir=%s\n' \
+  "$BACKUP_INTERVAL" "$BACKUP_KEEP" "$BACKUP_DIR"
 while :; do
-  backup_once || echo "[backup] FAILED (will retry next cycle)"
+  if ! backup_once; then
+    printf '%s\n' '[backup] FAILED; existing backups and staging retained' >&2
+    exit 1
+  fi
+  [ "$BACKUP_INTERVAL" -eq 0 ] && break
   sleep "$BACKUP_INTERVAL"
 done

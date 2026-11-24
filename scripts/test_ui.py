@@ -9,17 +9,20 @@
   MRRIGHT_PASS  管理员密码(必填)
 依赖: pip install playwright && playwright install chromium
 """
-import os, sys, json
+import os, sys, json, tempfile
 from playwright.sync_api import sync_playwright
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = os.environ.get("MRRIGHT_API", "http://localhost:8790")
 USERNAME = os.environ.get("MRRIGHT_USER", "admin")
 PASSWORD = os.environ.get("MRRIGHT_PASS", "")
-SHOT_DIR = os.path.join(ROOT, "docs", "screenshots")
-os.makedirs(SHOT_DIR, exist_ok=True)
 if not PASSWORD:
     print("错误: 请设置环境变量 MRRIGHT_PASS"); sys.exit(1)
+
+# 私有实例截图不得直接写入公开展示目录；每轮独占新目录，保留旧产物。
+SHOT_ROOT = os.path.join(ROOT, "artifacts", "ui")
+os.makedirs(SHOT_ROOT, exist_ok=True)
+SHOT_DIR = tempfile.mkdtemp(prefix="run-", dir=SHOT_ROOT)
 
 results = []
 def check(name, ok, detail=""):

@@ -1,0 +1,15 @@
+title = "MR.Right secret scanning"
+
+[extend]
+useDefault = true
+
+# Only exact known synthetic fixtures and a documentation label are allowed.
+# Real-looking historical sessions are deliberately NOT allowlisted.
+[allowlist]
+description = "Exact synthetic test credentials and the authz dimension label"
+regexTarget = "secret"
+regexes = [
+  '''^egress-test-secret-0123456789abcdef$''',
+  '''^sess_synthetic_not_a_real_session$''',
+  '''^horizontal/vertical$''',
+]

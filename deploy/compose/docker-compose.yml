@@ -7,8 +7,8 @@
 #   mrright-range-net  : egress + 靶场         (internal)          —— 靶场只有 egress 能到达
 #   mrright-control-net: server + egress + pg  (internal)          —— 控制面/DB 内部互联
 #   mrright-egress-net : egress + server      (普通 bridge, 有 NAT) —— 公网出口
-#   ⇒ runner 沙箱物理隔离: 既不能直达靶场, 也不能直达外网, --noproxy 直连必然失败。
-#     沙箱访问任何目标(内网靶场 or 公网 IP)的唯一通路 = egress 代理, 全程受 scope ACL 约束。
+#   ⇒ 默认 runner 无直接靶场/公网路由，配置 egress 为代理通路，代理请求受 scope ACL 约束。
+#     这些边界依赖可信 Docker 宿主与正确网络配置，不保证对宿主或控制面失陷的隔离。
 #   ⇒ runner 访问控制面 server 经 egress 中继(:8792 → server:8790, control-net 内转发)。
 #   ⇒ server 挂控制网 + docker.sock(沙箱调度) + egress-net(LLM API 出网, 与宿主运行时
 #     权限等价——隔离边界只约束 runner 沙箱, 不约束控制面)。pg 仅 internal, 无公网。
@@ -22,8 +22,7 @@ services:
       POSTGRES_USER: mrright
       POSTGRES_PASSWORD: ${MRRIGHT_PG_PASSWORD:-mrright-dev}
       POSTGRES_DB: mrright
-    ports:
-      - "127.0.0.1:5434:5432"
+    # 默认仅控制网可达；本地维护使用 docker exec，不发布数据库端口。
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
@@ -83,7 +82,7 @@ services:
       PGPASSWORD: ${MRRIGHT_PG_PASSWORD:-mrright-dev}
       PGDB: mrright
       BACKUP_INTERVAL: "${MRRIGHT_BACKUP_INTERVAL:-86400}"   # 每日; 0=只跑一次
-      BACKUP_KEEP: "${MRRIGHT_BACKUP_KEEP:-14}"              # 保留 14 份
+      BACKUP_KEEP: "${MRRIGHT_BACKUP_KEEP:-14}"              # 保留建议；超过时提醒，不自动删除
     volumes:
       - ../backup/backup.sh:/backup.sh:ro
       - ../backup/restore.sh:/restore.sh:ro
@@ -102,7 +101,7 @@ services:
     #   核心引擎零依赖。需要时: docker compose --profile demo up -d
     profiles: [demo]
     # 靶场只挂在 internal 网络: 无宿主 NAT, 唯一通路是双挂的 egress 代理。
-    # 这是 ADR-004「网络层强制出网」的物理保证——沙箱 --noproxy 直连靶场必失败。
+    # 正确配置的默认网络下，runner 无直连靶场路由；这不保证宿主失陷后的隔离。
     networks:
       mrright-range-net:
         aliases: [mr-range]

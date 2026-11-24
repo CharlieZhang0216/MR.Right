@@ -1,0 +1,60 @@
+name: Non-security bug report
+description: Report a non-security bug using a redacted synthetic reproduction only.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form creates a public issue. Do not use it for suspected vulnerabilities; read [SECURITY.md](https://github.com/charliezhang0216/mr.right/blob/main/SECURITY.md) instead. Use **Report a vulnerability** only if the repository actually offers it. Otherwise, arrange an owner-confirmed private submission channel before sending details; do not post evidence here.
+
+        Provide an invented, redacted synthetic reproduction, not genuine target addresses, account details, customer data, task logs, traffic captures, screenshots, deployed DSNs, keys or tokens. Do not attach real artifacts. No real credentials, UI login or LLM evaluation is required to file a bug.
+  - type: checkboxes
+    id: public_safety
+    attributes:
+      label: Public-report safety
+      options:
+        - label: This is a non-security bug; suspected vulnerabilities will follow SECURITY.md instead.
+          required: true
+        - label: I am using redacted synthetic examples only, with no real targets, accounts, logs, screenshots or secrets.
+          required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Affected revision
+      description: Version or commit hash only; no deployment identifiers or private repository URLs.
+      placeholder: Affected version or short commit hash
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Minimal environment
+      description: Component and relevant OS, Go, Node or Docker/Compose versions only; omit hostnames and sensitive configuration.
+      placeholder: "Synthetic local environment; server; Go 1.26.11; Node.js 22"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Redacted synthetic reproduction
+      description: Describe minimal steps or code using invented fixtures on a disposable local system. Do not paste real task output or attach logs or screenshots.
+      placeholder: |
+        Fixture: invented local data, with no real accounts or target.
+        Steps or minimal code:
+        Expected behavior:
+        Actual behavior (synthetic text only):
+    validations:
+      required: true
+  - type: textarea
+    id: checks
+    attributes:
+      label: Checks actually run
+      description: Give safe commands and a redacted synthetic outcome summary. Explicitly mark skipped or not-run checks; no raw logs, DSNs or credentials.
+      placeholder: |
+        Command and result:
+        PostgreSQL integration: not run / reason
+        Browser login checks: not run / reason
+        LLM Evals: not run / reason
+        Full-history scan: not run / reason
+    validations:
+      required: false

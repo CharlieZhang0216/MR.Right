@@ -1,24 +1,82 @@
 #!/bin/sh
-# Mr.Right DB 恢复(ADR-015d): 把备份恢复到指定库。
-# 用法(宿主):
-#   docker exec -i mrright-backup sh /restore.sh <备份文件名> [目标库]
-#   例: docker exec mrright-backup sh /restore.sh mrright-20261123T010000Z.dump mrright_restore_test
-# 目标库不存在则创建; 恢复用 --clean --if-exists(幂等, 可重复演练)。
-# ⚠️ 对生产库执行会覆盖现有数据 —— 恢复演练务必用独立目标库。
+# Mr.Right DB 恢复演练: 仅恢复到显式指定、尚不存在的新测试库。
+# 用法: sh restore.sh <backup-basename.dump> <mrr_restore_test_SUFFIX>
+# 目标名仅允许 ASCII 字母/数字/下划线, 最长 63 字节, 后缀非空。
+# BACKUP_DIR 默认 /backups; 连接参数使用 PGHOST/PGPORT/PGUSER/PGPASSWORD。
+# 恢复失败保留新建数据库, 非零退出; 不回退到生产库。
 set -eu
+umask 077
+LC_ALL=C
+export LC_ALL
 
-file="${1:?usage: restore.sh <backup-file> [target-db]}"
-target="${2:-mrright}"
-path="/backups/$file"
-[ -f "$path" ] || { echo "[restore] not found: $path"; exit 1; }
+fail() {
+  printf '[restore] %s\n' "$*" >&2
+  exit 1
+}
 
-echo "[restore] $file -> db=$target"
-# 目标库不存在则建(连 maintenance 库 postgres)
-psql -h "$PGHOST" -U "$PGUSER" -d postgres -tAc \
-  "SELECT 1 FROM pg_database WHERE datname='$target'" | grep -q 1 || \
-  psql -h "$PGHOST" -U "$PGUSER" -d postgres -c "CREATE DATABASE \"$target\""
+[ "$#" -eq 2 ] || fail 'usage: restore.sh <backup-basename.dump> <mrr_restore_test_SUFFIX>'
+file="$1"
+target="$2"
+case "$file" in
+  ''|*[!A-Za-z0-9._-]*|[!A-Za-z0-9]*) fail 'backup must be a plain ASCII basename ending in .dump' ;;
+esac
+case "$file" in
+  *.dump) ;;
+  *) fail 'backup must end in .dump' ;;
+esac
+[ "${#file}" -le 255 ] || fail 'backup basename is too long'
+case "$target" in
+  mrr_restore_test_?*) ;;
+  *) fail 'target must be an explicit new mrr_restore_test_SUFFIX database' ;;
+esac
+case "$target" in
+  *[!A-Za-z0-9_]*) fail 'target may contain only ASCII letters, digits and underscores' ;;
+esac
+[ "${#target}" -le 63 ] || fail 'target exceeds the PostgreSQL identifier length limit'
 
-pg_restore -h "$PGHOST" -U "$PGUSER" -d "$target" --clean --if-exists --no-owner "$path"
-echo "[restore] done. 核对计数:"
-psql -h "$PGHOST" -U "$PGUSER" -d "$target" -c \
-  "SELECT 'tasks' t, count(*) FROM tasks UNION ALL SELECT 'findings', count(*) FROM findings UNION ALL SELECT 'traffic', count(*) FROM traffic UNION ALL SELECT 'intents', count(*) FROM intents UNION ALL SELECT 'approvals', count(*) FROM approvals;"
+BACKUP_DIR="${BACKUP_DIR:-/backups}"
+case "$BACKUP_DIR" in
+  /*) ;;
+  *) BACKUP_DIR="$PWD/$BACKUP_DIR" ;;
+esac
+[ -d "$BACKUP_DIR" ] || fail 'backup directory does not exist'
+if ! BACKUP_DIR=$(CDPATH= cd "$BACKUP_DIR" && pwd -P); then
+  fail 'cannot resolve backup directory'
+fi
+path="$BACKUP_DIR/$file"
+[ ! -L "$path" ] || fail 'symlink backups are not accepted'
+[ -f "$path" ] && [ -r "$path" ] && [ -s "$path" ] || fail 'backup must be a readable, nonempty regular file'
+if ! pg_restore --list "$path" >/dev/null; then
+  fail 'backup TOC validation failed; no database created'
+fi
+: "${PGHOST:?PGHOST is required}" "${PGUSER:?PGUSER is required}"
+
+# 名称已严格限定 ASCII 且无引号, 可安全用于此只读查询。
+# 禁用 psqlrc, 遇 SQL/连接错误立即失败, 不把查询失败误判为数据库不存在。
+if ! exists=$(psql -X -w -h "$PGHOST" -p "${PGPORT:-5432}" -U "$PGUSER" \
+    -d postgres -v ON_ERROR_STOP=1 -tAc \
+    "SELECT 1 FROM pg_database WHERE datname = '$target';"); then
+  fail 'maintenance connection or existence query failed; no database created'
+fi
+case "$exists" in
+  '') ;;
+  1) fail 'target database already exists; refusing to restore' ;;
+  *) fail 'unexpected existence query result; refusing to restore' ;;
+esac
+
+# createdb 正确引用 identifier; 并发创建导致失败时同样拒绝继续恢复。
+if ! createdb -w -h "$PGHOST" -p "${PGPORT:-5432}" -U "$PGUSER" \
+    --maintenance-db=postgres --template=template0 -- "$target"; then
+  fail 'creation failed; refusing to restore; any existing database retained'
+fi
+if ! connected=$(psql -X -w -h "$PGHOST" -p "${PGPORT:-5432}" -U "$PGUSER" \
+    -d "$target" -v ON_ERROR_STOP=1 -tAc 'SELECT 1;'); then
+  fail 'new database connection failed; new database retained'
+fi
+[ "$connected" = 1 ] || fail 'unexpected connection check result; new database retained'
+printf '[restore] %s -> new db=%s\n' "$file" "$target"
+if ! pg_restore -w -h "$PGHOST" -p "${PGPORT:-5432}" -U "$PGUSER" \
+    -d "$target" --exit-on-error --no-owner "$path"; then
+  fail 'restore failed; new database retained for inspection'
+fi
+printf '[restore] done: %s (source backup retained)\n' "$target"
