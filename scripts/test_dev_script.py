@@ -40,6 +40,68 @@ def runner_fixture(container_id=RUNNER_ID, task_id=TASK_ID):
     }
 
 
+# 链路自检夹具: compose 的服务/别名定义与对应容器 inspect 结果。
+# 用真实 compose 的拓扑形状(列表式 + 显式 aliases 两种写法都要覆盖)。
+COMPOSE_FIXTURE = """services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mrright-pg
+    networks:
+      - mrright-control-net
+  server:
+    image: mrright-server:latest
+    container_name: mrright-server
+    networks:
+      - mrright-control-net
+      - mrright-egress-net   # 行内注释必须被忽略
+  egress:
+    image: mrright-runner:latest
+    container_name: mr-egress
+    networks:
+      mrright-runner-net:
+        aliases: [egress]
+      mrright-control-net:
+        aliases: [egress]
+      mrright-egress-net:
+        aliases: [egress]
+  range:
+    image: mrright-range:latest
+    container_name: mr-range
+    profiles: [demo]
+    networks:
+      mrright-range-net:
+        aliases: [mr-range]
+
+networks:
+  mrright-control-net:
+    name: mrright-control-net
+"""
+
+
+def service_fixture(container, networks, running=True):
+    return {
+        "Id": "0" * 64, "Name": "/" + container,
+        "State": {"Running": running},
+        "Config": {"Image": "unused"},
+        "NetworkSettings": {"Networks": networks},
+    }
+
+
+def stack_containers(server_aliases=("server",), egress_aliases=("egress",),
+                     pg_aliases=("postgres",), server_running=True):
+    return {
+        "mrright-pg": service_fixture("mrright-pg", {
+            "mrright-control-net": {"Aliases": list(pg_aliases)}}),
+        "mrright-server": service_fixture("mrright-server", {
+            "mrright-control-net": {"Aliases": list(server_aliases)},
+            "mrright-egress-net": {"Aliases": list(server_aliases)}}, server_running),
+        "mr-egress": service_fixture("mr-egress", {
+            "mrright-runner-net": {"Aliases": list(egress_aliases)},
+            "mrright-control-net": {"Aliases": list(egress_aliases)},
+            "mrright-egress-net": {"Aliases": list(egress_aliases)}}),
+    }
+
+
 MOCK_PROGRAM = r'''
 import json
 import os
@@ -147,10 +209,18 @@ elif name == "mkdir":
     for directory in args[1:]:
         (root / directory).mkdir(exist_ok=True)
 elif name == "python3":
-    fail("MOCK_FAIL_PYTHON")
-    if (os.environ.get("MOCK_EXCLUSIVE_RACE") == "1" or "MOCK_REPLACE_CREDENTIALS" in os.environ
+    # dev.sh 有多段 python3 heredoc(凭据初始化 / 链路自检)。凭据相关的故障注入
+    # 必须只作用于凭据那一段, 否则会把无关的自检也变成失败, 掩盖真实断言。
+    stdin_code = sys.stdin.read() if not sys.stdin.isatty() else ""
+    # 凭据初始化段与 down 的 runner 身份核验段都属"凭据/身份"关键路径,
+    # 故障注入必须命中它们; 链路自检段(读 compose + inspect 别名)不在其列。
+    credential_step = "CredentialError" in stdin_code or "def is_runner" in stdin_code
+    if credential_step:
+        fail("MOCK_FAIL_PYTHON")
+    if credential_step and (os.environ.get("MOCK_EXCLUSIVE_RACE") == "1"
+            or "MOCK_REPLACE_CREDENTIALS" in os.environ
             or os.environ.get("MOCK_FAIL_PYTHON_AFTER") == "1"):
-        code = sys.stdin.read()
+        code = stdin_code
         if os.environ.get("MOCK_EXCLUSIVE_RACE") == "1":
             original_open = os.open
             def race_open(path, flags, mode=0o777, *, dir_fd=None):
@@ -175,6 +245,9 @@ elif name == "python3":
             os.replace(replacement, root / "data" / filename)
         fail("MOCK_FAIL_PYTHON_AFTER")
     else:
+        # stdin 已被读走: 用 -c 把源码交给真实解释器, 保持 argv/语义不变。
+        if args == ["-"] or args[:1] == ["-"]:
+            os.execv(sys.executable, [sys.executable, "-c", stdin_code, *args[1:]])
         os.execv(sys.executable, [sys.executable] + args)
 elif name == "openssl":
     print("a" * 64)
@@ -195,7 +268,7 @@ class DevScriptTests(unittest.TestCase):
         (self.root / "VERSION").write_text(" 1.2.3\n")
         compose = self.root / "deploy" / "compose"
         compose.mkdir(parents=True)
-        (compose / "docker-compose.yml").write_text("# isolated mock fixture\n")
+        (compose / "docker-compose.yml").write_text(COMPOSE_FIXTURE)
         self.mockbin = self.root / "mockbin"
         self.mockbin.mkdir()
         for tool in ("docker", "curl", "openssl", "date", "sleep", "git", "dirname", "tr",
@@ -208,8 +281,9 @@ class DevScriptTests(unittest.TestCase):
         self.env = {
             "PATH": str(self.mockbin), "HOME": str(self.root / "home"), "LC_ALL": "C",
             "MOCK_ROOT": str(self.root), "MOCK_NETWORKS": json.dumps(NETWORKS),
-            "MOCK_CONTAINERS": json.dumps({"abc123": runner_fixture(),
-                                            "def456": runner_fixture(OTHER_RUNNER_ID, OTHER_TASK_ID)}),
+            "MOCK_CONTAINERS": json.dumps(dict(stack_containers(),
+                                            abc123=runner_fixture(),
+                                            def456=runner_fixture(OTHER_RUNNER_ID, OTHER_TASK_ID))),
             "BUILDX_CONFIG": str(self.root / "buildx config"),
         }
 
@@ -716,6 +790,58 @@ class DevScriptTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(before, self.snapshot())
                 self.assertFalse(self.calls("docker"))
+
+    # ── 链路自检: 网络属性对了不等于 runner→egress→server 通 ──────────────
+    # 真实事故: 手工 docker run 重建控制面漏了 --alias server, 控制面 healthy、
+    # 控制台可用, 但 runner claim connection reset、每个意图 0.2 秒失败。
+    def test_up_passes_when_service_aliases_match_compose(self):
+        result = self.run_script("up", MRRIGHT_INTERNAL_TOKEN=INTERNAL, MRRIGHT_EGRESS_TOKEN=EGRESS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("链路自检通过", result.stdout)
+        self.assertIn("已启动", result.stdout)
+
+    def test_missing_server_alias_fails_before_reporting_started(self):
+        containers = dict(stack_containers(server_aliases=()), abc123=runner_fixture())
+        result = self.run_script("up", MRRIGHT_INTERNAL_TOKEN=INTERNAL, MRRIGHT_EGRESS_TOKEN=EGRESS,
+                                 MOCK_CONTAINERS=json.dumps(containers))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("缺少别名 server", result.stderr)
+        self.assertNotIn("已启动", result.stdout + result.stderr)
+        # up 本身会建 data/logs 与构建镜像; 这里要证明的是自检不动网络/容器。
+        self.assert_safe_calls()
+        self.assertFalse(self.calls("docker", "stop"))
+        for event in self.calls("docker", "network"):
+            self.assertIn(event["args"][1], ("ls", "inspect"))
+
+    def test_missing_egress_alias_fails(self):
+        containers = dict(stack_containers(egress_aliases=()), abc123=runner_fixture())
+        result = self.run_script("up", MRRIGHT_INTERNAL_TOKEN=INTERNAL, MRRIGHT_EGRESS_TOKEN=EGRESS,
+                                 MOCK_CONTAINERS=json.dumps(containers))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("缺少别名 egress", result.stderr)
+        self.assertNotIn("已启动", result.stdout + result.stderr)
+
+    def test_stopped_control_plane_fails_link_check(self):
+        containers = dict(stack_containers(server_running=False), abc123=runner_fixture())
+        result = self.run_script("up", MRRIGHT_INTERNAL_TOKEN=INTERNAL, MRRIGHT_EGRESS_TOKEN=EGRESS,
+                                 MOCK_CONTAINERS=json.dumps(containers))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("未在运行", result.stderr)
+        self.assertNotIn("已启动", result.stdout + result.stderr)
+
+    def test_link_check_inspect_failure_fails_closed(self):
+        result = self.run_script("up", MRRIGHT_INTERNAL_TOKEN=INTERNAL, MRRIGHT_EGRESS_TOKEN=EGRESS,
+                                 MOCK_FAIL_CONTAINER_INSPECT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("已启动", result.stdout + result.stderr)
+        self.assertNotIn("链路自检通过", result.stdout)
+
+    def test_link_check_is_readonly_and_skipped_by_other_commands(self):
+        for command in ("build", "logs", "down"):
+            with self.subTest(command=command):
+                self.clear_calls()
+                self.assert_readonly((command,))
+                self.assertNotIn("链路自检", self.run_script(command).stdout)
 
 
 if __name__ == "__main__":

@@ -41,11 +41,13 @@ docker exec mrright-pg psql -U mrright -d mrright -c 'SELECT current_database();
 
 | Command | Behavior |
 |---|---|
-| `./dev.sh up` | Checks network properties, initializes missing credentials, builds and starts the core stack |
+| `./dev.sh up` | Checks network properties, initializes missing credentials, builds and starts the core stack, then verifies service network aliases before reporting startup |
 | `./dev.sh up --demo` | Same, with the optional synthetic range |
 | `./dev.sh build` | Builds images without initializing credentials |
 | `./dev.sh logs` | Follows server logs without initializing credentials |
 | `./dev.sh down` | Stops Compose services, including an existing demo, and runners whose inspected identity matches the built-in contract; no explicit removal of containers, networks or volumes |
+
+Correct network properties do not prove the runner path works. `up` also checks that `server`, `egress` and `postgres` are running, attached to the networks declared in Compose, and carry the aliases those declarations imply; a missing alias makes the egress relay fail to resolve the control plane, so every intent fails immediately while the console still looks healthy. The check is read-only and fails closed on inspection errors. Recreate the stack with `./dev.sh up` rather than a hand-written `docker run`, which silently drops Compose network aliases.
 
 `down` is stop-only, not a cleanup command. A name beginning `mrr-` is insufficient: the image, entrypoint, exact runner network, task UUID, UUID-derived name and server relay must all match. Nonmatching custom runners are left running and need separate operator handling; inspection failure is an error, not a successful shutdown. This local stop selection does not redesign the server's disposable-runner cleanup. Docker's existing auto-remove behavior for disposable runners may still remove them when stopped. The command does not permanently delete user backups or data. Logs can contain sensitive observations; redact before sharing.
 

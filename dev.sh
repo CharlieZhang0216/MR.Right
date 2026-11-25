@@ -47,6 +47,149 @@ check_networks() {
   ensure_network mrright-egress-net false "$networks"
 }
 
+# ★ 服务别名自检(只读, 不改网络/容器): 网络属性对了不等于链路通。
+# 实测事故: 手工 docker run 重建控制面时漏了 --alias server, 网络属性全对、
+# 控制面 healthy、控制台可用, 但 egress 解析不到 server → runner claim
+# connection reset → 每个意图 0.2 秒失败、任务瞬间"预算耗尽"。
+# 这类故障单测抓不到(纯拓扑), 必须在 up 之后按真实解析路径核对。
+#
+# 期望别名来自 compose 的单一事实来源, 不在这里硬编码第二份。
+check_service_aliases() {
+  python3 - <<'PY'
+import json
+import subprocess
+import sys
+
+COMPOSE = "deploy/compose/docker-compose.yml"
+# 只核对控制面链路必需的服务; 靶场是 optional profile, 未启动不算故障。
+REQUIRED = {"server", "egress", "postgres"}
+
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_services(text):
+    """从 compose 取 services.<name>.container_name 与 networks 别名。
+
+    优先 PyYAML(可选依赖, 与 evals 一致); 没有则用受限缩进扫描。
+    两条路径都必须 fail-closed: 解析不出来就报错, 不静默跳过自检。
+    """
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        doc = yaml.safe_load(text)
+        if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict):
+            fail(COMPOSE + " 缺少 services 定义; 未修改任何容器。")
+        out = {}
+        for name, spec in doc["services"].items():
+            if not isinstance(spec, dict):
+                continue
+            nets = spec.get("networks") or {}
+            aliases = {}
+            if isinstance(nets, dict):
+                for net, cfg in nets.items():
+                    aliases[net] = list((cfg or {}).get("aliases") or []) if isinstance(cfg, dict) else []
+            elif isinstance(nets, list):
+                for net in nets:
+                    aliases[net] = []
+            else:
+                fail(COMPOSE + " 中 " + name + ".networks 形态无法识别; 未修改任何容器。")
+            out[name] = {"container": spec.get("container_name") or name, "aliases": aliases}
+        return out
+
+    # 无 PyYAML 的受限扫描: 只认本项目 compose 使用的两种 networks 写法。
+    out = {}
+    service = None
+    section = None
+    inner = None
+    network = None
+    for raw in text.splitlines():
+        stripped = raw.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip())
+        line = stripped.strip()
+        if indent == 0:
+            service = network = inner = None
+            section = line[:-1] if line.endswith(":") else None
+            continue
+        if section != "services":
+            continue
+        if indent == 2 and line.endswith(":"):
+            service = line[:-1]
+            out[service] = {"container": service, "aliases": {}}
+            inner = network = None
+            continue
+        if service is None:
+            continue
+        if indent == 4:
+            network = None
+            inner = "networks" if line == "networks:" else None
+            if line.startswith("container_name:"):
+                out[service]["container"] = line.split(":", 1)[1].strip().strip("\"'")
+            continue
+        if inner != "networks":
+            continue
+        if indent == 6 and line.endswith(":"):
+            network = line[:-1]
+            out[service]["aliases"].setdefault(network, [])
+        elif indent == 6 and line.startswith("- "):
+            out[service]["aliases"].setdefault(line[2:].strip(), [])
+            network = None
+        elif indent >= 8 and network and line.startswith("aliases:"):
+            inline = line.split(":", 1)[1].strip().strip("[]")
+            out[service]["aliases"][network].extend(
+                item.strip().strip("\"'") for item in inline.split(",") if item.strip())
+    if not out:
+        fail("无法从 " + COMPOSE + " 解析 services; 未修改任何容器。")
+    return out
+
+
+try:
+    services = parse_services(open(COMPOSE, encoding="utf-8").read())
+except OSError as error:
+    fail("无法读取 " + COMPOSE + ": " + str(error))
+
+problems = []
+for name, spec in services.items():
+    if name not in REQUIRED:
+        continue
+    container = spec["container"]
+    try:
+        out = subprocess.run(["docker", "inspect", "--type", "container", container],
+                             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             encoding="utf-8").stdout
+        info = json.loads(out)[0]
+    except (subprocess.CalledProcessError, OSError, ValueError, IndexError):
+        fail("无法查询容器 " + container + " 的网络别名; 未修改任何容器。")
+    if info.get("State", {}).get("Running") is not True:
+        problems.append(container + " 未在运行")
+        continue
+    networks = info.get("NetworkSettings", {}).get("Networks", {})
+    for net, wanted in spec["aliases"].items():
+        if net not in networks:
+            problems.append(container + " 未接入 " + net)
+            continue
+        actual = set(networks[net].get("Aliases") or [])
+        # compose 列表式 networks 的隐含别名 = 服务名; 显式 aliases 优先。
+        expected = set(wanted) or {name}
+        missing = expected - actual
+        if missing:
+            problems.append(container + " 在 " + net + " 缺少别名 " + ",".join(sorted(missing)))
+
+if problems:
+    for problem in problems:
+        print("链路自检失败: " + problem, file=sys.stderr)
+    print("服务别名缺失会让 egress/runner 解析不到上游(表现为 claim connection reset、"
+          "意图秒失败)。请用 ./dev.sh up 由 compose 重建, 不要手工 docker run。", file=sys.stderr)
+    sys.exit(1)
+print("==> 链路自检通过(服务别名与网络归属符合 compose 定义)")
+PY
+}
 init_credentials() {
   # 环境覆盖(包括空值)优先; 已有文件只读。新文件 O_EXCL、0600。
   # 只捕获 Python 已验证的值，不重开路径，也不向终端输出凭据。
@@ -191,6 +334,10 @@ up() {
     printf '%s\n' '控制面健康检查超时; 容器可能仍在运行，请用 ./dev.sh logs 查看日志。' >&2
     return 1
   fi
+  # 健康检查只证明控制面自己活着, 不证明 runner→egress→server 链路通。
+  # 别名/网络归属缺失时控制台完全正常, 但每个意图都会秒失败, 必须在报告
+  # "已启动"之前核对, 否则用户会以为部署成功。
+  check_service_aliases
   printf '\n%s\n' 'Mr.Right 已启动(全容器化):'
   printf '%s\n' '   控制台   http://localhost:8790' \
     '   控制面   容器 mrright-server (restart + healthcheck + 重启恢复)' \
