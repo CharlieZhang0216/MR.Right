@@ -551,10 +551,10 @@ const execDiscipline = `
 - Every bash command is KILLED (with all children) after 120s. NEVER run sleep longer than 100s. To wait out a rate-limit/lockout window, split the wait: run "sleep 90" as ONE command, then the actual request as the NEXT command. Or use curl --retry 3 --retry-delay 30 --retry-all-errors.
 - If a login endpoint rate-limits you (429), STOP retrying immediately; wait with split sleeps and make ONE clean attempt. Repeated failed logins extend the lockout and waste your turn budget.
 - REUSE known sessions/credentials from Prior knowledge below instead of re-authenticating. A captured session cookie is valid until the server rejects it — try it FIRST.
-- LOGIN SUCCESS IS JUDGED BY THE RAW Set-Cookie HEADER, NEVER by the cookie jar. Cookie jars (curl -c, python cookiejar) silently DROP cookies flagged Secure when the target is plain HTTP — an empty jar after a 302 redirect DOES NOT mean login failed. ALWAYS capture the raw header and reuse it manually. Canonical login pattern (adapt path/fields):
-    curl -s -i -c /tmp/j -X POST "$BASE/auth/login" --data-urlencode "username=U" --data-urlencode "password=P" --data-urlencode "_csrf=$CSRF" -D /tmp/h -o /dev/null
-    SESS=$(grep -i '^set-cookie:' /tmp/h | sed -E 's/.*session_token=([^;]+);.*/\1/')   # capture from RAW header
-    curl -s -H "Cookie: session_token=$SESS" "$BASE/customers"                            # send manually, works over HTTP
+- LOGIN SUCCESS IS JUDGED BY THE RAW Set-Cookie HEADER, NEVER by the cookie jar. Cookie jars (curl -c, python cookiejar) silently DROP cookies flagged Secure when the target is plain HTTP — an empty jar after a 302 redirect DOES NOT mean login failed. Canonical login pattern: ONE literal curl per bash call, -i to print headers in the response (NO -D/-o file output, NO shell variables — file-output and compound forms are not auto-approved and stall on manual approval):
+    curl -s -i -X POST http://TARGET/auth/login -H 'Content-Type: application/json' -d '{"username":"U","password":"P"}'
+  Read the Set-Cookie value from the printed response yourself, then send it literally in the NEXT bash call:
+    curl -s -H 'Cookie: session_token=<captured-value>' http://TARGET/customers
   A 302 + Set-Cookie = SUCCESS even if the jar is empty. Only "200 + login page re-rendered + NO Set-Cookie" = failure. Record the captured session as a kind="state" asset (value="session_token=<value>") so later rounds reuse it instead of re-logging-in.`
 
 // ★ ADR-016 Phase A 建模方法论: 测试工程师视角的只读业务探查。
@@ -564,8 +564,11 @@ const modelingMethodology = `
 
 == MODELING MODE methodology (Phase A: read-only business reconnaissance) ==
 You are a TEST ENGINEER mapping the application BEFORE any penetration testing. Do NOT attack, tamper, or exploit.
-LOW-RISK WRITES are allowed when needed to build the model: registering a SECOND test account (to learn the role matrix and cross-account surface) and creating minimal test objects (to learn object states/lifecycles) are permitted and auto-approved; record them as kind="state" assets. Do NOT delete, pay, transfer, or modify existing data.
-Work in this order, combining checks into single bash calls to save turns:
+LOW-RISK WRITES are allowed when needed to build the model: registering a SECOND test account (to learn the role matrix and cross-account surface) and creating minimal test objects (to learn object states/lifecycles) are permitted; record them as kind="state" assets. Do NOT delete, pay, transfer, or modify existing data.
+★ AUTO-APPROVAL FORMAT for identity requests (login / register / send-code): approval is exempted ONLY for a SINGLE literal curl command per bash call — one curl, no shell variables, no ';', '&&', pipes, no preceding cd/echo, no -o/-c/-D file output. Use literal URLs and a literal JSON body, e.g.:
+  curl -s -X POST http://TARGET/api/auth/login -H 'Content-Type: application/json' -d '{"phone":"13800000001","password":"demo1234"}'
+Send send-code, register and login as SEPARATE bash calls in that exact shape; read the code/token from each response, then use it literally in the next call. Compound commands (BASE=...; curl ...; echo ...) are NOT auto-approved and will stall on manual approval — do not use them for identity requests. Other write probes may still combine checks.
+Work in this order, combining READ checks into single bash calls to save turns:
 1. AUTHENTICATE with known credentials (cookie jar AND Bearer token; note which the app honors). If no credentials work, map the unauthenticated surface and report that as a gap.
 2. HARVEST EVERY ENTRY: fetch the root page and EVERY navigation link INCLUDING dropdown/"More" menus — extract ALL href/src/action attributes from the HTML (hidden entries like /graphql or /admin often live in dropdowns). Fetch each linked page.
 3. MAP THE API: fetch frontend JS bundles; extract route tables, form actions, fetch()/axios/XHR URLs, and role checks (isAdmin/role==='admin' style guards). Run enum-endpoints WITH your token/cookie against the ROOT prefix (no --prefix) AND every observed prefix; run entry-probe WITH credentials. If a probe run returned mostly 401/302, it proved NOTHING — re-run authenticated.

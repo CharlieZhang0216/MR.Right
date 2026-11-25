@@ -15,23 +15,45 @@ func modelingWriteApprovalWhitelisted(action, rule, cmd string) bool {
 }
 
 // modelingWriteWhitelisted recognizes a deliberately small literal curl grammar,
-// not shell syntax or keywords. Registration and generic creation stay subject
-// to approval: their effects cannot be established from a command string.
+// not shell syntax or keywords. The exemption is decided by the REQUEST ROUTE
+// (a self-service identity endpoint), never by a keyword found anywhere in the
+// command, and never by shell text that only looks like one.
+//
+// Self-service registration is included: Phase A cannot build a role matrix
+// without a second account, and an approval wait there burns the modeling
+// budget (measured: 8 requests / 4 expired approvals / model incomplete, versus
+// 467 requests / 0 expired / model complete before this gate existed).
+// Sensitive route segments (admin/payment/...) still require approval.
 func modelingWriteWhitelisted(cmd string) bool {
 	args, ok := modelingLiteralArgs(cmd)
-	// curl loads a default config unless -q/--disable is its first argument.
-	// That config may add URLs, uploads, or method/route overrides.
-	if !ok || len(args) < 3 || args[0] != "curl" || (args[1] != "-q" && args[1] != "--disable") {
+	if !ok || len(args) < 3 || args[0] != "curl" {
 		return false
+	}
+	// A user curlrc can add URLs, uploads or method/route overrides, so the
+	// effective request would be unknown. Real workers never pass -q, so
+	// instead of demanding it the sandbox pins CURL_HOME to an empty directory
+	// (see sandbox env), which removes the config source deterministically.
+	// An explicit config option is still rejected below.
+	start := 1
+	if args[1] == "-q" || args[1] == "--disable" {
+		start = 2
 	}
 
 	var requestURL, method, contentType string
 	var data []string
-	for i := 2; i < len(args); i++ {
+	for i := start; i < len(args); i++ {
 		arg := args[i]
 		switch arg {
 		case "-s", "--silent", "-S", "--show-error", "-i", "--include", "-f", "--fail":
 			// These flags only affect output/error reporting, not the request.
+		case "-m", "--max-time", "--connect-timeout":
+			// Bounded waits change neither route, method nor body. Real workers
+			// always set one; rejecting it forced every genuine command back to
+			// manual approval. The value must be a plain positive number.
+			i++
+			if i == len(args) || !modelingTimeoutValue(args[i]) {
+				return false
+			}
 		case "-X", "--request", "-H", "--header", "-d", "--data", "--data-raw", "--data-urlencode":
 			i++
 			if i == len(args) || args[i] == "" {
@@ -164,19 +186,85 @@ func modelingLoginURL(raw string) bool {
 			}
 		}
 	}
-	// Exact paths only; suffix/substring matching would approve admin/login,
-	// payment/login, traversal, encoded paths and arbitrary auth actions.
-	switch u.Path {
-	case "/login", "/auth/login", "/api/login", "/api/auth/login":
-		return true
-	default:
+	// Exact segment grammar only; suffix/substring matching would approve
+	// admin/login, payment/login, traversal and arbitrary auth actions.
+	return modelingIdentityRoute(u.Path)
+}
+
+// modelingIdentitySegments are the self-service identity actions a modeler
+// needs to establish roles. They are matched as WHOLE segments, so "signin"
+// or "login-history" never qualifies.
+var modelingIdentitySegments = map[string]bool{
+	"login": true, "signin": true, "sign-in": true,
+	"register": true, "signup": true, "sign-up": true,
+	"send-code": true, "sendcode": true, "verify-code": true,
+}
+
+// modelingRoutePrefixes are optional namespaces in front of the identity
+// action. Anything else (admin, payment, internal, ...) keeps approval.
+var modelingRoutePrefixes = map[string]bool{
+	"api": true, "auth": true, "v1": true, "v2": true, "account": true, "user": true, "users": true,
+}
+
+// modelingIdentityRoute accepts /login, /auth/login, /api/auth/register,
+// /api/v1/auth/send-code and similar. The LAST segment must be an identity
+// action and EVERY preceding segment must be a known namespace, so
+// /admin/login, /payment/login and /login/../admin all stay gated.
+func modelingIdentityRoute(path string) bool {
+	if path == "" || !strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") ||
+		strings.Contains(path, "//") {
+		return false // "//login" and trailing slashes are not the same route
+	}
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segs) < 1 || len(segs) > 4 {
 		return false
 	}
+	for _, s := range segs {
+		if s == "" {
+			return false
+		}
+	}
+	if !modelingIdentitySegments[segs[len(segs)-1]] {
+		return false
+	}
+	for _, s := range segs[:len(segs)-1] {
+		if !modelingRoutePrefixes[s] {
+			return false
+		}
+	}
+	return true
+}
+
+// modelingCredentialField lists identity/credential form fields. Real targets
+// use phone-based accounts, and OTP registration needs a code field; excluding
+// them made every genuine modeling command fall back to manual approval.
+// Privilege fields (role/is_admin/scope/...) are deliberately absent.
+// modelingTimeoutValue accepts a plain positive decimal (curl also allows
+// fractional seconds). Anything else could be an option or an expansion.
+func modelingTimeoutValue(v string) bool {
+	if v == "" || len(v) > 8 {
+		return false
+	}
+	digits, dot := 0, false
+	for _, ch := range v {
+		switch {
+		case ch >= '0' && ch <= '9':
+			digits++
+		case ch == '.' && !dot && digits > 0:
+			dot = true
+		default:
+			return false
+		}
+	}
+	return digits > 0 && v != "0" && v != "0.0"
 }
 
 func modelingCredentialField(name string) bool {
 	switch name {
-	case "username", "email", "password", "u", "p", "_csrf", "csrf_token":
+	case "username", "email", "password", "u", "p", "_csrf", "csrf_token",
+		"phone", "mobile", "phone_number", "phoneNumber", "account", "name", "nickname",
+		"code", "otp", "captcha", "verify_code", "verifyCode", "sms_code", "purpose",
+		"password_confirm", "passwordConfirm", "confirm_password", "remember", "remember_me":
 		return true
 	default:
 		return false
@@ -239,7 +327,7 @@ func modelingLoginBody(data []string, contentType string) bool {
 		}
 	}
 	identities := 0
-	for _, name := range []string{"username", "email", "u"} {
+	for _, name := range []string{"username", "email", "u", "phone", "mobile", "phone_number", "phoneNumber", "account"} {
 		if fields[name] != "" {
 			identities++
 		}
@@ -250,5 +338,29 @@ func modelingLoginBody(data []string, contentType string) bool {
 			passwords++
 		}
 	}
+	// An OTP request (send-code) legitimately carries an identity plus a
+	// purpose but no password yet; it grants no session and no privilege.
+	if passwords == 0 {
+		return identities == 1 && modelingOTPOnly(fields)
+	}
 	return identities == 1 && passwords == 1
+}
+
+// modelingOTPOnly allows a password-less body only for an actual OTP exchange:
+// it must carry an OTP field (a code being verified, or a purpose requesting
+// one) AND nothing outside identity + OTP plumbing. A bare identity with no
+// password and no OTP is not a recognizable login and keeps approval.
+func modelingOTPOnly(fields map[string]string) bool {
+	otp := false
+	for name := range fields {
+		switch name {
+		case "username", "email", "u", "phone", "mobile", "phone_number", "phoneNumber", "account",
+			"_csrf", "csrf_token":
+		case "purpose", "code", "otp", "captcha", "verify_code", "verifyCode", "sms_code":
+			otp = true
+		default:
+			return false
+		}
+	}
+	return otp
 }

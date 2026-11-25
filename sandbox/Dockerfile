@@ -29,6 +29,10 @@ COPY sandbox/tools/entry-probe.py /usr/local/bin/entry-probe
 #   纳入同一套 scope ACL 与留痕。配置由 runner 启动时按实际代理地址生成
 #   (/tmp/proxychains.conf, 经 PROXYCHAINS_CONF_FILE 暴露给子进程)。
 RUN chmod +x /usr/local/bin/enum-endpoints /usr/local/bin/entry-probe && head -1 /usr/local/bin/enum-endpoints | grep -q python3 && head -1 /usr/local/bin/entry-probe | grep -q python3
+# ★ 建模豁免前提: 空的 CURL_HOME 目录, 使 curl 读不到任何用户 .curlrc,
+#   命令字面量即真实请求(见 server/sandbox.go 注入 CURL_HOME)。
+#   目录不可写, worker 无法往里塞配置。
+RUN mkdir -p /etc/mrright-no-curlrc && chmod 555 /etc/mrright-no-curlrc
 USER runner
 WORKDIR /home/runner
 EXPOSE 8791

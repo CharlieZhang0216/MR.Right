@@ -72,17 +72,18 @@ func TestUnionStr(t *testing.T) {
 	}
 }
 
-// 建模豁免只允许有限字面量登录; 注册、创建和文件输出保持审批。
+// 建模豁免只允许字面量自助身份请求(登录/注册/OTP); 业务写、文件输出保持审批。
+// 自助注册放行是实测驱动: 不放行时 Phase A 被审批等待烧光(8 请求/4 expired)。
 func TestModelingWriteWhitelist(t *testing.T) {
 	if !modelingWriteWhitelisted(`curl -q -X POST http://t/auth/login -d 'u=a&p=b'`) {
 		t.Error("literal login should qualify for the narrow exception")
 	}
+	if !modelingWriteWhitelisted(`curl -X POST http://t/auth/login -d 'u=a&p=b'`) {
+		t.Error("login without -q should qualify (sandbox pins CURL_HOME)")
+	}
 	deny := []string{
-		`curl -q -X POST http://t/auth/register -d '{"username":"test2"}'`,
 		`curl -q -X POST http://t/api/orders -d '{"item":"x"}'`,
-		`curl -q -X POST http://t/signup -d 'u=a&p=b'`,
 		`curl -q -c jar -X POST http://t/auth/login -d 'u=a&p=b'`,
-		`curl -X POST http://t/auth/login -d 'u=a&p=b'`,
 		`curl -X DELETE http://t/api/orders/1`,
 		`curl -X POST http://t/api/register -d '{}' && curl -X POST http://t/api/transfer -d '{}'`,
 		`curl -X POST http://t/orders/1/refund`,

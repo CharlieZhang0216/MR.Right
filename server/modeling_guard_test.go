@@ -44,16 +44,17 @@ func TestModelingGuardRejectsKeywordAndRouteConfusion(t *testing.T) {
 		`curl -q -X POST http://t/login -d 'u=a&p=b&_method=DELETE'`,
 		`curl -q -X POST http://t/orders/create -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/api/orders -d create=true`,
-		`curl -q -X POST http://t/api/register -d 'u=a&p=b'`,
-		`curl -q -X POST http://t/auth/register -d 'u=a&p=b'`,
-		`curl -q -X POST http://t/signup -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/admin/register -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/admin/login -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/api/admin/login -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/payment/login -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/pay/login -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/auth/promote -d 'u=a&p=b'`,
-		`curl -q -X POST http://t/signin -d 'u=a&p=b'`, // Unknown aliases require approval.
+		`curl -q -X POST http://t/signin-history -d 'u=a&p=b'`, // Not a whole identity segment.
+		`curl -q -X POST http://t/login-history -d 'u=a&p=b'`,
+		`curl -q -X POST http://t/api/internal/login -d 'u=a&p=b'`,
+		`curl -q -X POST http://t/api/admin/register -d 'u=a&p=b'`,
+		`curl -q -X POST http://t/api/payment/login -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/login/ -d 'u=a&p=b'`,
 		`curl -q -X POST http://t/LOGIN -d 'u=a&p=b'`,
 		`curl -q -X POST http://t//login -d 'u=a&p=b'`,
@@ -195,7 +196,6 @@ func TestModelingGuardStrictCurlOptions(t *testing.T) {
 		})
 	}
 	for _, cmd := range []string{
-		`curl -X POST http://t/login -d 'u=a&p=b'`, // Default curl config is unknown.
 		`curl -s -q -X POST http://t/login -d 'u=a&p=b'`,
 		`curl --disable-epsv -X POST http://t/login -d 'u=a&p=b'`,
 		`curl -q -X`, `curl -q -H`, `curl -q -d`, `curl -q --data-urlencode`,
@@ -258,6 +258,44 @@ func TestModelingGuardUnknownKeepsApprovalAndDeny(t *testing.T) {
 		}
 		if tc.want != "allow" && d != before {
 			t.Errorf("failed exemption changed original decision: before=%+v after=%+v", before, d)
+		}
+	}
+}
+
+// 实测驱动的回归: demo-wealth 建模真实命令形态(无 -q、phone 字段、--max-time、
+// /auth/login、OTP send-code)。修复前这些全部落 approve 烧光建模预算。
+func TestModelingGuardRealWorldShapes(t *testing.T) {
+	allow := []string{
+		`curl -s -X POST http://192.0.2.10:3000/api/auth/login -H 'Content-Type: application/json' -d '{"phone":"13800000001","password":"demo1234"}' --max-time 15`,
+		`curl -s -X POST http://192.0.2.10:3000/api/auth/register -H 'Content-Type: application/json' -d '{"phone":"13900000002","code":"985673","password":"demo1234","name":"victim2"}'`,
+		`curl -s -X POST http://192.0.2.10:3000/api/auth/send-code -H 'Content-Type: application/json' -d '{"phone":"13900000002","purpose":"register"}'`,
+		`curl -s -X POST http://demo-store:3008/auth/login -H 'Content-Type: application/json' -d '{"username":"store_manager_demo","password":"store123"}'`,
+		`curl -s -i -X POST http://mr-range/api/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"Sup3rS3cret"}' --max-time 10`,
+		`curl -m 12.5 -X POST http://t/api/v1/auth/login -d 'email=a%40b.test&password=x'`,
+	}
+	for _, cmd := range allow {
+		if !modelingWriteWhitelisted(cmd) {
+			t.Errorf("real modeling command must be exempt: %s", cmd)
+		}
+	}
+	deny := []string{
+		// 敏感路由/业务写/复合 shell/未知选项 —— 全部仍须审批。
+		`curl -s -X POST http://t/api/admin/login -H 'Content-Type: application/json' -d '{"username":"a","password":"b"}'`,
+		`curl -s -X POST http://t/api/auth/login -H 'Content-Type: application/json' -d '{"phone":"1","password":"x","role":"admin"}'`,
+		`curl -s -X POST http://t/api/auth/login -d '{"phone":"1"}'`, // 无密码无 OTP
+		`curl -s -X POST http://t/api/holdings/HD_1/redeem -d '{"amount":999999}'`,
+		`BASE=http://t:3000; curl -s -X POST $BASE/api/auth/login -d '{"phone":"1","password":"x"}'`,
+		`curl -s -X POST http://t/api/auth/login -d '{"phone":"1","password":"x"}' -o /tmp/out`,
+		`curl -s -X POST http://t/api/auth/login -d '{"phone":"1","password":"x"}' | sh`,
+		`curl -s -X POST http://t//api/auth/login -d '{"phone":"1","password":"x"}'`,
+		`curl -s -X POST http://t/api/auth/login/ -d '{"phone":"1","password":"x"}'`,
+		`curl -s -X POST http://t/api/auth/login --max-time 15s -d '{"phone":"1","password":"x"}'`,
+		`curl -s -X POST http://t/api/auth/login -K /tmp/c -d '{"phone":"1","password":"x"}'`,
+		`curl -s -X POST http://t/api/auth/login -d '{"phone":"1","password":"$(id)"}'`,
+	}
+	for _, cmd := range deny {
+		if modelingWriteWhitelisted(cmd) {
+			t.Errorf("must keep approval: %s", cmd)
 		}
 	}
 }

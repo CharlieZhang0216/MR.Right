@@ -106,6 +106,11 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		"-e", "MRRIGHT_PROXY_PASS="+s.cfg.InternalToken,
 		"-e", "NO_PROXY=localhost,127.0.0.1,egress",
 		"-e", "no_proxy=localhost,127.0.0.1,egress",
+		// ★ 建模豁免的安全前提: curl 默认会读 ~/.curlrc, 其中的 url/--next/
+		// 上传等指令会让"命令字面量"与真实请求不一致。把 CURL_HOME 钉到空目录
+		// (镜像内已建 /etc/mrright-no-curlrc), 确定性消除该配置来源, 从而
+		// 无需强制 worker 写 -q 也能按字面量判定豁免。显式 -K/--config 仍拒绝。
+		"-e", "CURL_HOME=/etc/mrright-no-curlrc",
 		runnerImage,
 	}
 
