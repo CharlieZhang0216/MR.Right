@@ -130,13 +130,26 @@ func markBudgetDeferredCells(p *testPlan, b budget, workers int) {
 		return
 	}
 	core := map[string]bool{"authz": true, "tamper": true, "logic": true}
+	// 已有真实证据的格不占额度也永不延后(它已经测过了)。
 	used := 0
+	for _, c := range p.Cells {
+		if c.Status == "tested" {
+			used++
+		}
+	}
 	// 先给核心维度占额度, 再给扩展维度。
 	for _, pass := range []bool{true, false} {
 		for i := range p.Cells {
 			c := &p.Cells[i]
-			if c.Status == "gap" || core[c.Dim] != pass {
+			if c.Status == "tested" || core[c.Dim] != pass {
 				continue
+			}
+			// 已是 budget-deferred 的格保持标注, 不重复占额度。
+			if strings.HasPrefix(c.Reason, "budget-deferred:") {
+				continue
+			}
+			if c.Status == "gap" {
+				continue // missing-role 缺口独立存在, 不改写其原因
 			}
 			if used < capacity {
 				used++
@@ -480,7 +493,12 @@ func refreshPlanCells(p *testPlan, m *appModel, requests []coverageRequest) bool
 		if c.Status == "gap" && !strings.HasPrefix(c.Reason, "budget-deferred:") {
 			continue
 		}
+		// 无证据时必须保留 budget-deferred 标注, 否则重算会把「预算没排到」
+		// 擦成普通 pending, 缺口重新变成假全面。有证据才翻 tested。
 		status, reason := "pending", ""
+		if strings.HasPrefix(c.Reason, "budget-deferred:") {
+			status, reason = c.Status, c.Reason
+		}
 		for _, mod := range m.Modules {
 			if !strings.EqualFold(c.Module, mod.Name) || !moduleHasReachableRole(m, mod) {
 				continue
@@ -552,6 +570,13 @@ func recompileTestPlan(m *appModel, b budget, old *testPlan, requests []coverage
 	}
 	// 只继承预算，不继承格状态或旧理由；真实证据可重建tested，凭据缺口仍gap。
 	refreshPlanCells(fresh, m, requests)
+	// ★ 预算延后标注必须在「预算最终确定 + 证据重算」之后:
+	// 继承旧预算会抬高 DerivedRounds, 且已 tested 的格不该再被延后。
+	workers := b.Workers
+	if workers < 1 {
+		workers = 1
+	}
+	markBudgetDeferredCells(fresh, b, workers)
 	return fresh
 }
 

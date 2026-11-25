@@ -99,6 +99,48 @@ func TestBudgetDeferredIsExplicit(t *testing.T) {
 	}
 }
 
+// 重算无证据时不得把 budget-deferred 擦成普通 pending —— 那会让
+// 「预算根本没排到」重新伪装成「测了没结论」。
+func TestBudgetDeferredSurvivesEvidenceFreeRefresh(t *testing.T) {
+	m := &appModel{
+		Modules: []modelModule{{Name: "orders", BasePath: "/orders",
+			Endpoints: []string{"POST /orders"}, Roles: []string{"user"}}},
+		Roles: []modelRole{{Name: "user", Access: "reachable", Credentials: "u:p"}},
+	}
+	p := &testPlan{Cells: []planCell{{Module: "orders", Dim: "injection", Status: "gap",
+		Reason: "budget-deferred: round budget exhausted by higher-priority dimensions"}}}
+	refreshPlanCells(p, m, nil)
+	if p.Cells[0].Status != "gap" || !strings.HasPrefix(p.Cells[0].Reason, "budget-deferred:") {
+		t.Errorf("evidence-free refresh erased the deferral: %+v", p.Cells[0])
+	}
+}
+
+// 继承旧预算抬高 DerivedRounds 后, 延后标注必须按最终预算重算,
+// 且已 tested 的格永不被延后。
+func TestRecompileDefersAgainstFinalBudget(t *testing.T) {
+	m := &appModel{Roles: []modelRole{{Name: "user", Access: "reachable", Credentials: "u:p"}}}
+	for _, n := range []string{"orders", "payments", "holdings", "transfers", "profile", "uploads", "admin"} {
+		m.Modules = append(m.Modules, modelModule{Name: n, BasePath: "/" + n,
+			Endpoints: []string{"POST /" + n}, Roles: []string{"user"}})
+	}
+	old := compileTestPlan(m, budget{MaxRounds: 4, Workers: 2})
+	old.DerivedRounds = 10
+	fresh := recompileTestPlan(m, budget{MaxRounds: 4, Workers: 2}, old, nil)
+	if fresh.DerivedRounds != 10 {
+		t.Fatalf("inherited budget lost: %d", fresh.DerivedRounds)
+	}
+	deferred := 0
+	for _, c := range fresh.Cells {
+		if strings.HasPrefix(c.Reason, "budget-deferred:") {
+			deferred++
+		}
+	}
+	// 7 模块 × 6 维 = 42 格, 最终预算 10 轮 × 2 workers = 20 容量 → 必须有延后。
+	if deferred == 0 {
+		t.Fatalf("recompile must defer cells against the FINAL budget: %+v", fresh)
+	}
+}
+
 // budget-deferred 只是排期问题: 真有对照证据时必须翻绿, 不能永久锁死。
 // 而 missing-role gap 永远不靠触达清掉。
 func TestBudgetDeferredClearsOnEvidenceButRoleGapDoesNot(t *testing.T) {
