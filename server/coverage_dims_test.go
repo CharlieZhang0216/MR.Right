@@ -1,6 +1,9 @@
 package server
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -167,5 +170,108 @@ func TestBudgetDeferredClearsOnEvidenceButRoleGapDoesNot(t *testing.T) {
 	refreshPlanCells(roleGap, m, reqs)
 	if roleGap.Cells[0].Status != "gap" {
 		t.Error("missing-role gap must never be cleared by traffic")
+	}
+}
+// ── 真实语料离线核对(opt-in, 通用工具, 非单靶机断言) ────────────────────
+//
+// 为什么需要: 合成夹具只能证明"逻辑分支存在", 证不了"真实规模下标注真的生效"。
+// 实测过一次假绿: 单测全过, 但线上 78 格 0 条 budget-deferred —— 因为标注只在
+// compileTestPlan 里做, 而每轮 planner 走 recompileTestPlan 会把它擦掉。
+// 这个入口用导出的真实 app_model / budget / traffic 重跑同一条重编译路径,
+// 核对「延后标注在最终预算下确实存在, 且与格子总数自洽」。
+//
+// 用法(数据来自任意任务, 不绑定某个靶机):
+//
+//	MRR_PLAN_RECHECK_DIR=/path/to/dir go test ./server -run TestRealCorpusPlanRecheck
+//
+// 目录需含: appmodel.json({"model":…}) / budget.json / requests.json(row_to_json 数组) /
+// 可选 oldplan.json(继承预算用)。未设置则 Skip, 不影响常规门禁。
+func TestRealCorpusPlanRecheck(t *testing.T) {
+	dir := os.Getenv("MRR_PLAN_RECHECK_DIR")
+	if dir == "" {
+		t.Skip("optional real-corpus recheck: MRR_PLAN_RECHECK_DIR not set")
+	}
+	readJSON := func(name string, v any) bool {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return false
+		}
+		if err := json.Unmarshal(b, v); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return true
+	}
+	var wrap struct {
+		Model appModel `json:"model"`
+	}
+	if !readJSON("appmodel.json", &wrap) {
+		t.Fatal("appmodel.json required")
+	}
+	m := &wrap.Model
+	var b budget
+	if !readJSON("budget.json", &b) {
+		t.Fatal("budget.json required")
+	}
+	var rows []struct {
+		Method      string `json:"method"`
+		URL         string `json:"url"`
+		StatusCode  int    `json:"status_code"`
+		Denied      bool   `json:"denied"`
+		ReqBody     string `json:"req_body"`
+		RespBody    string `json:"resp_body"`
+		Objective   string `json:"objective"`
+		AuthContext string `json:"auth_context"`
+	}
+	readJSON("requests.json", &rows)
+	reqs := make([]coverageRequest, 0, len(rows))
+	for _, r := range rows {
+		reqs = append(reqs, coverageRequest{Method: r.Method, URL: r.URL, Status: r.StatusCode,
+			Denied: r.Denied, ReqBody: r.ReqBody, RespBody: r.RespBody,
+			Objective: r.Objective, AuthContext: r.AuthContext})
+	}
+	var old *testPlan
+	var oldPlan testPlan
+	if readJSON("oldplan.json", &oldPlan) {
+		old = &oldPlan
+	}
+
+	fresh := recompileTestPlan(m, b, old, reqs)
+	if fresh == nil {
+		t.Fatal("recompile returned nil for a non-empty model")
+	}
+	workers := b.Workers
+	if workers < 1 {
+		workers = 1
+	}
+	capacity := fresh.DerivedRounds * workers
+	var pending, tested, roleGap, deferred int
+	for _, c := range fresh.Cells {
+		switch {
+		case c.Status == "tested":
+			tested++
+		case strings.HasPrefix(c.Reason, "budget-deferred:"):
+			deferred++
+		case c.Status == "gap":
+			roleGap++
+		default:
+			pending++
+		}
+	}
+	t.Logf("cells=%d derived=%d workers=%d capacity=%d | tested=%d pending=%d deferred=%d role-gap=%d",
+		len(fresh.Cells), fresh.DerivedRounds, workers, capacity, tested, pending, deferred, roleGap)
+
+	// 自洽性(与靶机无关): 排期内的格数不得超过容量。
+	if schedulable := tested + pending; schedulable > capacity {
+		t.Errorf("schedulable cells %d exceed capacity %d — deferral did not take effect", schedulable, capacity)
+	}
+	// 真实规模下若格数超容量, 必须出现显式延后标注, 而不是留一堆假 pending。
+	if len(fresh.Cells)-roleGap > capacity && deferred == 0 {
+		t.Errorf("%d testable cells vs capacity %d but zero budget-deferred marks", len(fresh.Cells)-roleGap, capacity)
+	}
+	// missing-role 缺口不得被延后标注覆盖掉原因。
+	for _, c := range fresh.Cells {
+		if c.Reason == "no reachable role credentials for this module" && c.Status != "gap" {
+			t.Errorf("missing-role cell %s/%s lost gap status", c.Module, c.Dim)
+		}
 	}
 }
