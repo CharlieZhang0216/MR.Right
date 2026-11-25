@@ -137,11 +137,13 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	var title, goal, status, result, authorization string
 	var scopeB, budget []byte
 	var created, updated time.Time
-	var acked *time.Time
+	var acked, preauthAt *time.Time
+	var preauth bool
 	err := s.pool.QueryRow(r.Context(),
 		`SELECT title, goal, scope, status, budget, result, created_at, updated_at,
-		        acknowledged_at, authz_note FROM tasks WHERE id=$1`, id).
-		Scan(&title, &goal, &scopeB, &status, &budget, &result, &created, &updated, &acked, &authorization)
+		        acknowledged_at, authz_note, preauth_writes, preauth_writes_at FROM tasks WHERE id=$1`, id).
+		Scan(&title, &goal, &scopeB, &status, &budget, &result, &created, &updated, &acked, &authorization,
+			&preauth, &preauthAt)
 	if err != nil {
 		writeErr(w, 404, "not found")
 		return
@@ -170,6 +172,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		"id": id, "title": title, "goal": goal, "scope": jsonRaw(scopeB), "status": status,
 		"budget": jsonRaw(budget), "result": result, "created_at": created, "updated_at": updated,
 		"acknowledged_at": acked, "authorization": authorization, "llm_usage": usage,
+		// 预授权是高权限开关, 任务详情必须可见 —— 否则无人值守跑完后
+		// 用户无法从控制台确认写操作当时是否免逐条审批。
+		"preauth_writes": preauth, "preauth_writes_at": preauthAt,
 	})
 }
 

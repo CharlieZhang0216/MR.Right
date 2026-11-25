@@ -35,8 +35,24 @@ missing = sorted(k for k in keys if k not in en_keys)
 #   1. NAV / TASK_TABS:  label:'仪表盘'
 #   2. VIEW_TITLES:      dashboard:'仪表盘'
 #   3. stLabel / about:  ['待启动','Created']  (zh,en 成对数组)
+#   4. 语义映射表:       CELL_KIND / DIM_LABEL / SYS_MSG / SYS_MSG_PREFIX
+#      这些表的值在运行时经 t(meta.label) / t(SYS_MSG[s]) 间接引用。
+#      不识别它们会把线上真在用的译文误报成「可清理」, 照着删就砸翻译。
 CJK = re.compile(r"[一-鿿]")
 dynamic = set()
+# 映射表内的中文字面量(键或值)一律视为已引用
+for tbl in ("CELL_KIND", "DIM_LABEL", "SYS_MSG", "SYS_MSG_ENUM", "SYS_MSG_PREFIX"):
+    m = re.search(r"^const " + tbl + r"\s*=\s*[\{\[]", html, re.M)
+    if not m:
+        continue
+    # 从表首扫到该字面量的收尾行(顶层 }; 或 ];)
+    tail = html[m.start():]
+    end = re.search(r"^[\}\]];", tail, re.M)
+    body = tail[: end.end()] if end else tail
+    for lit in re.finditer(r"'((?:[^'\\]|\\.)*)'", body):
+        s = lit.group(1).replace("\\'", "'")
+        if CJK.search(s):
+            dynamic.add(s)
 for pat in (
     r"label:\s*'([^']+)'",
     r"group:\s*'([^']+)'",

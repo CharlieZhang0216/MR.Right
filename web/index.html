@@ -729,6 +729,109 @@ function toast(msg, type='info', ms=3000){
 const SEV_LABEL = {critical:'Critical', high:'High', medium:'Medium', low:'Low', info:'Info'};
 const SEV_CLASS = {critical:'b-critical', high:'b-high', medium:'b-medium', low:'b-low', info:'b-info'};
 const SEV_COLOR = {critical:'var(--crit)', high:'var(--high)', medium:'var(--med)', low:'var(--low)', info:'var(--info)'};
+
+/* ---- 测试矩阵语义(与 server/testplan.go 对齐, 唯一事实来源是 cell.status + reason 前缀) ----
+   后端把缺口分成两类且互不覆盖: budget-deferred = 预算没排到(加轮次即可测),
+   no reachable role = 没有凭据(补凭据才可测, 永不靠触达清掉)。
+   前端必须分开呈现并给出各自的下一步, 否则诚实标注在 UI 上等于没做。
+   分类只认 reason 前缀, 不认模块名/维度数量 —— 后端扩维或换靶机自动跟随。 */
+const CELL_KIND = {
+  tested:   {label:'已测',     cls:'b-ok',    hint:'已有确定性对照证据'},
+  pending:  {label:'待测',     cls:'b-plain', hint:'已排入本轮预算，尚未产出结论'},
+  deferred: {label:'预算延后', cls:'b-warn',  hint:'本轮轮次预算被更高优先级维度占满，未排入执行'},
+  norole:   {label:'缺凭据',   cls:'b-err',   hint:'该模块没有可用角色凭据，补齐凭据后才可测'},
+  gap:      {label:'缺口',     cls:'b-warn',  hint:'存在未覆盖原因，详见说明'},
+};
+// 维度中文标签; 未收录的维度原样显示(后端扩维时不吞信息)
+const DIM_LABEL = {
+  authz:'越权访问', tamper:'数据篡改', logic:'业务逻辑',
+  injection:'注入解析', file:'文件与路径', disclosure:'信息泄露',
+};
+function dimLabel(d){
+  const k = String(d==null?'':d);
+  if(!k) return '—';
+  return DIM_LABEL[k] ? t(DIM_LABEL[k]) : k;
+}
+// cellKind: 把后端 status+reason 归一为前端语义态。
+// 非 gap 状态即便带 deferred 原因也算已测/待测 —— 证据优先于排期标注。
+function cellKind(c){
+  if(!c) return 'pending';
+  const st = String(c.status||'pending');
+  if(st === 'tested') return 'tested';
+  if(st !== 'gap') return 'pending';
+  const r = String(c.reason||'');
+  if(r.startsWith('budget-deferred:')) return 'deferred';
+  if(r.startsWith('no reachable role')) return 'norole';
+  return 'gap';
+}
+// matrixSummary: 矩阵聚合。testable 排除无凭据格 —— 那些格补凭据前永远测不了,
+// 计进分母会让进度永远到不了头, 用户误判平台没干活。
+function matrixSummary(cells){
+  const list = cells||[];
+  const s = {total:list.length, tested:0, pending:0, deferred:0, norole:0, gap:0, byDim:{}};
+  list.forEach(c=>{
+    const k = cellKind(c);
+    s[k] = (s[k]||0)+1;
+    const d = String((c&&c.dim)||'');
+    const b = s.byDim[d] || (s.byDim[d] = {total:0, tested:0, pending:0, deferred:0, norole:0, gap:0});
+    b.total++; b[k] = (b[k]||0)+1;
+  });
+  s.testable = s.total - s.norole;
+  return s;
+}
+
+/* ---- 活动流系统消息 i18n ----
+   后端 logActivity 的 msg 是英文常量(部分带动态诊断尾巴)。
+   中文界面直出会漏英文; 但未知消息必须原样保留, 不能吞掉诊断信息。 */
+const SYS_MSG = {
+  'task created':'任务已创建',
+  'external-target authorization asserted':'已声明外部目标授权',
+  'intent claimed by runner':'执行器已领取意图',
+  'intent created':'意图已派发',
+  'write auto-approved (task preauthorization)':'写操作按任务预授权自动放行',
+  'identity write auto-approved (low-risk literal request)':'身份请求低风险自动放行（登录/注册）',
+  'approval auto-approved by task preauthorization':'审批按任务预授权自动放行',
+  'approval expired':'审批超时未处理',
+  'task stopped by user':'任务已被用户停止',
+  'phase A modeling finished':'Phase A 业务建模结束',
+  'round budget derived from application model':'已按应用模型派生轮次预算',
+  'modeling intent created':'建模意图已派发',
+  'modeling budget cap reached':'建模轮次已达上限',
+  'sandbox started':'沙箱已启动',
+  'sandbox finished':'沙箱已结束',
+  'sandbox exited with error':'沙箱异常退出',
+  'finding NOT corroborated by traffic log':'发现未被流量留痕佐证',
+  'model hot-updated from pentest traffic (incremental replanning)':'已按渗透流量热更新模型（增量重规划）',
+  'model modules backfilled from frontend references (deterministic discovery, LLM-independent)':'已按前端引用确定性补全模块（不依赖 LLM）',
+  'roles promoted from explicitly role-bound credential evidence':'已按显式角色绑定的凭据证据提升角色',
+  'task marked stopped by restart recovery (start to resume)':'重启恢复已置为停止（可重新启动续跑）',
+};
+// 有限枚举的动态消息(后端字符串拼接, 但取值集合封闭): 整条精确映射
+const SYS_MSG_ENUM = {
+  'approval auto-approved by memory':'审批按记忆自动放行',
+  'approval auto-denied by memory':'审批按记忆自动拒绝',
+  'task done':'任务已完成', 'task stopped':'任务已停止', 'task failed':'任务失败',
+  'task running':'任务运行中', 'task created':'任务已创建',
+};
+// 开放尾巴的消息(错误诊断等): 前缀翻译 + 原始诊断信息保留
+const SYS_MSG_PREFIX = [
+  ['modeling llm error:', '建模 LLM 调用失败：'],
+  ['modeling sandbox round failed:', '建模沙箱轮次失败：'],
+  ['sandbox round failed:', '沙箱轮次失败：'],
+];
+function sysMsg(m){
+  const s = String(m==null?'':m);
+  if(!s) return '';
+  if(SYS_MSG[s]) return t(SYS_MSG[s]);
+  if(SYS_MSG_ENUM[s]) return t(SYS_MSG_ENUM[s]);
+  for(const [p, zh] of SYS_MSG_PREFIX){
+    // 尾巴自带前导空格, 译文前缀自带分隔符(中文全角冒号/英文": ") ——
+    // 剥掉尾巴前导空白, 避免 EN 模式出现双空格
+    if(s.startsWith(p)) return t(zh) + s.slice(p.length).replace(/^\s+/, '');
+  }
+  return s; // 未知消息原样保留, 不吞诊断信息
+}
+
 function stLabel(s){
   const m = {created:['待启动','Created'], running:['运行中','Running'], done:['已完成','Done'],
              stopped:['已停止','Stopped'], failed:['失败','Failed']}[s]||[s,s];
@@ -1528,6 +1631,11 @@ function paneOverview(tk){
           <span class="bdg b-plain">${t('扩展轮')} ${budget.extend_rounds||0}</span>
           <span class="bdg b-plain">${t('并发 worker')} ${budget.workers||'—'}</span>
           <span class="bdg b-plain">${t('单 worker 轮数')} ${budget.max_turns||'—'}</span>
+          ${tk.preauth_writes===true
+            ?`<span class="bdg b-pur" title="${esc(t('创建任务时显式开启：授权范围内写操作免逐条审批（deny 与越界出网不受影响）'))}${tk.preauth_writes_at?' · '+esc(fmtTime(tk.preauth_writes_at)):''}">${ic('zap','ic ic-sm')}${t('无人值守写放行')}</span>`
+            :tk.preauth_writes===false
+              ?`<span class="bdg b-plain" title="${esc(t('写操作命中审批规则时挂起等待人工决策'))}">${t('写操作逐条审批')}</span>`
+              :''}
         </div>
         <div class="sec-t mt-4">${t('Token 消耗')}</div>
         ${tokenBreakdown(tk)}
@@ -1552,6 +1660,7 @@ function paneOverview(tk){
   </div>`;
 }
 // ★ ADR-016 应用模型 + 编译测试计划(scope 双层语义: 授权边界不可扩, 测试计划可见可审)
+const MTX_FILTER = {kind:'', dim:''};
 function paneModel(tk){
   const md=CUR.cache.tmodel||{}, pl=CUR.cache.tplan||{};
   if(!md.has_model && !pl.has_plan){
@@ -1563,8 +1672,7 @@ function paneModel(tk){
   const mc=pl.module_coverage||{};
   const touched=new Set(mc.touched||[]), gapSet=new Set(mc.gap||[]);
   const cells=(pl.plan&&pl.plan.cells)||[];
-  const testedN=cells.filter(c=>c.status==='tested').length;
-  const gapN=cells.filter(c=>c.status==='gap').length;
+  const ms=matrixSummary(cells);
   const derived=(pl.plan&&pl.plan.derived_rounds)||0;
   const modBadge=(name)=>{
     if(gapSet.has(name)) return `<span class="bdg b-warn">${t('缺凭据')}</span>`;
@@ -1606,15 +1714,53 @@ function paneModel(tk){
       <div class="alert al-warn">${ic('alert')}<div>${gaps.map(g=>`<div>${esc(g)}</div>`).join('')}</div></div>`:''}
     ${pl.has_plan?`<div class="sec-t mt-4">${t('编译测试计划（Phase B）')}</div>
       <div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
-        <span class="bdg b-plain">${t('矩阵进度')} ${testedN}/${cells.length}</span>
+        <span class="bdg b-plain" title="${esc(t('分母已排除缺凭据格：那些格补齐凭据前无法测试'))}">${t('矩阵进度')} ${ms.tested}/${ms.testable}</span>
         <span class="bdg b-plain">${t('派生轮数')} ${derived}</span>
-        ${gapN?`<span class="bdg b-warn">${t('缺口格')} ${gapN}</span>`:''}
+        ${ms.deferred?`<span class="bdg b-warn" title="${esc(t(CELL_KIND.deferred.hint))}">${t('预算延后')} ${ms.deferred}</span>`:''}
+        ${ms.norole?`<span class="bdg b-err" title="${esc(t(CELL_KIND.norole.hint))}">${t('缺凭据')} ${ms.norole}</span>`:''}
+        ${ms.gap?`<span class="bdg b-warn">${t('缺口格')} ${ms.gap}</span>`:''}
       </div>
-      ${cells.length?`<table class="tb"><thead><tr><th>${t('模块')}</th><th>${t('维度')}</th><th>${t('状态')}</th></tr></thead><tbody>
-        ${cells.map(c=>`<tr><td>${esc(c.module)}</td><td class="mono">${esc(c.dim)}</td>
-          <td>${c.status==='tested'?`<span class="bdg b-ok">${t('已测')}</span>`:c.status==='gap'?`<span class="bdg b-warn" title="${esc(c.reason||'')}">${t('缺口')}</span>`:`<span class="bdg b-plain">${t('待测')}</span>`}</td></tr>`).join('')}
-      </tbody></table>`:''}`:''}
+      ${ms.deferred?`<div class="alert al-warn">${ic('alert')}<div>
+        <b>${t('{n} 个格因预算未排入本轮',{n:ms.deferred})}</b> —— ${t('这不是「测了没结论」，而是根本没轮到。提高规划轮数或追加扩展轮即可覆盖。')}</div></div>`:''}
+      ${ms.norole?`<div class="alert al-err">${ic('key')}<div>
+        <b>${t('{n} 个格缺角色凭据',{n:ms.norole})}</b> —— ${t('这些模块没有可用角色，加预算也测不了；请在任务凭据中补齐对应角色后重跑。')}</div></div>`:''}
+      ${cells.length?`
+      <div class="row wrap mb-3" style="gap:var(--sp-2)">
+        ${Object.keys(ms.byDim).sort().map(d=>{
+          const b=ms.byDim[d];
+          return `<button class="chip ${MTX_FILTER.dim===d?'on':''}" onclick="MTX_FILTER.dim=MTX_FILTER.dim==='${esc(d)}'?'':'${esc(d)}';renderTaskPane()">
+            ${esc(dimLabel(d))} <span class="dim">${b.tested}/${b.total}</span></button>`;}).join('')}
+      </div>
+      <div class="btn-group mb-3">
+        ${[['',t('全部')],['tested',t('已测')],['pending',t('待测')],['deferred',t('预算延后')],['norole',t('缺凭据')]]
+          .filter(([k])=>!k||ms[k]>0)
+          .map(([k,label])=>`<button class="btn btn-sm ${MTX_FILTER.kind===k?'on':''}"
+            onclick="MTX_FILTER.kind='${k}';renderTaskPane()">${label}${k?` ${ms[k]}`:''}</button>`).join('')}
+      </div>
+      <div id="mtx-rows">${renderMatrixRows(cells)}</div>`:''}`:''}
   </div>`;
+}
+// 矩阵明细: 按维度+状态筛选后渲染。纯函数(返回 HTML), 便于契约测试与复用。
+function renderMatrixRows(cells){
+  const list=(cells||[]).filter(c=>{
+    if(MTX_FILTER.kind && cellKind(c)!==MTX_FILTER.kind) return false;
+    if(MTX_FILTER.dim && String(c.dim||'')!==MTX_FILTER.dim) return false;
+    return true;
+  });
+  if(!list.length) return emptyState('box', t('没有匹配的矩阵格'), t('调整维度或状态筛选条件后重试。'));
+  return `<div class="tw" style="max-height:min(56vh,620px);overflow-y:auto"><table class="tb">
+    <thead><tr><th>${t('模块')}</th><th style="width:130px">${t('维度')}</th>
+      <th style="width:100px">${t('状态')}</th><th>${t('说明')}</th></tr></thead>
+    <tbody>${list.map(c=>{
+      const k=cellKind(c), meta=CELL_KIND[k]||CELL_KIND.gap;
+      // 已知态给可操作提示; 未知原因原样显示, 不吞后端诊断信息
+      const known = k==='deferred'||k==='norole'||k==='tested'||k==='pending';
+      const note = known ? t(meta.hint) : String(c.reason||'');
+      return `<tr><td>${esc(c.module)}</td>
+        <td title="${esc(c.dim)}">${esc(dimLabel(c.dim))}</td>
+        <td><span class="bdg ${meta.cls}">${t(meta.label)}</span></td>
+        <td class="dim" style="font-size:12px">${esc(note)}</td></tr>`;}).join('')}
+    </tbody></table></div>`;
 }
 function fmtTokens(n){
   n=n||0;
@@ -1758,7 +1904,7 @@ function renderEvent(d){
     case 'error':
       body=`<div class="ev-b" style="color:var(--err)">${esc(truncate(JSON.stringify(p),400))}</div>`; break;
     default:
-      body=`<div class="ev-b dim">${esc(p.msg||truncate(JSON.stringify(p),200))}
+      body=`<div class="ev-b dim">${esc(p.msg?sysMsg(p.msg):truncate(JSON.stringify(p),200))}
         ${p.objective?`<div style="color:var(--tx-2);margin-top:2px">${esc(truncate(p.objective,140))}</div>`:''}</div>`;
   }
   div.innerHTML=`<div class="ev-h"><span class="ts">${ts}</span><span class="kind k-${d.kind}">${esc(d.kind)}</span>

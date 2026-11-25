@@ -1,0 +1,394 @@
+#!/usr/bin/env node
+'use strict';
+// 矩阵可见性契约测试(通用, 零靶机特化)。
+//
+// 为什么需要: 后端把「预算没排到」(budget-deferred) 与「没有凭据」
+// (missing-role) 诚实分开标注后, 前端一度把两者渲染成同一个「缺口」徽章,
+// 原因只塞在 title 里 —— 用户无法区分「加预算就能测」和「必须补凭据」,
+// 后端的诚实标注在 UI 上等于没做。本测试锁死四态语义与可操作提示。
+//
+// 判定依据一律是 plan cell 的 status + reason 前缀(后端唯一事实来源),
+// 不按模块名/维度数量硬编码, 后端扩维或换靶机时前端自动跟随。
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { test } = require('node:test');
+
+const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+const inlineScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+new vm.Script(inlineScript, { filename: 'index.html' });
+
+const lines = inlineScript.split('\n');
+
+function declaration(name) {
+  const start = lines.findIndex(line => line.startsWith(`function ${name}(`));
+  assert.notEqual(start, -1, `missing production function ${name}`);
+  if (lines[start].trimEnd().endsWith('}')) return lines[start];
+  // 函数体含缩进 '}' 与模板串, 逐行匹配闭合不可靠。
+  // 本代码库顶层函数以后续顶层声明/注释块为界 —— 用下一个顶层行作终点。
+  const top = /^(function |async function |const |let |var |\/\*|\/\/)/;
+  let end = lines.findIndex((line, i) => i > start && top.test(line));
+  if (end === -1) end = lines.length;
+  while (end > start + 1 && lines[end - 1].trim() === '') end--;
+  const src = lines.slice(start, end).join('\n');
+  new vm.Script(src, { filename: `declaration:${name}` }); // 提取完整性自检
+  return src;
+}
+
+function constant(name) {
+  const start = lines.findIndex(line => line.startsWith(`const ${name} = `));
+  assert.notEqual(start, -1, `missing production constant ${name}`);
+  if (lines[start].trimEnd().endsWith(';')) return lines[start];
+  const end = lines.findIndex((line, i) => i > start && /^\};?$/.test(line));
+  assert.ok(end > start, `missing constant end for ${name}`);
+  return lines.slice(start, end + 1).join('\n');
+}
+
+// 只编译生产函数, 不执行 boot/DOM/网络代码。
+function ctxWith(cache, extra = []) {
+  const context = vm.createContext({
+    CUR: { cache, taskTab: 'model' },
+    LANG: 'zh',
+    t: (s, vars) => (vars ? s.replace(/\{(\w+)\}/g, (_, k) => vars[k]) : s),
+    ic: () => '',
+    $: () => null,
+    hydrateIcons: () => {},
+    console,
+  });
+  const names = ['esc', 'truncate', 'num', 'emptyState', 'sevBadge',
+    'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'cellKind', 'dimLabel', 'sysMsg',
+    'matrixSummary', 'paneModel', 'renderMatrixRows', ...extra];
+  const src = [];
+  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'SYS_MSG_ENUM', 'SYS_MSG_PREFIX', 'MTX_FILTER']) {
+    const start = lines.findIndex(line => line.startsWith(`const ${n} = `));
+    if (start !== -1) src.push(constant(n));
+  }
+  for (const n of names) {
+    const start = lines.findIndex(line => line.startsWith(`function ${n}(`));
+    if (start !== -1) src.push(declaration(n));
+  }
+  vm.runInContext(src.join('\n'), context);
+  return context;
+}
+
+const DEFERRED = 'budget-deferred: round budget exhausted by higher-priority dimensions; raise max_rounds or extend_rounds to cover this cell';
+const NO_ROLE = 'no reachable role credentials for this module';
+
+function plan(cells, derived = 10) {
+  return {
+    tmodel: { has_model: true, complete: true, model: { modules: [{ name: 'orders', endpoints: ['/orders'], roles: ['user'] }] } },
+    tplan: { has_plan: true, plan: { cells, derived_rounds: derived } },
+  };
+}
+
+function cell(module, dim, status, reason) {
+  return reason === undefined ? { module, dim, status } : { module, dim, status, reason };
+}
+
+// ---------- 1. 四态语义 ----------
+
+test('MTX-01: cellKind separates budget-deferred from missing-role', () => {
+  const c = ctxWith({});
+  const kind = vm.runInContext('cellKind', c);
+  assert.equal(kind(cell('orders', 'authz', 'tested')), 'tested');
+  assert.equal(kind(cell('orders', 'authz', 'pending')), 'pending');
+  assert.equal(kind(cell('orders', 'file', 'gap', DEFERRED)), 'deferred');
+  assert.equal(kind(cell('orders', 'authz', 'gap', NO_ROLE)), 'norole');
+  // 未知 gap 原因不得被误归类成可加预算解决 —— 保守落 norole 之外的独立态
+  assert.equal(kind(cell('orders', 'authz', 'gap', 'something else')), 'gap');
+  assert.equal(kind(cell('orders', 'authz', 'gap')), 'gap');
+  // 非 gap 状态即便带 deferred 原因也不算延后(证据优先)
+  assert.equal(kind(cell('orders', 'file', 'tested', DEFERRED)), 'tested');
+  assert.equal(kind(null), 'pending');
+});
+
+test('MTX-01: deferred and missing-role render distinct badges with actionable hints', () => {
+  const cells = [
+    cell('orders', 'authz', 'tested'),
+    cell('orders', 'file', 'gap', DEFERRED),
+    cell('admin', 'authz', 'gap', NO_ROLE),
+    cell('orders', 'tamper', 'pending'),
+  ];
+  const c = ctxWith(plan(cells));
+  const out = vm.runInContext('paneModel', c)({});
+  assert.ok(out.includes('预算延后'), 'deferred badge missing');
+  assert.ok(out.includes('缺凭据'), 'missing-role badge missing');
+  // 两种缺口必须给出不同的下一步动作, 而不是共用一个「缺口」词
+  assert.ok(out.includes('轮次预算') || out.includes('max_rounds'), 'deferred hint missing');
+  assert.ok(out.includes('凭据'), 'credential hint missing');
+  const badges = out.match(/<span class="bdg b-\w+"[^>]*>(?:预算延后|缺凭据)<\/span>/g) || [];
+  assert.ok(badges.length >= 2, `expected distinct badges, got ${JSON.stringify(badges)}`);
+});
+
+test('MTX-01: progress denominator excludes cells that can never be tested without credentials', () => {
+  const cells = [
+    cell('orders', 'authz', 'tested'),
+    cell('orders', 'tamper', 'pending'),
+    cell('admin', 'authz', 'gap', NO_ROLE),
+    cell('admin', 'tamper', 'gap', NO_ROLE),
+    cell('orders', 'file', 'gap', DEFERRED),
+  ];
+  const c = ctxWith(plan(cells));
+  const summary = vm.runInContext('matrixSummary', c)(cells);
+  assert.equal(summary.total, 5);
+  assert.equal(summary.tested, 1);
+  assert.equal(summary.norole, 2);
+  assert.equal(summary.deferred, 1);
+  assert.equal(summary.pending, 1);
+  // 可测面 = 总数 - 无凭据格; 进度分母用它, 否则永远到不了 100%
+  assert.equal(summary.testable, 3);
+});
+
+// ---------- 2. 维度标签 ----------
+
+test('MTX-02: known dimensions get localized labels, unknown ones fall back to raw name', () => {
+  const c = ctxWith({});
+  const dimLabel = vm.runInContext('dimLabel', c);
+  for (const d of ['authz', 'tamper', 'logic', 'injection', 'file', 'disclosure']) {
+    const label = dimLabel(d);
+    assert.ok(label && label !== d, `dimension ${d} has no localized label`);
+    assert.ok(!/[a-z]{4,}/.test(label), `dimension ${d} label still raw english: ${label}`);
+  }
+  // 后端扩维时前端不认识的新维度必须原样显示, 不能吞掉或显示 undefined
+  assert.equal(dimLabel('brand-new-dim'), 'brand-new-dim');
+  assert.equal(dimLabel(''), '—');
+  assert.equal(dimLabel(null), '—');
+});
+
+test('MTX-02: dimension labels are derived from data, not a hardcoded six-dim list', () => {
+  const cells = [
+    cell('orders', 'authz', 'tested'),
+    cell('orders', 'quantum', 'pending'),
+    cell('orders', 'zzz-new', 'gap', DEFERRED),
+  ];
+  const c = ctxWith(plan(cells));
+  const out = vm.runInContext('paneModel', c)({});
+  assert.ok(out.includes('quantum'), 'unknown dimension dropped from matrix');
+  assert.ok(out.includes('zzz-new'), 'unknown dimension dropped from matrix');
+});
+
+// ---------- 3. 筛选与分组 ----------
+
+test('MTX-03: matrix rows can be filtered by kind and dimension', () => {
+  const cells = [
+    cell('orders', 'authz', 'tested'),
+    cell('orders', 'file', 'gap', DEFERRED),
+    cell('admin', 'authz', 'gap', NO_ROLE),
+    cell('admin', 'file', 'pending'),
+  ];
+  const c = ctxWith(plan(cells));
+  const summary = vm.runInContext('matrixSummary', c)(cells);
+  assert.deepEqual(Object.keys(summary.byDim).sort(), ['authz', 'file']);
+  assert.equal(summary.byDim.authz.tested, 1);
+  assert.equal(summary.byDim.authz.norole, 1);
+  assert.equal(summary.byDim.file.deferred, 1);
+  assert.equal(summary.byDim.file.pending, 1);
+
+  const filter = vm.runInContext('MTX_FILTER', c);
+  const rows = vm.runInContext('renderMatrixRows', c);
+  // 生产筛选函数须为纯函数(返回 HTML), 便于契约测试与复用
+  filter.kind = 'deferred'; filter.dim = '';
+  let out = rows(cells);
+  assert.ok(out.includes('orders') && !out.includes('admin'), 'kind filter leaked other cells');
+  filter.kind = ''; filter.dim = 'authz';
+  out = rows(cells);
+  assert.ok(out.includes('admin') && out.includes('orders'), 'dim filter dropped rows');
+  assert.ok(!out.includes('file'), 'dim filter leaked other dimensions');
+  filter.kind = ''; filter.dim = '';
+  out = rows(cells);
+  for (const m of ['orders', 'admin']) assert.ok(out.includes(m));
+});
+
+test('MTX-03: empty filter result renders an explicit empty state, not a blank table', () => {
+  const cells = [cell('orders', 'authz', 'tested')];
+  const c = ctxWith(plan(cells));
+  const filter = vm.runInContext('MTX_FILTER', c);
+  filter.kind = 'deferred'; filter.dim = '';
+  const out = vm.runInContext('renderMatrixRows', c)(cells);
+  assert.ok(out.includes('没有匹配'), 'missing empty state for filtered matrix');
+});
+
+// ---------- 4. 系统消息 i18n ----------
+
+test('MTX-04: known system activity messages are localized', () => {
+  const c = ctxWith({});
+  const sysMsg = vm.runInContext('sysMsg', c);
+  const known = [
+    'write auto-approved (task preauthorization)',
+    'identity write auto-approved (low-risk literal request)',
+    'approval auto-approved by task preauthorization',
+    'intent claimed by runner',
+    'task created',
+    'approval expired',
+  ];
+  for (const m of known) {
+    const out = sysMsg(m);
+    assert.notEqual(out, m, `system message not localized: ${m}`);
+    assert.ok(/[\u4e00-\u9fff]/.test(out), `system message has no chinese label: ${m}`);
+  }
+  // 后端字符串拼接但取值封闭的消息, 中文侧同样必须整条本地化
+  for (const m of ['approval auto-approved by memory', 'approval auto-denied by memory',
+    'task done', 'task stopped', 'task failed']) {
+    const out = sysMsg(m);
+    assert.ok(/[\u4e00-\u9fff]/.test(out), `enum message has no chinese label: ${m}`);
+    assert.ok(!/[a-z]{3,}/.test(out), `enum message keeps english residue: ${m} -> ${out}`);
+  }
+});
+
+test('MTX-04: unknown or dynamic system messages keep their original text', () => {
+  const c = ctxWith({});
+  const sysMsg = vm.runInContext('sysMsg', c);
+  // 带动态尾巴的错误消息不能吞掉诊断信息
+  const dyn = 'modeling llm error: dial tcp 10.0.0.1:443: connection refused';
+  assert.ok(sysMsg(dyn).includes('connection refused'), 'diagnostic detail lost');
+  assert.equal(sysMsg('totally unknown message'), 'totally unknown message');
+  assert.equal(sysMsg(''), '');
+  assert.equal(sysMsg(null), '');
+});
+
+// ---------- 4b. EN 模式端到端(真实 t() + 真实词典, 不用桩) ----------
+
+function enCtxWith(cache) {
+  const win = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'i18n.js'), 'utf8'), { window: win });
+  const I18N_EN = win.I18N_EN;
+  assert.ok(I18N_EN && Object.keys(I18N_EN).length > 300, 'i18n dictionary failed to load');
+  const context = vm.createContext({
+    // 生产 t() 走 window.I18N_EN 判空, 夹具必须给同一个 window 对象
+    CUR: { cache, taskTab: 'model' }, LANG: 'en', I18N_EN, window: win,
+    ic: () => '', $: () => null, hydrateIcons: () => {}, console,
+  });
+  const src = [];
+  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'SYS_MSG_ENUM', 'SYS_MSG_PREFIX', 'MTX_FILTER']) {
+    src.push(constant(n));
+  }
+  // 生产 t() 原样编译, 保证测的就是线上翻译路径
+  src.push(declaration('t'));
+  for (const n of ['esc', 'truncate', 'num', 'emptyState', 'dimLabel', 'cellKind',
+    'matrixSummary', 'renderMatrixRows', 'paneModel', 'sysMsg']) {
+    src.push(declaration(n));
+  }
+  vm.runInContext(src.join('\n'), context);
+  return context;
+}
+
+test('MTX-06: EN mode matrix has no Chinese residue and uses dictionary labels', () => {
+  const cells = [
+    cell('orders', 'authz', 'tested'),
+    cell('orders', 'file', 'gap', DEFERRED),
+    cell('admin', 'logic', 'gap', NO_ROLE),
+    cell('orders', 'tamper', 'pending'),
+  ];
+  const c = enCtxWith(plan(cells));
+  const out = vm.runInContext('paneModel', c)({});
+  const cjk = out.match(/[\u4e00-\u9fff]/g) || [];
+  assert.deepEqual(cjk, [], `Chinese residue in EN matrix: ${cjk.join('')}`);
+  assert.ok(out.includes('Budget deferred'), 'EN deferred badge missing');
+  assert.ok(out.includes('No credentials'), 'EN missing-role badge missing');
+  assert.ok(out.includes('Authorization') && out.includes('File &amp; path'), 'EN dimension labels missing');
+  const rows = vm.runInContext('renderMatrixRows', c)(cells);
+  assert.deepEqual(rows.match(/[\u4e00-\u9fff]/g) || [], [], 'Chinese residue in EN matrix rows');
+});
+
+test('MTX-06: EN mode system messages localize without losing diagnostics', () => {
+  const c = enCtxWith({});
+  const sysMsg = vm.runInContext('sysMsg', c);
+  assert.equal(sysMsg('write auto-approved (task preauthorization)'),
+    'Write auto-approved by task preauthorization');
+  const dyn = 'sandbox round failed: exit status 1';
+  assert.equal(sysMsg(dyn), 'Sandbox round failed: exit status 1');
+  // 封闭枚举的拼接消息也必须整条本地化, 不留英文残渣
+  assert.equal(sysMsg('approval auto-approved by memory'), 'Approval auto-approved by memory');
+  assert.equal(sysMsg('task done'), 'Task done');
+  assert.equal(sysMsg('unknown event xyz'), 'unknown event xyz');
+});
+
+// ---------- 4c. 任务级预授权可见性 ----------
+
+function overviewCtx(tk, lang) {
+  const win = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'i18n.js'), 'utf8'), { window: win });
+  const context = vm.createContext({
+    CUR: { cache: { tf: [], tt: [], tmeta: {}, ta: [] }, taskTab: 'overview' },
+    LANG: lang || 'zh', I18N_EN: win.I18N_EN, window: win,
+    ic: () => '', console,
+  });
+  const src = [];
+  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'SEV_COLOR']) {
+    const line = lines.find(l => l.startsWith(`const ${n} = `));
+    assert.ok(line, `missing constant ${n}`);
+    src.push(line);
+  }
+  src.push(declaration('t'));
+  for (const n of ['esc', 'truncate', 'num', 'fmtTime', 'fmtTokens', 'sevBadge',
+    'trustBadge', 'tokenKpi', 'tokenBreakdown', 'severityBars', 'paneOverview']) {
+    src.push(declaration(n));
+  }
+  vm.runInContext(src.join('\n'), context);
+  return context;
+}
+
+test('MTX-07: overview shows preauth state only when the API reports it', () => {
+  const on = vm.runInContext('paneOverview', overviewCtx({ preauth_writes: true, preauth_writes_at: '2026-11-25T10:00:00Z', budget: {} }))({ preauth_writes: true, preauth_writes_at: '2026-11-25T10:00:00Z', budget: {} });
+  assert.ok(on.includes('无人值守写放行'), 'preauth-on badge missing');
+  const off = vm.runInContext('paneOverview', overviewCtx({}))({ preauth_writes: false, budget: {} });
+  assert.ok(off.includes('写操作逐条审批'), 'preauth-off badge missing');
+  assert.ok(!off.includes('无人值守写放行'));
+  // 旧版 API 不回传该字段时不得凭空捏造状态
+  const legacy = vm.runInContext('paneOverview', overviewCtx({}))({ budget: {} });
+  assert.ok(!legacy.includes('无人值守写放行') && !legacy.includes('写操作逐条审批'), 'fabricated preauth state for legacy API');
+});
+
+test('MTX-07: EN overview preauth badges are localized', () => {
+  const c = overviewCtx({}, 'en');
+  const out = vm.runInContext('paneOverview', c)({ preauth_writes: true, budget: {} });
+  assert.ok(out.includes('Unattended writes'), 'EN preauth badge missing');
+  const off = vm.runInContext('paneOverview', c)({ preauth_writes: false, budget: {} });
+  assert.ok(off.includes('Per-action write approval'), 'EN preauth-off badge missing');
+});
+
+// ---------- 5. XSS 不回退 ----------
+
+const payloads = [
+  '<img src=x onerror=alert(1)>',
+  '</span><svg onload=alert(1)>',
+  '<script>alert(1)</script>',
+  '"\'><img src=x onerror=alert(1)> &',
+];
+
+function escaped(s) {
+  return String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+test('MTX-05: cell module, dimension and reason stay escaped in every new sink', () => {
+  for (const p of payloads) {
+    const cells = [
+      cell(p, p, 'gap', p),
+      cell('orders', 'authz', 'gap', DEFERRED + p),
+    ];
+    const c = ctxWith(plan(cells));
+    for (const src of [vm.runInContext('paneModel', c)({}), vm.runInContext('renderMatrixRows', c)(cells)]) {
+      assert.ok(!/<(?:img|svg|script)\b/i.test(src), 'payload created an active tag');
+      assert.ok(src.includes(escaped(p)), 'payload not escaped at sink');
+    }
+  }
+});
+
+test('MTX-05: unknown system message payload is escaped, never executed', () => {
+  const c = ctxWith({});
+  const sysMsg = vm.runInContext('sysMsg', c);
+  for (const p of payloads) {
+    // sysMsg 是纯文本映射: 未知消息原样返回, 不得自行拼接任何标签
+    assert.equal(sysMsg(p), p, 'sysMsg must pass unknown text through verbatim');
+  }
+  // 渲染层: default 分支必须 esc 后再插入
+  const d = { kind: 'system', ts: Date.now(), payload: { msg: payloads[0] } };
+  const rc = ctxWith({}, []);
+  vm.runInContext(declaration('renderEvent'), rc);
+  rc.document = { createElement: () => ({ dataset: {}, classList: { add() {} }, set innerHTML(v) { this._h = v; }, get innerHTML() { return this._h; } }) };
+  const el = vm.runInContext('renderEvent', rc)(d);
+  assert.ok(!/<img\b/i.test(el.innerHTML), 'system msg injected an active tag');
+  assert.ok(el.innerHTML.includes(escaped(payloads[0])), 'system msg not escaped');
+});

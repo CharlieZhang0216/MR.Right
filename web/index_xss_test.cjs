@@ -24,12 +24,25 @@ function declaration(name) {
 
 function renderers(cache = {}) {
   const context = vm.createContext({ CUR: { cache }, t: s => s, ic: () => '' });
+  const all = inlineScript.split('\n');
+  // 单行常量
   const constants = ['SEV_LABEL', 'SEV_CLASS'].map(name => {
-    const line = inlineScript.split('\n').find(s => s.startsWith(`const ${name} = `));
+    const line = all.find(s => s.startsWith(`const ${name} = `));
     assert.ok(line, `missing production constant ${name}`);
     return line;
   });
-  vm.runInContext([...constants, ...['esc', 'sevBadge', 'emptyState', 'paneModel'].map(declaration)].join('\n'), context);
+  // 多行常量(矩阵语义表 / 筛选态): paneModel 依赖它们, 夹具须一并加载
+  const blocks = ['CELL_KIND', 'DIM_LABEL', 'MTX_FILTER'].map(name => {
+    const start = all.findIndex(s => s.startsWith(`const ${name} = `));
+    assert.notEqual(start, -1, `missing production constant ${name}`);
+    if (all[start].trimEnd().endsWith(';')) return all[start];
+    const end = all.findIndex((s, i) => i > start && /^\};?$/.test(s));
+    assert.ok(end > start, `missing constant end for ${name}`);
+    return all.slice(start, end + 1).join('\n');
+  });
+  const fns = ['esc', 'sevBadge', 'emptyState', 'dimLabel', 'cellKind',
+    'matrixSummary', 'renderMatrixRows', 'paneModel'];
+  vm.runInContext([...constants, ...blocks, ...fns.map(declaration)].join('\n'), context);
   return {
     badge: vm.runInContext('sevBadge', context),
     model: vm.runInContext('paneModel', context),
