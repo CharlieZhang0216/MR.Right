@@ -40,8 +40,10 @@ function declaration(name) {
 function constant(name) {
   const start = lines.findIndex(line => line.startsWith(`const ${name} = `));
   assert.notEqual(start, -1, `missing production constant ${name}`);
-  if (lines[start].trimEnd().endsWith(';')) return lines[start];
-  const end = lines.findIndex((line, i) => i > start && /^\};?$/.test(line));
+  // 单行判定须同时以开括号起、闭括号收 —— 正则字面量数组首行以 '];' 结尾但非单行
+  const head = lines[start];
+  if (/=\s*[\{\[]/.test(head) && /[\}\]];\s*$/.test(head) && (head.match(/[\{\[]/g) || []).length === (head.match(/[\}\]]/g) || []).length) return head;
+  const end = lines.findIndex((line, i) => i > start && /^[\}\]];$/.test(line));
   assert.ok(end > start, `missing constant end for ${name}`);
   return lines.slice(start, end + 1).join('\n');
 }
@@ -61,7 +63,7 @@ function ctxWith(cache, extra = []) {
     'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'cellKind', 'dimLabel', 'sysMsg',
     'matrixSummary', 'paneModel', 'renderMatrixRows', ...extra];
   const src = [];
-  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'SYS_MSG_ENUM', 'SYS_MSG_PREFIX', 'MTX_FILTER']) {
+  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'SYS_MSG_ENUM', 'SYS_MSG_PREFIX', 'SYS_MSG_RES', 'MTX_FILTER']) {
     const start = lines.findIndex(line => line.startsWith(`const ${n} = `));
     if (start !== -1) src.push(constant(n));
   }
@@ -230,11 +232,17 @@ test('MTX-04: known system activity messages are localized', () => {
   }
   // 后端字符串拼接但取值封闭的消息, 中文侧同样必须整条本地化
   for (const m of ['approval auto-approved by memory', 'approval auto-denied by memory',
-    'task done', 'task stopped', 'task failed']) {
+    'task done', 'task stopped', 'task failed', 'approval approved', 'approval denied']) {
     const out = sysMsg(m);
     assert.ok(/[\u4e00-\u9fff]/.test(out), `enum message has no chinese label: ${m}`);
     assert.ok(!/[a-z]{3,}/.test(out), `enum message keeps english residue: ${m} -> ${out}`);
   }
+  // runner 侧消息与正则捕获消息
+  for (const m of ['context compressed', 'worker started', 'worker finished',
+    'turn budget exhausted', 'salvage report after budget exhaustion', 'llm error']) {
+    assert.ok(/[\u4e00-\u9fff]/.test(sysMsg(m)), `runner message not localized: ${m}`);
+  }
+  assert.equal(sysMsg('planner resumed at round 5 (watermark from intents)'), 'planner 从第 5 轮续跑（意图水位）');
 });
 
 test('MTX-04: unknown or dynamic system messages keep their original text', () => {
@@ -261,7 +269,7 @@ function enCtxWith(cache) {
     ic: () => '', $: () => null, hydrateIcons: () => {}, console,
   });
   const src = [];
-  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'SYS_MSG_ENUM', 'SYS_MSG_PREFIX', 'MTX_FILTER']) {
+  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'CELL_KIND', 'DIM_LABEL', 'SYS_MSG', 'SYS_MSG_ENUM', 'SYS_MSG_PREFIX', 'SYS_MSG_RES', 'MTX_FILTER']) {
     src.push(constant(n));
   }
   // 生产 t() 原样编译, 保证测的就是线上翻译路径

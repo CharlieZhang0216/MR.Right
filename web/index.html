@@ -805,6 +805,16 @@ const SYS_MSG = {
   'model modules backfilled from frontend references (deterministic discovery, LLM-independent)':'已按前端引用确定性补全模块（不依赖 LLM）',
   'roles promoted from explicitly role-bound credential evidence':'已按显式角色绑定的凭据证据提升角色',
   'task marked stopped by restart recovery (start to resume)':'重启恢复已置为停止（可重新启动续跑）',
+  'context compressed':'上下文已压缩（保留近期轮次）',
+  'llm error':'LLM 调用出错',
+  'worker started':'worker 已启动',
+  'worker finished':'worker 已结束',
+  'worker reporting':'worker 回写发现与资产',
+  'turn budget exhausted':'单 worker 轮次预算耗尽',
+  'salvage report after budget exhaustion':'预算耗尽后抢救回写已验证发现',
+  'planner started':'planner 已启动',
+  'NEGATIVE finding CONTRADICTED by traffic log — re-test required':'阴性结论被流量留痕证伪 — 需重测',
+  'POSITIVE finding CONTRADICTED by traffic log (claimed accepted, log shows only 4xx) — re-test required':'阳性结论被流量留痕证伪（声称被接受，留痕仅 4xx）— 需重测',
 };
 // 有限枚举的动态消息(后端字符串拼接, 但取值集合封闭): 整条精确映射
 const SYS_MSG_ENUM = {
@@ -812,12 +822,17 @@ const SYS_MSG_ENUM = {
   'approval auto-denied by memory':'审批按记忆自动拒绝',
   'task done':'任务已完成', 'task stopped':'任务已停止', 'task failed':'任务失败',
   'task running':'任务运行中', 'task created':'任务已创建',
+  'approval approved':'审批已放行', 'approval denied':'审批已拒绝',
 };
 // 开放尾巴的消息(错误诊断等): 前缀翻译 + 原始诊断信息保留
 const SYS_MSG_PREFIX = [
   ['modeling llm error:', '建模 LLM 调用失败：'],
   ['modeling sandbox round failed:', '建模沙箱轮次失败：'],
   ['sandbox round failed:', '沙箱轮次失败：'],
+];
+// planner resumed at round N (watermark from intents): 数字嵌中间, 用正则捕获
+const SYS_MSG_RES = [
+  [/^planner resumed at round (\d+) \(watermark from intents\)$/, 'planner 从第 {n} 轮续跑（意图水位）'],
 ];
 function sysMsg(m){
   const s = String(m==null?'':m);
@@ -828,6 +843,10 @@ function sysMsg(m){
     // 尾巴自带前导空格, 译文前缀自带分隔符(中文全角冒号/英文": ") ——
     // 剥掉尾巴前导空白, 避免 EN 模式出现双空格
     if(s.startsWith(p)) return t(zh) + s.slice(p.length).replace(/^\s+/, '');
+  }
+  for(const [re, zh] of SYS_MSG_RES){
+    const m = s.match(re);
+    if(m) return t(zh, {n:m[1]});
   }
   return s; // 未知消息原样保留, 不吞诊断信息
 }
