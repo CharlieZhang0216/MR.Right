@@ -23,9 +23,13 @@ func p0Request(objective string) coverageRequest {
 func p0Control(r coverageRequest, dim string) coverageRequest {
 	control := r
 	control.Objective, control.Status, control.RespBody = "", 200, `{"ok":true}`
-	if dim == "authz" {
+	switch dim {
+	case "authz":
 		control.AuthContext = "synthetic:bob"
-	} else {
+	case "disclosure":
+		// 泄露类对照是「同身份同对象的独立第二次读取」, 输入不变。
+	default:
+		// tamper/logic/injection/file: 基线是正常值, 测试请求是异常值。
 		control.ReqBody = `{"amount":1}`
 	}
 	return control
@@ -261,13 +265,16 @@ func TestPlanMissingRoleNeverClearedP0(t *testing.T) {
 	m.Modules[0].Roles = []string{"unknown-role"}
 	p := compileTestPlan(m, budget{MaxRounds: 3, Workers: 1})
 	var requests []coverageRequest
-	for dim, objective := range map[string]string{"authz": "cross-account authorization", "tamper": "tamper fields", "logic": "business logic"} {
+	for dim, objective := range map[string]string{
+		"authz": "cross-account authorization", "tamper": "tamper fields", "logic": "business logic",
+		"injection": "sql-injection probe", "file": "path-traversal probe", "disclosure": "information-disclosure probe",
+	} {
 		requests = append(requests, p0DimensionRequests(dim, objective)...)
 	}
 	if refreshPlanCells(p, m, requests) {
 		t.Fatal("even independent dimension-specific controls cannot clear missing-role")
 	}
-	if len(planCellGaps(p)) != 3 {
+	if len(planCellGaps(p)) != len(cellDims) {
 		t.Fatal("gap cells must participate in completion gate")
 	}
 	for _, c := range p.Cells {

@@ -58,6 +58,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Start         bool   `json:"start"`
 		Acknowledged  bool   `json:"acknowledged"`  // 外部目标授权断言(必勾)
 		Authorization string `json:"authorization"` // 授权说明(可选, 落库留痕)
+		PreauthWrites bool   `json:"preauth_writes"` // 授权范围内写操作免逐条审批(显式, 默认关)
 	}](r)
 	if err != nil || req.Title == "" || len(req.Scope) == 0 {
 		writeErr(w, 400, "title and scope required")
@@ -78,6 +79,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "scope contains external targets; written-authorization acknowledgement is required")
 		return
 	}
+	// 预授权是「已持有授权」之上的免审批声明, 不是授权的替代品:
+	// 外部目标未勾选书面授权时不允许开启, 避免用它绕过授权门。
+	if req.PreauthWrites && external && !req.Acknowledged {
+		writeErr(w, 400, "preauth_writes requires the written-authorization acknowledgement")
+		return
+	}
 	if req.Budget.MaxRounds == 0 {
 		req.Budget.MaxRounds = 3
 	}
@@ -91,9 +98,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	budgetB, _ := json.Marshal(req.Budget)
 	var id string
 	err = s.pool.QueryRow(r.Context(), `
-		INSERT INTO tasks(title, goal, scope, budget, acknowledged_at, authz_note)
-		VALUES($1,$2,$3,$4, CASE WHEN $5 THEN now() ELSE NULL END, $6) RETURNING id`,
-		req.Title, req.Goal, scopeB, budgetB, req.Acknowledged, req.Authorization).Scan(&id)
+		INSERT INTO tasks(title, goal, scope, budget, acknowledged_at, authz_note,
+		                  preauth_writes, preauth_writes_at)
+		VALUES($1,$2,$3,$4, CASE WHEN $5 THEN now() ELSE NULL END, $6,
+		       $7, CASE WHEN $7 THEN now() ELSE NULL END) RETURNING id`,
+		req.Title, req.Goal, scopeB, budgetB, req.Acknowledged, req.Authorization, req.PreauthWrites).Scan(&id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

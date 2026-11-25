@@ -8,10 +8,33 @@ import (
 )
 
 // modelingWriteApprovalWhitelisted only exempts the HTTP-write approval rule.
-// The caller must still verify that the intent is in modeling mode. In
-// particular, a deny or an unrelated/custom approval must never become allow.
+// A deny or an unrelated/custom approval must never become allow.
 func modelingWriteApprovalWhitelisted(action, rule, cmd string) bool {
 	return action == "approve" && rule == "[内置] 写类 HTTP 请求" && modelingWriteWhitelisted(cmd)
+}
+
+// identityWriteExemptForMode reports whether a phase may use the literal
+// identity-request exemption. The risk of a self-service login/register is a
+// property of the REQUEST (route + body + literal shape, all enforced by
+// modelingWriteWhitelisted), not of the phase that issues it: authenticating
+// is equally low-risk while modeling and while penetrating.
+//
+// Gating this on mode=="model" broke the penetration chain at its first step.
+// Measured: the very same literal login curl was whitelisted by the guard yet
+// still waited for approval in mode=normal, expired unattended, and the worker
+// never obtained a session — task run-C ended with all 39 matrix cells
+// pending, 2 penetration intents and 0 non-info findings, while tasks where a
+// human approved once (memory then took over) reached 10-23 findings.
+//
+// Only known execution phases qualify; an unknown/empty phase fails closed.
+// This never relaxes the command grammar, deny rules or custom approvals.
+func identityWriteExemptForMode(mode string) bool {
+	switch mode {
+	case "model", "normal", "deep":
+		return true
+	default:
+		return false
+	}
 }
 
 // modelingWriteWhitelisted recognizes a deliberately small literal curl grammar,

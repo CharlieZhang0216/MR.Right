@@ -46,8 +46,17 @@ type testPlan struct {
 }
 
 // cellDims: 每模块必测维度(通用, 零靶机特化)。
-// authz=水平/垂直越权; tamper=写操作篡改; logic=业务流滥用(状态机/竞态/数值)。
-var cellDims = []string{"authz", "tamper", "logic"}
+// authz=水平/垂直越权; tamper=写操作篡改; logic=业务流滥用(状态机/竞态/数值);
+// injection=注入解析; file=文件/路径/SSRF; disclosure=信息泄露。
+//
+// ★ 扩维经过真实语料 A/B 回放(470 条历史 objective)才落地, 不照搬通用清单:
+// 直接加 injection/session/file/disclosure 的宽正则会让单维归属 174→153、
+// 歧义 151→246(负向)。session 尤其糟(单加即 -16), 因为几乎每条 objective
+// 都含 login/session/token —— 故 session 不单列维度, 仍由 authz 覆盖。
+// 收紧为强特征词后 6 维: 单维归属 174→188(+14), 无命中 145→114(-31)。
+// 每个新维度都必须在 hasDimensionControl 里有确定性对照判据, 否则只是
+// 永远 pending 的假格子。
+var cellDims = []string{"authz", "tamper", "logic", "injection", "file", "disclosure"}
 
 // compileTestPlan: 从应用模型编译测试矩阵。
 // gap 判定(确定性): 模块全部角色 access=missing → 整模块格标 gap
@@ -92,8 +101,51 @@ func compileTestPlan(m *appModel, b budget) *testPlan {
 	if p.DerivedRounds > 40 {
 		p.DerivedRounds = 40 // 防模型爆炸(异常大模型)烧穿预算
 	}
+	// ★ 扩维后必须诚实标注预算不足, 而不是制造永远跑不到的假 pending 格:
+	// 6 维 × 13 模块 = 78 格, 2× 天花板下只有 10 轮 → 每格 0.13 轮。
+	// 这里不擅自抬高天花板(那会违背防烧钱初衷), 而是把「本轮预算覆盖不到的
+	// 维度」显式标为 budget-deferred, 让报告与 planner 看到真实缺口,
+	// 由用户显式加预算或 extend 机制补足。
+	markBudgetDeferredCells(p, b, workers)
 	p.ModelingRounds = modelingCap(b)
 	return p
+}
+
+// markBudgetDeferredCells 把本轮预算覆盖不到的格显式标为 gap/budget-deferred。
+//
+// 为什么需要: 维度从 3 扩到 6 后格数翻倍, 而派生轮数受 2× 用户预算天花板约束。
+// 若全部留 pending, 报告会把「预算根本没排到」误读成「测了没结论」——那是假全面。
+// 这里按维度优先级保留可排入预算的格, 其余诚实标注缺口原因。
+//
+// 优先级: authz/tamper/logic 是资金与权限直接相关的核心面, 先保证;
+// injection/file/disclosure 为扩展面, 预算不足时延后并留痕。
+// 已 tested 的格永不降级(由 refreshPlanCells 按真实证据重算)。
+func markBudgetDeferredCells(p *testPlan, b budget, workers int) {
+	if p == nil || workers < 1 {
+		return
+	}
+	// 一轮可并发推进的格数 ≈ workers; 留 1 轮余量给复查。
+	capacity := p.DerivedRounds * workers
+	if capacity <= 0 {
+		return
+	}
+	core := map[string]bool{"authz": true, "tamper": true, "logic": true}
+	used := 0
+	// 先给核心维度占额度, 再给扩展维度。
+	for _, pass := range []bool{true, false} {
+		for i := range p.Cells {
+			c := &p.Cells[i]
+			if c.Status == "gap" || core[c.Dim] != pass {
+				continue
+			}
+			if used < capacity {
+				used++
+				continue
+			}
+			c.Status = "gap"
+			c.Reason = "budget-deferred: round budget exhausted by higher-priority dimensions; raise max_rounds or extend_rounds to cover this cell"
+		}
+	}
 }
 
 // ---------- 覆盖判定(双口径) ----------
@@ -233,6 +285,11 @@ var planDimEvidence = map[string]*regexp.Regexp{
 	"authz":  regexp.MustCompile(`(?i)\bauthz\b|\bidor\b|cross[- ](?:account|tenant|owner|role|user)|access[- ]control|authoriz|unauthoriz|越权|权限校验`),
 	"tamper": regexp.MustCompile(`(?i)tamper|mass[- ]assignment|over[- ]posting|field[- ]manipulation|篡改`),
 	"logic":  regexp.MustCompile(`(?i)\blogic\b|business[- ]logic|workflow[- ]abuse|state[- ]machine|out[- ]of[- ]order|\brace\b|\bparallel\b|replay|double[- ](?:spend|credit|refund|submit)|numeric|precision|negative (?:amount|quantity)|业务逻辑|状态机|竞态|重放`),
+	// 强特征词 only: 泛词(upload/exposed/injection 单独出现)会与既有维度
+	// 共现造成歧义, 回放实测反而降低单维归属。
+	"injection":  regexp.MustCompile(`(?i)sql[- ]injection|\bsqli\b|command[- ]injection|\bxss\b|\bssti\b|template[- ]injection|注入`),
+	"file":       regexp.MustCompile(`(?i)path[- ]traversal|\blfi\b|\brfi\b|\bssrf\b|directory[- ]traversal|上传绕过|路径遍历`),
+	"disclosure": regexp.MustCompile(`(?i)information[- ]disclosure|sensitive[- ]data[- ](?:leak|exposure)|stack[- ]trace|debug[- ](?:page|endpoint)|信息泄露|敏感信息泄露`),
 }
 
 // 一个意图只能归属一个维度；同维度的同义词可以共现，多维混杂不填格。
@@ -357,7 +414,12 @@ func sameCoverageInput(a, b coverageInput) bool {
 func hasDimensionControl(requests []coverageRequest, testIndex int, dim string) bool {
 	r := requests[testIndex]
 	auth := strings.TrimSpace(r.AuthContext)
-	if auth == "" || dim != "authz" && !writeCoverageMethod(r.Method) {
+	// authz/disclosure 允许 GET(读越权/读泄露); injection/file 的 GET 型
+	// (查询串注入、路径遍历)同样是真实攻击面, 但其对照必须是「输入真的变了」,
+	// 由下面的 !sameInput 保证, 不会把普通浏览算成测试。
+	// tamper/logic 仍必须是写方法。
+	readCapable := dim == "authz" || dim == "disclosure" || dim == "injection" || dim == "file"
+	if auth == "" || !readCapable && !writeCoverageMethod(r.Method) {
 		return false
 	}
 	input := requestCoverageInput(r)
@@ -381,6 +443,19 @@ func hasDimensionControl(requests []coverageRequest, testIndex int, dim string) 
 			if auth == controlAuth && (sameInput || input.parsed && baseline.parsed && input.nonempty) {
 				return true
 			}
+		case "injection", "file":
+			// 注入/文件类: 同身份同对象下, 相对基线实际改变了输入
+			// (payload 与正常值不同)才算一次有对照的尝试。
+			// 只重复正常请求不是注入测试。
+			if auth == controlAuth && input.parsed && baseline.parsed && input.nonempty && !sameInput {
+				return true
+			}
+		case "disclosure":
+			// 信息泄露: 同身份同对象的重复读取即可构成对照
+			// (读响应本身就是证据), 但必须存在独立的第二次请求。
+			if auth == controlAuth && sameInput {
+				return true
+			}
 		}
 	}
 	return false
@@ -396,7 +471,13 @@ func refreshPlanCells(p *testPlan, m *appModel, requests []coverageRequest) bool
 	changed := false
 	for i := range p.Cells {
 		c := &p.Cells[i]
-		if c.Status == "gap" || planDimEvidence[c.Dim] == nil {
+		// missing-role gap 永不靠触达清掉(LLM 变不出凭据);
+		// 但 budget-deferred 只是排期问题, 一旦真有对照证据就必须翻绿,
+		// 否则实际测过的面会被永久记成缺口。
+		if planDimEvidence[c.Dim] == nil {
+			continue
+		}
+		if c.Status == "gap" && !strings.HasPrefix(c.Reason, "budget-deferred:") {
 			continue
 		}
 		status, reason := "pending", ""

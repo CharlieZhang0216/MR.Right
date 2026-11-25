@@ -278,6 +278,8 @@ window.I18N_EN = {
   "覆盖空白未填满时自动追加（0 = 关闭）": "auto-added while coverage gaps remain (0 = off)",
   "建议：业务逻辑靶场 rounds≥5、turns≥14（多步交互需要更深预算）；经典漏洞靶场 rounds=4、turns=10 即可。": "Tip: business-logic ranges need rounds≥5, turns≥14 (multi-step chains); classic vuln ranges are fine with rounds=4, turns=10.",
   "创建后立即启动": "Start immediately after creation",
+  "授权范围内写操作免逐条审批（无人值守）": "Skip per-request approval for in-scope writes (unattended)",
+  "默认关闭。开启后内置「写类 HTTP 请求」不再逐条等待人工批准，适合无人值守跑分。边界不变：越界目标仍由 egress 在网络层拦截，危险命令（deny）与自定义审批规则仍照常生效，全部放行均留痕可审计。": "Off by default. When enabled, the builtin write-type HTTP rule no longer waits for per-request human approval, which suits unattended runs. Boundaries are unchanged: out-of-scope targets are still blocked by egress at the network layer, deny rules and custom approval rules still apply, and every auto-approval is logged for audit.",
   "创建任务": "Create task",
   "请填写任务标题": "Task title is required",
   "授权范围不能为空": "Scope cannot be empty",

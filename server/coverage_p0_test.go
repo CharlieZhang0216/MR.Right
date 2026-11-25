@@ -351,7 +351,7 @@ func TestCoveragePlanRecompileDiscardsOldTestedP0(t *testing.T) {
 		}(),
 	} {
 		fresh := recompileTestPlan(m, budget{MaxRounds: 3, Workers: 1}, old, requests)
-		if fresh.DerivedRounds != 20 || len(planCellGaps(fresh)) != 3 {
+		if fresh.DerivedRounds != 20 || len(planCellGaps(fresh)) != len(cellDims) {
 			t.Fatalf("legacy tested leaked into recomputed plan or budget lost: %+v", fresh)
 		}
 		for _, cell := range fresh.Cells {
@@ -362,7 +362,7 @@ func TestCoveragePlanRecompileDiscardsOldTestedP0(t *testing.T) {
 	}
 	requests := p0DimensionRequests("tamper", "tamper")
 	fresh := recompileTestPlan(m, budget{MaxRounds: 3, Workers: 1}, old, requests)
-	if p0CellStatus(fresh, "tamper") != "tested" || len(planCellGaps(fresh)) != 2 || !strings.Contains(fresh.Cells[1].Reason, "not a safety verdict") {
+	if p0CellStatus(fresh, "tamper") != "tested" || len(planCellGaps(fresh)) != len(cellDims)-1 || !strings.Contains(fresh.Cells[1].Reason, "not a safety verdict") {
 		t.Fatalf("real evidence must rebuild only its attempted dimension: %+v", fresh)
 	}
 	if !refreshPlanCells(fresh, m, nil) || p0CellStatus(fresh, "tamper") != "pending" {

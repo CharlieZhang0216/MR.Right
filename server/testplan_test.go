@@ -19,8 +19,8 @@ func TestCompileTestPlan(t *testing.T) {
 	if p == nil {
 		t.Fatal("plan should compile")
 	}
-	if len(p.Cells) != 6 {
-		t.Fatalf("cells=%d want 6 (2 modules × 3 dims)", len(p.Cells))
+	if want := 2 * len(cellDims); len(p.Cells) != want {
+		t.Fatalf("cells=%d want %d (2 modules × %d dims)", len(p.Cells), want, len(cellDims))
 	}
 	gapCells, pendCells := 0, 0
 	for _, c := range p.Cells {
@@ -33,12 +33,21 @@ func TestCompileTestPlan(t *testing.T) {
 			pendCells++
 		}
 	}
-	if gapCells != 3 || pendCells != 3 {
-		t.Errorf("gap=%d pending=%d want 3/3", gapCells, pendCells)
+	if gapCells != len(cellDims) || pendCells != len(cellDims) {
+		t.Errorf("gap=%d pending=%d want %d/%d", gapCells, pendCells, len(cellDims), len(cellDims))
 	}
-	// 派生预算: 3 可测格 / 2 workers → (1+1)*2=4 > 用户 3 → 抬高到 4
-	if p.DerivedRounds != 4 {
-		t.Errorf("derived=%d want 4", p.DerivedRounds)
+	// 派生预算: 可测格 / workers 向上取整后 ×2, 不低于用户显式预算,
+	// 且受 2× 用户预算天花板约束(防大模型把小预算任务拖进长尾)。
+	testable := len(cellDims)
+	wantDerived := (testable/2 + 1) * 2
+	if wantDerived < 3 {
+		wantDerived = 3
+	}
+	if ceil := 3 * 2; wantDerived > ceil {
+		wantDerived = ceil
+	}
+	if p.DerivedRounds != wantDerived {
+		t.Errorf("derived=%d want %d", p.DerivedRounds, wantDerived)
 	}
 	// 用户显式大预算不被压低
 	p2 := compileTestPlan(m, budget{MaxRounds: 20, Workers: 2})

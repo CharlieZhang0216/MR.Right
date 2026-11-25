@@ -282,7 +282,7 @@ var labelsZH = reportLabels{
 		// approval 状态(此前裸英文直接漏进中英文报告)
 		"pending": "待审批", "approved": "已批准", "denied": "已拒绝", "expired": "已超时",
 	},
-	DeciderMap: map[string]string{"approval-memory": "记忆自动批准"},
+	DeciderMap: map[string]string{"approval-memory": "记忆自动批准", "task-preauth": "任务预授权自动批准"},
 }
 
 var labelsEN = reportLabels{
@@ -368,7 +368,7 @@ var labelsEN = reportLabels{
 		"open": "Open", "rejected": "Rejected", "fixed": "Fixed", "accepted": "Accepted",
 		"pending": "Pending", "approved": "Approved", "denied": "Denied", "expired": "Expired",
 	},
-	DeciderMap: map[string]string{"approval-memory": "auto-approved (memory)"},
+	DeciderMap: map[string]string{"approval-memory": "auto-approved (memory)", "task-preauth": "auto-approved (task preauthorization)"},
 }
 
 func reportLang(r *http.Request) (reportLabels, string) {

@@ -209,16 +209,30 @@ func (s *Server) internalPrecheck(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	d := guard.EvaluateCommand(s.loadRules(ctx, "tool_input"), req.Command)
-	// 建模期仅对严格字面量 curl 登录请求豁免内置 HTTP 写审批。
-	// 注册、通用创建、复杂 shell 和未知选项仍需审批; 自定义审批及 deny
-	// 不受影响。这里只识别合作式 runner 的请求, 不替代执行面强制隔离。
+	// 任务级预授权: 用户创建任务时显式声明授权范围内写操作免逐条审批。
+	// 只放行内置写类 HTTP 审批; deny/自定义审批/越界出网均不受影响。
+	if req.IntentID != "" {
+		var taskID string
+		_ = s.pool.QueryRow(ctx, `SELECT task_id FROM intents WHERE id=$1`, req.IntentID).Scan(&taskID)
+		if applyPreauthorizedWrite(&d, s.taskPreauthWrites(ctx, taskID)) {
+			s.logActivity(ctx, taskID, req.IntentID, "system", map[string]any{
+				"msg": "write auto-approved (task preauthorization)",
+				"rule": d.Rule, "command": truncateStr(req.Command, 200),
+			})
+		}
+	}
+	// 身份动作(登录/注册/发码)豁免按命令形态风险判定, 不按执行阶段:
+	// 严格字面量 curl + 自助身份路由 + 凭据字段白名单本身就是安全边界,
+	// 渗透期第一步登录与建模期同样低风险。绑死 mode=="model" 会让渗透链
+	// 在第一步就卡审批 → 拿不到会话 → 整条链断电(见 identityWriteExemptForMode)。
+	// 业务写、复杂 shell、文件输出、敏感路由、自定义审批及 deny 均不受影响。
 	if req.IntentID != "" && modelingWriteApprovalWhitelisted(d.Action, d.Rule, req.Command) {
 		var mode string
 		_ = s.pool.QueryRow(ctx, `SELECT mode FROM intents WHERE id=$1`, req.IntentID).Scan(&mode)
-		if mode == "model" {
+		if identityWriteExemptForMode(mode) {
 			s.logActivity(ctx, "", req.IntentID, "system", map[string]any{
-				"msg":  "modeling write auto-approved (low-risk whitelist)",
-				"rule": d.Rule, "command": truncateStr(req.Command, 200),
+				"msg":  "identity write auto-approved (low-risk literal request)",
+				"rule": d.Rule, "mode": mode, "command": truncateStr(req.Command, 200),
 			})
 			d.Action = "allow"
 		}
@@ -241,6 +255,27 @@ func (s *Server) internalApprovalWait(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+
+	// ★ 任务级预授权优先于记忆: 冷启动(尚无任何人工决定)时也能放行,
+	// 否则无人值守的首个写请求必然等满 180s 后 expired。
+	// 仅限内置写类 HTTP 规则; deny 与自定义审批仍走原流程。
+	// ★ req.Rule 是 runner 回传的字符串, 不可信: 必须用命令在 server 侧
+	// 重新求值, 否则伪造 rule 名即可让自定义审批/deny 被预授权绕过。
+	preauthDecision := guard.EvaluateCommand(s.loadRules(ctx, "tool_input"), req.Command)
+	if preauthorizedWriteApproval(s.taskPreauthWrites(ctx, req.TaskID), preauthDecision.Action, preauthDecision.Rule) {
+		var id string
+		if err := s.pool.QueryRow(ctx, `
+			INSERT INTO approvals(task_id, intent_id, tool, command, rule_name, status, decided_by)
+			VALUES($1,$2,'bash',$3,$4,'approved','task-preauth') RETURNING id`,
+			req.TaskID, req.IntentID, req.Command, req.Rule).Scan(&id); err == nil {
+			s.logActivity(ctx, req.TaskID, req.IntentID, "system", map[string]any{
+				"msg": "approval auto-approved by task preauthorization", "rule": req.Rule,
+				"approval_id": id, "command": truncateStr(req.Command, 120),
+			})
+			writeJSON(w, 200, map[string]any{"id": id, "status": "approved", "by_preauth": true})
+			return
+		}
+	}
 
 	// ★ 审批记忆(ADR-008): 同任务同规则已有终局决定 → 直接复用, 不再打扰人工。
 	// 背景: 早期实测中大量工具调用触发审批等待, 登录类 POST

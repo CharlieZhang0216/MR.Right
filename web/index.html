@@ -1290,6 +1290,10 @@ function openNewTaskModal(){
       <div class="fld-help">${t('建议：业务逻辑靶场 rounds≥5、turns≥14（多步交互需要更深预算）；经典漏洞靶场 rounds=4、turns=10 即可。')}</div>
       <div class="field mt-3">
         <label class="sw"><input type="checkbox" id="nt-start" checked><span class="track"></span><span class="txt">${t('创建后立即启动')}</span></label>
+      </div>
+      <div class="field">
+        <label class="sw"><input type="checkbox" id="nt-preauth"><span class="track"></span><span class="txt">${t('授权范围内写操作免逐条审批（无人值守）')}</span></label>
+        <div class="fld-help">${t('默认关闭。开启后内置「写类 HTTP 请求」不再逐条等待人工批准，适合无人值守跑分。边界不变：越界目标仍由 egress 在网络层拦截，危险命令（deny）与自定义审批规则仍照常生效，全部放行均留痕可审计。')}</div>
       </div>`,
     footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
       <button class="btn btn-primary" id="nt-submit" onclick="submitTask()">${ic('play','ic ic-sm')}${t('创建任务')}</button>`,
@@ -1347,6 +1351,7 @@ async function submitTask(){
       budget:{max_rounds:+$('#nt-rounds').value||5, workers:+$('#nt-workers').value||2,
               max_turns:+$('#nt-turns').value||14, extend_rounds:+$('#nt-extend').value||0},
       start:$('#nt-start').checked,
+      preauth_writes: $('#nt-preauth')?.checked || undefined,
       acknowledged: ext ? true : undefined,
       authorization: ext ? ($('#nt-authz-note').value.trim()||'') : undefined})});
     closeModal(); toast(t('任务已创建'),'ok');

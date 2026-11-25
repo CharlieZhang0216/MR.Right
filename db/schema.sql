@@ -294,3 +294,12 @@ BEGIN
 END $$;
 ALTER TABLE traffic ADD COLUMN IF NOT EXISTS auth_context text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS traffic_trusted_task_idx ON traffic(task_id, id) WHERE source = 'egress';
+
+-- ============ 迁移: 任务级写操作预授权 (无人值守冷启动) ============
+-- approval.memory 需要「首次人工批准」才建立记忆, 无人值守时那一次必然
+-- expired: 实测无人批准的任务渗透意图 0~2 / 非 info 检出 0 / 矩阵全 pending。
+-- preauth_writes = 用户创建任务时显式声明「授权范围内写操作无需逐条审批」。
+-- 边界不放松: 仅作用于内置写类 HTTP 审批; egress scope ACL 仍在网络层默认
+-- 拒绝越界出网; deny 规则与自定义审批不受影响。默认 false, 旧任务行为不变。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS preauth_writes   boolean NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS preauth_writes_at timestamptz;

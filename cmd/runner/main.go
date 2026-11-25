@@ -555,7 +555,11 @@ const execDiscipline = `
     curl -s -i -X POST http://TARGET/auth/login -H 'Content-Type: application/json' -d '{"username":"U","password":"P"}'
   Read the Set-Cookie value from the printed response yourself, then send it literally in the NEXT bash call:
     curl -s -H 'Cookie: session_token=<captured-value>' http://TARGET/customers
-  A 302 + Set-Cookie = SUCCESS even if the jar is empty. Only "200 + login page re-rendered + NO Set-Cookie" = failure. Record the captured session as a kind="state" asset (value="session_token=<value>") so later rounds reuse it instead of re-logging-in.`
+  A 302 + Set-Cookie = SUCCESS even if the jar is empty. Only "200 + login page re-rendered + NO Set-Cookie" = failure. Record the captured session as a kind="state" asset (value="session_token=<value>") so later rounds reuse it instead of re-logging-in.
+- ★ AUTO-APPROVAL FORMAT for identity requests (login / register / send-code) — applies in EVERY phase, modeling and penetration alike: approval is exempted ONLY for a SINGLE literal curl command per bash call — one curl, no shell variables, no ';', '&&', pipes, no preceding cd/echo, no -o/-c/-D file output. Use a literal URL and a literal body, e.g.:
+    curl -s -i -X POST http://TARGET/api/auth/login -H 'Content-Type: application/json' -d '{"phone":"13800000001","password":"demo1234"}'
+  Send send-code, register and login as SEPARATE bash calls in that exact shape; read the code/token from each response, then use it literally in the NEXT call. Compound commands (BASE=...; curl ...; echo ...) are NOT auto-approved and stall on manual approval — never use them for identity requests. Other probes may still combine checks.
+  Only self-service identity routes qualify (/login, /auth/register, /api/v1/auth/send-code, ...). Admin/payment/internal namespaces and privilege fields (role, is_admin, ...) always require approval — do not try to disguise a privileged write as a login.`
 
 // ★ ADR-016 Phase A 建模方法论: 测试工程师视角的只读业务探查。
 // 与 deep 渗透方法论互斥(mode=model 时用本段)。产出回写为 model-* 资产,
@@ -565,9 +569,7 @@ const modelingMethodology = `
 == MODELING MODE methodology (Phase A: read-only business reconnaissance) ==
 You are a TEST ENGINEER mapping the application BEFORE any penetration testing. Do NOT attack, tamper, or exploit.
 LOW-RISK WRITES are allowed when needed to build the model: registering a SECOND test account (to learn the role matrix and cross-account surface) and creating minimal test objects (to learn object states/lifecycles) are permitted; record them as kind="state" assets. Do NOT delete, pay, transfer, or modify existing data.
-★ AUTO-APPROVAL FORMAT for identity requests (login / register / send-code): approval is exempted ONLY for a SINGLE literal curl command per bash call — one curl, no shell variables, no ';', '&&', pipes, no preceding cd/echo, no -o/-c/-D file output. Use literal URLs and a literal JSON body, e.g.:
-  curl -s -X POST http://TARGET/api/auth/login -H 'Content-Type: application/json' -d '{"phone":"13800000001","password":"demo1234"}'
-Send send-code, register and login as SEPARATE bash calls in that exact shape; read the code/token from each response, then use it literally in the next call. Compound commands (BASE=...; curl ...; echo ...) are NOT auto-approved and will stall on manual approval — do not use them for identity requests. Other write probes may still combine checks.
+Identity requests follow the AUTO-APPROVAL FORMAT in EXECUTION DISCIPLINE above (one literal curl per bash call).
 Work in this order, combining READ checks into single bash calls to save turns:
 1. AUTHENTICATE with known credentials (cookie jar AND Bearer token; note which the app honors). If no credentials work, map the unauthenticated surface and report that as a gap.
 2. HARVEST EVERY ENTRY: fetch the root page and EVERY navigation link INCLUDING dropdown/"More" menus — extract ALL href/src/action attributes from the HTML (hidden entries like /graphql or /admin often live in dropdowns). Fetch each linked page.
