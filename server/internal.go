@@ -211,11 +211,12 @@ func (s *Server) internalPrecheck(w http.ResponseWriter, r *http.Request) {
 	d := guard.EvaluateCommand(s.loadRules(ctx, "tool_input"), req.Command)
 	// 任务级预授权: 用户创建任务时显式声明授权范围内写操作免逐条审批。
 	// 只放行内置写类 HTTP 审批; deny/自定义审批/越界出网均不受影响。
+	var intentTask, intentMode string
 	if req.IntentID != "" {
-		var taskID string
-		_ = s.pool.QueryRow(ctx, `SELECT task_id FROM intents WHERE id=$1`, req.IntentID).Scan(&taskID)
-		if applyPreauthorizedWrite(&d, s.taskPreauthWrites(ctx, taskID)) {
-			s.logActivity(ctx, taskID, req.IntentID, "system", map[string]any{
+		_ = s.pool.QueryRow(ctx, `SELECT task_id, mode FROM intents WHERE id=$1`, req.IntentID).
+			Scan(&intentTask, &intentMode)
+		if applyPreauthorizedWrite(&d, s.taskPreauthWrites(ctx, intentTask)) {
+			s.logActivity(ctx, intentTask, req.IntentID, "system", map[string]any{
 				"msg": "write auto-approved (task preauthorization)",
 				"rule": d.Rule, "command": truncateStr(req.Command, 200),
 			})
@@ -227,12 +228,11 @@ func (s *Server) internalPrecheck(w http.ResponseWriter, r *http.Request) {
 	// 在第一步就卡审批 → 拿不到会话 → 整条链断电(见 identityWriteExemptForMode)。
 	// 业务写、复杂 shell、文件输出、敏感路由、自定义审批及 deny 均不受影响。
 	if req.IntentID != "" && modelingWriteApprovalWhitelisted(d.Action, d.Rule, req.Command) {
-		var mode string
-		_ = s.pool.QueryRow(ctx, `SELECT mode FROM intents WHERE id=$1`, req.IntentID).Scan(&mode)
-		if identityWriteExemptForMode(mode) {
-			s.logActivity(ctx, "", req.IntentID, "system", map[string]any{
+		if identityWriteExemptForMode(intentMode) {
+			// 留痕必须带 task_id, 否则按任务查审计链看不到这次自动放行。
+			s.logActivity(ctx, intentTask, req.IntentID, "system", map[string]any{
 				"msg":  "identity write auto-approved (low-risk literal request)",
-				"rule": d.Rule, "mode": mode, "command": truncateStr(req.Command, 200),
+				"rule": d.Rule, "mode": intentMode, "command": truncateStr(req.Command, 200),
 			})
 			d.Action = "allow"
 		}
