@@ -45,7 +45,7 @@ missing = sorted(k for k in keys if k not in en_keys)
 CJK = re.compile(r"[一-鿿]")
 dynamic = set()
 # 映射表内的中文字面量(键或值)一律视为已引用
-for tbl in ("CELL_KIND", "DIM_LABEL", "BLOCK_KIND", "EVIDENCE_ROLE", "NOTIFY_KIND_LABEL", "NOTIFY_EVENT_LABEL", "NOTIFY_STATUS_LABEL", "SYS_MSG", "SYS_MSG_ENUM", "SYS_MSG_PREFIX", "SYS_MSG_RES"):
+for tbl in ("CELL_KIND", "DIM_LABEL", "BLOCK_KIND", "EVIDENCE_ROLE", "NOTIFY_KIND_LABEL", "NOTIFY_EVENT_LABEL", "NOTIFY_STATUS_LABEL", "ACT_KIND_LABEL", "SYS_MSG", "SYS_MSG_ENUM", "SYS_MSG_PREFIX", "SYS_MSG_RES"):
     m = re.search(r"^const " + tbl + r"\s*=\s*[\{\[]", html, re.M)
     if not m:
         continue

@@ -23,7 +23,7 @@ new vm.Script(inlineScript, { filename: 'index.html' });
 const lines = inlineScript.split('\n');
 
 function declaration(name) {
-  const start = lines.findIndex(line => line.startsWith(`function ${name}(`));
+  const start = lines.findIndex(line => line.startsWith(`function ${name}(`) || line.startsWith(`async function ${name}(`));
   assert.notEqual(start, -1, `missing production function ${name}`);
   if (lines[start].trimEnd().endsWith('}')) return lines[start];
   // 函数体含缩进 '}' 与模板串, 逐行匹配闭合不可靠。
@@ -397,6 +397,8 @@ test('MTX-05: unknown system message payload is escaped, never executed', () => 
   // 渲染层: default 分支必须 esc 后再插入
   const d = { kind: 'system', ts: Date.now(), payload: { msg: payloads[0] } };
   const rc = ctxWith({}, []);
+  vm.runInContext(constant('ACT_KIND_LABEL'), rc);
+  vm.runInContext(declaration('actKindLabel'), rc);
   vm.runInContext(declaration('renderEvent'), rc);
   rc.document = { createElement: () => ({ dataset: {}, classList: { add() {} }, set innerHTML(v) { this._h = v; }, get innerHTML() { return this._h; } }) };
   const el = vm.runInContext('renderEvent', rc)(d);
@@ -430,6 +432,8 @@ test('MTX-08: BLOCK_KIND covers every runner guard kind with distinct labels', (
 test('MTX-08: observation renders the kind-specific label, unknown kind falls back', () => {
   const rc = ctxWith({}, []);
   vm.runInContext(constant('BLOCK_KIND'), rc);
+  vm.runInContext(constant('ACT_KIND_LABEL'), rc);
+  vm.runInContext(declaration('actKindLabel'), rc);
   vm.runInContext(declaration('renderEvent'), rc);
   rc.document = { createElement: () => ({ dataset: {}, classList: { add() {} }, set innerHTML(v) { this._h = v; }, get innerHTML() { return this._h; } }) };
   const render = vm.runInContext('renderEvent', rc);
@@ -459,6 +463,8 @@ test('MTX-08: block labels are localized in EN with no Chinese residue', () => {
     return vars ? out.replace(/\{(\w+)\}/g, (_, k) => vars[k]) : out;
   };
   vm.runInContext(constant('BLOCK_KIND'), rc);
+  vm.runInContext(constant('ACT_KIND_LABEL'), rc);
+  vm.runInContext(declaration('actKindLabel'), rc);
   vm.runInContext(declaration('renderEvent'), rc);
   rc.document = { createElement: () => ({ dataset: {}, classList: { add() {} }, set innerHTML(v) { this._h = v; }, get innerHTML() { return this._h; } }) };
   const render = vm.runInContext('renderEvent', rc);
@@ -970,4 +976,161 @@ test('MTX-13: delivery history separates state from cause and offers retry', () 
   const gated = inlineScript.match(/d\.status==='failed'\?`<button[^`]{0,120}retryDelivery/);
   assert.ok(gated, 'retry must only appear on failed deliveries');
   assert.ok(/esc\(truncate\(d\.last_error\|\|'',60\)\)/.test(inlineScript), 'error text must be escaped and truncated');
+});
+
+// ---------- 14. 活动流: 服务端检索 + 按天分组 + 未读播报 ----------
+//
+// 活动流默认窗口只有最近 500 条。前端曾在窗口内做 kind 过滤 —— 窗口外的
+// 事件根本不存在, 用户搜不到会误判「worker 没执行过」。P2-8 把检索/筛选
+// 全部搬到服务端后, 前端契约有三条红线:
+//   1. 筛选变化必须重查服务端, 绝不就地过滤已加载窗口;
+//   2. 命中数(matched)与全量(total)分开说, 不拿窗口行数冒充;
+//   3. 用户回看历史时新事件只计未读, 不抢滚动条; 未读横幅必须可操作。
+
+function actCtx(cache = {}) {
+  const c = ctxWith(cache, ['esc', 'truncate', 'num']);
+  vm.runInContext(constant('ACT_KIND_LABEL'), c);
+  for (const n of ['actKindLabel', 'activityQuery', 'activityCountLabel',
+    'activityDayGroups', 'activityDayLabel', 'unreadBanner',
+    'activityFilterState', 'activityFiltered']) {
+    vm.runInContext(declaration(n), c);
+  }
+  return c;
+}
+
+test('MTX-14: activityQuery sends filters to the server and omits empty ones', () => {
+  const c = actCtx();
+  const fn = vm.runInContext('activityQuery', c);
+  const qs = fn({ kind: 'tool_call', q: ' sqlmap ', since: '', until: '' }, 500, 8);
+  const p = new URLSearchParams(qs);
+  assert.equal(p.get('kind'), 'tool_call');
+  assert.equal(p.get('q'), 'sqlmap', 'q must be trimmed');
+  assert.equal(p.get('limit'), '500');
+  assert.equal(p.get('before'), '8');
+  assert.ok(!p.has('since') && !p.has('until'), 'empty filters must not be sent');
+  // 全空时不下发无意义参数
+  const empty = new URLSearchParams(fn({}, 0, 0));
+  assert.equal(empty.toString(), '');
+  // null 安全
+  assert.equal(new URLSearchParams(fn(null, 100)).get('limit'), '100');
+});
+
+test('MTX-14: matched and total are reported honestly, never conflated', () => {
+  const c = actCtx();
+  const fn = vm.runInContext('activityCountLabel', c);
+  const meta = { total: 12000, matched: 3, items: new Array(3) };
+  const filtered = fn(meta, true);
+  assert.ok(filtered.includes('3'), 'must show the filter hit count');
+  assert.ok(filtered.includes('12,000'), 'must show the full task count');
+  assert.ok(filtered.includes('命中'), 'filtered mode must be labelled as hits');
+  const plainLabel = fn({ total: 12000, items: new Array(500) }, false);
+  assert.ok(plainLabel.includes('500') && plainLabel.includes('12,000'));
+  assert.ok(!plainLabel.includes('命中'), 'unfiltered mode must not claim hits');
+  // 窗口行数(500)绝不能冒充命中数
+  assert.ok(!fn({ total: 12000, matched: 3, items: new Array(500) }, true).startsWith('命中 500'));
+  assert.ok(fn(null, true).includes('0'), 'missing meta must degrade to zero, not crash');
+});
+
+test('MTX-14: day groups follow the calendar, ascending, without dropping events', () => {
+  const c = actCtx();
+  const fn = vm.runInContext('activityDayGroups', c);
+  const d1 = new Date(2026, 10, 25, 23, 59).getTime();
+  const d2 = new Date(2026, 10, 26, 0, 1).getTime();
+  const items = [
+    { id: 1, ts: d1 }, { id: 2, ts: d1 + 1000 },
+    { id: 3, ts: d2 }, { id: 4, ts: d2 + 1000 },
+  ];
+  const g = plain(fn(items));
+  assert.equal(g.length, 2, 'crossing midnight must split into two days');
+  assert.equal(g[0].day, '2026-11-25');
+  assert.equal(g[1].day, '2026-11-26');
+  assert.deepEqual(g[0].items.map(x => x.id), [1, 2]);
+  assert.deepEqual(g[1].items.map(x => x.id), [3, 4]);
+  // 不吞数据 / null 安全
+  assert.deepEqual(plain(fn(null)), []);
+  assert.equal(plain(fn([{ id: 9 }])).length, 1, 'an event without ts must still surface');
+});
+
+test('MTX-14: today and yesterday get relative labels, older days stay factual', () => {
+  const c = actCtx();
+  const fn = vm.runInContext('activityDayLabel', c);
+  const k = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  const now = new Date();
+  assert.equal(fn(k(now)), '今天');
+  assert.equal(fn(k(new Date(now.getTime() - 86400000))), '昨天');
+  assert.equal(fn('2026-01-05'), '2026-01-05', 'older days must show the factual date');
+});
+
+test('MTX-14: the unread banner is actionable, and zero unread renders nothing', () => {
+  const c = actCtx();
+  const fn = vm.runInContext('unreadBanner', c);
+  assert.equal(fn(0), '');
+  assert.equal(fn(null), '');
+  assert.equal(fn(-2), '');
+  const html = fn(7);
+  assert.ok(html.includes('7'), 'the count must be visible');
+  assert.ok(html.includes('回到最新'), 'the banner must offer the jump action');
+  assert.ok(html.includes('jumpToLatest()'), 'the action must be wired');
+});
+
+test('MTX-14: kind labels cover known kinds and keep unknown ones raw', () => {
+  const c = actCtx();
+  const fn = vm.runInContext('actKindLabel', c);
+  assert.equal(fn('tool_call'), '工具调用');
+  assert.equal(fn('observation'), '执行结果');
+  assert.equal(fn('future_kind'), 'future_kind', 'backend-added kinds must surface, not vanish');
+  assert.equal(fn(''), '—');
+});
+
+test('MTX-14: filter state derives from the cache, unknown fields never leak', () => {
+  const c = actCtx({ actFilter: { kind: 'plan', q: 'admin' } });
+  const st = plain(vm.runInContext('activityFilterState', c)());
+  assert.deepEqual(st, { kind: 'plan', q: 'admin', since: '', until: '' });
+  assert.equal(vm.runInContext('activityFiltered', c)(), true);
+  const c2 = actCtx({});
+  assert.equal(vm.runInContext('activityFiltered', c2)(), false);
+});
+
+test('MTX-14: filter changes requery the server, never filter the loaded window', () => {
+  // 生产源码硬契约: applyActivityFilter 必须走 reloadActivity(服务端重查),
+  // 不得存在旧的就地 display 过滤函数。
+  assert.ok(!/function filterEvents\(/.test(inlineScript), 'the in-window display filter must be gone');
+  const apply = declaration('applyActivityFilter');
+  assert.ok(/await reloadActivity\(\)/.test(apply), 'applying a filter must reload from the server');
+  const reload = declaration('reloadActivity');
+  assert.ok(/activityQuery\(activityFilterState\(\)/.test(reload), 'reload must carry the filter state to the server');
+  assert.ok(!/\.style\.display=/.test(reload), 'reload must not hide rows locally');
+});
+
+test('MTX-14: live events never steal the scrollbar while the user reads history', () => {
+  // SSE 追帧契约: 只有「自动滚动开 且 本来就贴近底部」才追帧;
+  // 否则计入未读。关键字/时间窗筛选下新帧命中与否只有服务端知道, 一律计未读。
+  assert.ok(/nearBottom/.test(inlineScript), 'bottom proximity must gate auto-scroll');
+  assert.ok(/auto && nearBottom/.test(inlineScript), 'auto-scroll must require both conditions');
+  assert.ok(/CUR\.cache\.actUnread=\(Number\(CUR\.cache\.actUnread\)\|\|0\)\+1/.test(inlineScript),
+    'unread must accumulate instead of scrolling');
+  const jump = declaration('jumpToLatest');
+  assert.ok(/actUnread=0/.test(jump), 'jumping must clear the unread count');
+  assert.ok(/await reloadActivity\(\)/.test(jump), 'jumping must refetch the latest window');
+});
+
+test('MTX-14: backward paging prepends without moving the viewport or shrinking matched', () => {
+  const src = declaration('loadEarlierActivity');
+  assert.ok(/activityQuery\(activityFilterState\(\), 500, meta\.oldest_id\)/.test(src),
+    'paging must anchor on oldest_id');
+  assert.ok(/older\.concat\(CUR\.cache\.tacts/.test(src), 'older events must be prepended');
+  assert.ok(/prevTop\+\(box\.scrollHeight-prevH\)/.test(src), 'viewport must stay put after prepend');
+  assert.ok(/has_more:page\.has_more, oldest_id:page\.oldest_id/.test(src),
+    'paging must only move the window boundary, never rewrite matched/total');
+  assert.ok(!/matched:/.test(src), 'matched must not be recomputed client-side');
+});
+
+test('MTX-14: the kind dropdown follows the data, not a hardcoded list', () => {
+  // 选项 = 语义表 ∪ 实际数据里出现的 kind。后端新增类型自动出现, 不吞。
+  const pane = declaration('paneActivity');
+  assert.ok(/kinds\.add\(a\.kind\)/.test(pane), 'observed kinds must join the dropdown');
+  assert.ok(!/\['plan','tool_call','observation'/.test(pane), 'the hardcoded kind list must be gone');
+  // 检索输入与按钮存在
+  assert.ok(/id="ev-q"/.test(pane), 'keyword input missing');
+  assert.ok(/applyActivityFilter\(\)/.test(pane), 'search action missing');
 });

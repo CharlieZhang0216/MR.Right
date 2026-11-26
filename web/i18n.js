@@ -706,4 +706,20 @@ window.I18N_EN = {
     "Egress refused by the platform (SSRF guard): the target address or a redirect is not allowed. Check the channel address.",
   "渠道返回业务错误：地址或加签可能失效，请核对渠道配置。":
     "The channel returned a business error: the address or signing secret may be invalid. Verify the channel configuration.",
+
+  // ---- 活动流增强(P2-8): kind 语义 / 检索 / 按天分组 / 未读 ----
+  "规划": "Plan",
+  "工具调用": "Tool call",
+  "执行结果": "Observation",
+  "发现回写": "Writeback",
+  "审批裁决": "Approval decision",
+  "任务收尾": "Finish",
+  "系统": "System",
+  "错误": "Error",
+  "搜索命令 / 输出 / 目标…": "Search commands / output / targets…",
+  "检索": "Search",
+  "今天": "Today",
+  "昨天": "Yesterday",
+  "加载更早": "Load earlier",
+  "{n} 条新播报 · 回到最新": "{n} new events · Jump to latest",
 };

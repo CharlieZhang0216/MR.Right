@@ -224,12 +224,53 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// taskActivity: ★ P2-8 服务端筛选/检索/翻页。
+// 响应从裸数组升级为对象 {items,total,matched,has_more,oldest_id}:
+//   - total   = 任务全量事件数(不受筛选影响);
+//   - matched = kind/q/时间窗筛选后的命中数(不含翻页边界);
+//   - items   = 当前窗口(时间升序), has_more 表示窗口外还有更早的命中。
+//
+// 取窗方向: after>0 是增量追帧(SSE 断线补洞), 从水位向后取 ASC;
+// 否则取「最近 limit 条」(DESC 取满再反转), before>0 时向更早翻页。
 func (s *Server) taskActivity(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	after := atoi64(r.URL.Query().Get("after"))
-	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, intent_id, kind, payload, created_at FROM activity WHERE task_id=$1 AND id>$2 ORDER BY id LIMIT 500`,
-		id, after)
+	get := r.URL.Query().Get
+	f, err := parseActivityFilter(get)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	f.TaskID = r.PathValue("id")
+	ctx := r.Context()
+
+	var total int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM activity WHERE task_id=$1`, f.TaskID).Scan(&total); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// matched 只含内容筛选(kind/q/时间窗), 不含 after/before 翻页边界 ——
+	// 否则「加载更早」每翻一页命中数就变小, 用户会以为事件丢了。
+	pageless := f
+	pageless.After, pageless.Before = 0, 0
+	filterClause, filterArgs := buildActivityWhere(pageless, 1)
+	matched := total
+	if filterClause != "" {
+		if err := s.pool.QueryRow(ctx,
+			`SELECT count(*) FROM activity WHERE task_id=$1`+filterClause,
+			append([]any{f.TaskID}, filterArgs...)...).Scan(&matched); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+
+	where, args := buildActivityWhere(f, 1)
+	dir := "DESC"
+	if f.After > 0 {
+		dir = "ASC"
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, intent_id, kind, payload, created_at FROM activity WHERE task_id=$1`+where+
+			` ORDER BY id `+dir+` LIMIT `+strconv.Itoa(f.Limit),
+		append([]any{f.TaskID}, args...)...)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -246,7 +287,32 @@ func (s *Server) taskActivity(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, map[string]any{"id": aid, "intent_id": intentID, "kind": kind, "payload": jsonRaw(payload), "ts": ts.UnixMilli()})
 	}
-	writeJSON(w, 200, out)
+	if dir == "DESC" {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	var oldest int64
+	if len(out) > 0 {
+		oldest = out[0]["id"].(int64)
+	}
+	// has_more: 窗口外是否还有更早的命中(向旧翻页是否还有页)。
+	// ★ 内容筛选子句必须作用于本查询, 否则「筛选后只有一页」也会显示
+	// 「加载更早」, 点开却是别的事件 —— 翻页边界与命中口径就错位了。
+	hasMore := false
+	if oldest > 0 {
+		olderClause, olderArgs := buildActivityWhere(pageless, 2)
+		var n int
+		if err := s.pool.QueryRow(ctx,
+			`SELECT count(*) FROM activity WHERE task_id=$1 AND id < $2`+olderClause,
+			append([]any{f.TaskID, oldest}, olderArgs...)...).Scan(&n); err == nil {
+			hasMore = n > 0
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"items": out, "total": total, "matched": matched,
+		"has_more": hasMore, "oldest_id": oldest,
+	})
 }
 
 func (s *Server) taskAssets(w http.ResponseWriter, r *http.Request) {

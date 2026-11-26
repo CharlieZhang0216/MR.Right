@@ -276,6 +276,7 @@ hr.sep{border:0;border-top:1px solid var(--bd);margin:var(--sp-4) 0}
 .tab.on .n{background:var(--acc-bg);color:var(--acc)}
 /* ============================================================ 活动流 */
 .stream{font-family:var(--mono);font-size:var(--fs-xs);background:var(--bg);max-height:min(60vh,620px);overflow-y:auto;padding:var(--sp-3)}
+.ev-day{position:sticky;top:0;z-index:1;background:var(--bg-2);border-bottom:1px solid var(--bd);padding:3px var(--sp-2);margin:var(--sp-2) 0 var(--sp-1);font-size:var(--fs-xs);letter-spacing:.04em}
 .ev{padding:7px var(--sp-3);border-radius:var(--r-md);margin-bottom:3px;border-left:2px solid transparent;word-break:break-word}
 .ev:hover{background:var(--bg-2)}
 .ev-h{display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap}
@@ -1607,16 +1608,19 @@ async function loadTaskCounts(tid){
     api('/api/approvals').catch(()=>[]),
     api(`/api/tasks/${tid}/assets`).catch(()=>[]),
     api(`/api/traffic?task_id=${tid}`).catch(()=>({items:[]})),
-    api(`/api/tasks/${tid}/activity`).catch(()=>[]),
+    api(`/api/tasks/${tid}/activity`).catch(()=>({items:[]})),
     api(`/api/tasks/${tid}/model`).catch(()=>({has_model:false})),
     api(`/api/tasks/${tid}/plan`).catch(()=>({has_plan:false}))]);
-  CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=(tr&&tr.items)||[]; CUR.cache.tmeta=tr||{}; CUR.cache.tacts=acts;
+  const actItems=(acts&&acts.items)||[];
+  CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=(tr&&tr.items)||[]; CUR.cache.tmeta=tr||{};
+  CUR.cache.tacts=actItems; CUR.cache.tactMeta=acts||{};
   CUR.cache.tmodel=mdl||{has_model:false}; CUR.cache.tplan=pln||{has_plan:false};
   CUR.cache.tappr=(ap||[]).filter(x=>x.task_id===tid);
-  CUR.cache.intents=extractIntents(acts);
+  CUR.cache.intents=extractIntents(actItems);
   const set=(k,v)=>{ const el=$(`.n[data-tn="${k}"]`); if(el){ el.textContent=v; el.classList.toggle('hidden',!v); } };
   set('findings',f.length); set('assets',as.length); set('traffic',(tr&&tr.total)||0);
-  set('approvals',CUR.cache.tappr.length); set('activity',acts.length); set('intents',CUR.cache.intents.length);
+  // 活动角标用服务端全量, 不拿窗口行数冒充
+  set('approvals',CUR.cache.tappr.length); set('activity',(acts&&acts.total)||actItems.length); set('intents',CUR.cache.intents.length);
   if(CUR.view==='task_detail') renderTaskPane();
 }
 function extractIntents(acts){
@@ -1855,43 +1859,169 @@ function severityBars(sev,total){
       <span class="tr"><span class="fl" style="width:${(sev[k]/total*100).toFixed(1)}%;background:${SEV_COLOR[k]}"></span></span>
       <span class="n">${sev[k]}</span></div>`).join('');
 }
+/* ============================================================
+   活动流(P2-8 增强)
+   ★ 检索/筛选一律走服务端全量: 默认窗口只有最近 500 条, 在窗口里做
+     子串过滤会把「窗口外」伪装成「没发生过」—— 与流量检索同一条诚实性红线。
+   ★ 未读计数: 用户往上翻历史时, 新事件只计数不打断; 「回到最新」才追帧。
+   ============================================================ */
+const ACT_KIND_LABEL = {
+  plan:'规划', tool_call:'工具调用', observation:'执行结果', writeback:'发现回写',
+  approval_wait:'等待审批', approval:'审批裁决', finish:'任务收尾', system:'系统', error:'错误',
+};
+function actKindLabel(k){ return ACT_KIND_LABEL[k]?t(ACT_KIND_LABEL[k]):(k||'—'); }
+/* activityQuery: 组装服务端查询串。空值一律省略, 不下发无意义参数。 */
+function activityQuery(f, limit, beforeID){
+  const p=new URLSearchParams();
+  for(const k of ['kind','q','since','until']){
+    const v=String((f&&f[k])==null?'':f[k]).trim();
+    if(v) p.set(k, v);
+  }
+  if(limit) p.set('limit', String(limit));
+  if(beforeID) p.set('before', String(beforeID));
+  return p.toString();
+}
+/* activityCountLabel: 命中数(筛选后全量) 与 任务全量分开说, 不拿窗口行数冒充。 */
+function activityCountLabel(meta, filtered){
+  const total=Number(meta&&meta.total)||0;
+  const win=(meta&&meta.items||[]).length;
+  if(filtered){
+    const m=Number(meta&&meta.matched)||0;
+    return t('命中 {m} 条 / 全量 {n} 条（本页 {w} 条）',{m:num(m),n:num(total),w:num(win)});
+  }
+  return t('本页 {w} 条 / 全量 {n} 条',{w:num(win),n:num(total)});
+}
+/* activityDayGroups: 按本地日历天分组(升序), 跨天任务不再是一锅时间戳。 */
+function activityDayGroups(items){
+  const list=Array.isArray(items)?items:[];
+  const groups=[]; const byDay=new Map();
+  list.forEach(a=>{
+    const d=new Date(a&&a.ts||0);
+    const key=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+    if(!byDay.has(key)){ const g={day:key, items:[]}; byDay.set(key,g); groups.push(g); }
+    byDay.get(key).items.push(a);
+  });
+  return groups;
+}
+function activityDayLabel(day){
+  const today=new Date(); const k=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+  if(day===k(today)) return t('今天');
+  const y=new Date(today.getTime()-86400000);
+  if(day===k(y)) return t('昨天');
+  return day;
+}
+/* unreadBanner: 未读播报必须可操作(回到最新), 不是装饰性数字。 */
+function unreadBanner(n){
+  const c=Number(n)||0;
+  if(c<=0) return '';
+  return `<button class="btn btn-sm btn-primary" id="unread-jump" onclick="jumpToLatest()">${t('{n} 条新播报 · 回到最新',{n:num(c)})}</button>`;
+}
+function activityFilterState(){
+  const f=CUR.cache.actFilter||{};
+  return {kind:f.kind||'', q:f.q||'', since:f.since||'', until:f.until||''};
+}
+function activityFiltered(){
+  const f=activityFilterState();
+  return !!(f.kind||f.q||f.since||f.until);
+}
 function paneActivity(){
+  const f=activityFilterState();
+  const meta=CUR.cache.tactMeta||{};
+  // kind 选项 = 已知语义表 ∪ 数据里实际出现的 kind(后端/runner 新增类型自动跟随, 不吞)
+  const kinds=new Set(Object.keys(ACT_KIND_LABEL));
+  (CUR.cache.tacts||[]).forEach(a=>{ if(a&&a.kind) kinds.add(a.kind); });
   return `<div class="card-h">
       <h3>${ic('activity','ic ic-sm')}${t('实时活动流')}</h3>
       <span class="dim" id="stream-state">${CUR.es?t('实时连接中'):t('已加载历史')}</span>
       <div class="sp"></div>
+      <span id="unread-box">${unreadBanner(CUR.cache.actUnread)}</span>
       <label class="sw" style="margin-right:var(--sp-2)"><input type="checkbox" id="auto-scroll" checked><span class="track"></span><span class="txt">${t('自动滚动')}</span></label>
       <div class="filters">
-        <select class="sel" id="ev-filter" onchange="filterEvents()">
+        <select class="sel" id="ev-filter" onchange="applyActivityFilter()">
           <option value="">${t('全部事件')}</option>
-          ${['plan','tool_call','observation','writeback','approval_wait','finish','system','error'].map(k=>`<option value="${k}">${k}</option>`).join('')}
+          ${Array.from(kinds).map(k=>`<option value="${esc(k)}" ${f.kind===k?'selected':''}>${esc(actKindLabel(k))}</option>`).join('')}
         </select>
+        <input class="inp" id="ev-q" style="width:200px" placeholder="${t('搜索命令 / 输出 / 目标…')}" value="${esc(f.q)}"
+          onkeydown="if(event.key==='Enter')applyActivityFilter()">
       </div>
+      <button class="btn btn-sm" onclick="applyActivityFilter()">${ic('search','ic ic-sm')}${t('检索')}</button>
       <button class="btn btn-sm" onclick="reloadActivity()">${ic('refresh','ic ic-sm')}${t('重载')}</button>
     </div>
-    <div class="stream" id="stream"></div>`;
+    <div class="dim" id="act-count" style="padding:0 var(--sp-4) var(--sp-1)">${esc(activityCountLabel(meta, activityFiltered()))}</div>
+    <div class="stream" id="stream"></div>
+    <div id="act-more" style="padding:var(--sp-2) var(--sp-4)">${meta.has_more?`<button class="btn btn-sm" onclick="loadEarlierActivity()">${t('加载更早')}</button>`:''}</div>`;
+}
+/* renderActivityStream: 按天分组渲染。日期分隔是数据事实, 不掺推断。 */
+function renderActivityStream(box, items){
+  box.innerHTML='';
+  activityDayGroups(items).forEach(g=>{
+    const sep=document.createElement('div');
+    sep.className='ev-day dim'; sep.dataset.day=g.day; sep.textContent=activityDayLabel(g.day);
+    box.appendChild(sep);
+    g.items.forEach(a=>box.appendChild(renderEvent(a)));
+  });
 }
 async function reloadActivity(){
   const tid=CUR.taskId;
-  const acts=await api(`/api/tasks/${tid}/activity`).catch(()=>[]);
-  CUR.cache.tacts=acts; CUR.cache.intents=extractIntents(acts);
+  const qs=activityQuery(activityFilterState(), 500);
+  let meta;
+  try{ meta=await api(`/api/tasks/${tid}/activity?${qs}`); }
+  catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
+  const acts=(meta&&meta.items)||[];
+  CUR.cache.tacts=acts; CUR.cache.tactMeta=meta||{}; CUR.cache.intents=extractIntents(acts);
+  CUR.cache.actUnread=0;
   const box=$('#stream'); if(!box) return;
-  box.innerHTML=''; box.dataset.bound='1';
-  acts.forEach(a=>box.appendChild(renderEvent(a)));
-  const n=$('.n[data-tn="activity"]'); if(n){ n.textContent=acts.length; n.classList.toggle('hidden',!acts.length); }
-  filterEvents(); box.scrollTop=box.scrollHeight;
+  box.dataset.bound='1';
+  renderActivityStream(box, acts);
+  updateActivityChrome();
+  box.scrollTop=box.scrollHeight;
+}
+/* applyActivityFilter: kind/q 变化一律重查服务端, 绝不在窗口内就地过滤。 */
+async function applyActivityFilter(){
+  const sel=$('#ev-filter'), q=$('#ev-q');
+  CUR.cache.actFilter={kind:sel?sel.value:'', q:q?q.value.trim():''};
+  await reloadActivity();
+}
+/* loadEarlierActivity: 向旧翻页,  prepend 且保持用户视口不跳动。 */
+async function loadEarlierActivity(){
+  const meta=CUR.cache.tactMeta||{};
+  if(!meta.has_more||!meta.oldest_id) return;
+  const qs=activityQuery(activityFilterState(), 500, meta.oldest_id);
+  let page;
+  try{ page=await api(`/api/tasks/${CUR.taskId}/activity?${qs}`); }
+  catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
+  const older=(page&&page.items)||[];
+  if(!older.length) return;
+  CUR.cache.tacts=older.concat(CUR.cache.tacts||[]);
+  // 翻页只移动窗口边界, 命中/全量口径不变
+  CUR.cache.tactMeta=Object.assign({}, meta, {has_more:page.has_more, oldest_id:page.oldest_id});
+  CUR.cache.intents=extractIntents(CUR.cache.tacts);
+  const box=$('#stream'); if(!box) return;
+  const prevH=box.scrollHeight, prevTop=box.scrollTop;
+  renderActivityStream(box, CUR.cache.tacts);
+  box.scrollTop=prevTop+(box.scrollHeight-prevH);
+  updateActivityChrome();
+}
+/* updateActivityChrome: 计数行/翻页按钮/未读横幅/角标一次刷新。 */
+function updateActivityChrome(){
+  const meta=CUR.cache.tactMeta||{};
+  const cnt=$('#act-count'); if(cnt) cnt.textContent=activityCountLabel(meta, activityFiltered());
+  const more=$('#act-more');
+  if(more) more.innerHTML=meta.has_more?`<button class="btn btn-sm" onclick="loadEarlierActivity()">${t('加载更早')}</button>`:'';
+  const ub=$('#unread-box'); if(ub) ub.innerHTML=unreadBanner(CUR.cache.actUnread);
+  const n=$('.n[data-tn="activity"]');
+  if(n){ const v=Number(meta.total)||(CUR.cache.tacts||[]).length; n.textContent=v; n.classList.toggle('hidden',!v); }
+}
+/* jumpToLatest: 清未读、追到最新帧并滚到底。 */
+async function jumpToLatest(){
+  CUR.cache.actUnread=0;
+  await reloadActivity();
 }
 function bindStreamPane(){
   const box=$('#stream'); if(!box||box.dataset.bound) return;
   box.dataset.bound='1';
-  (CUR.cache.tacts||[]).forEach(a=>box.appendChild(renderEvent(a)));
+  renderActivityStream(box, CUR.cache.tacts||[]);
   box.scrollTop=box.scrollHeight;
-  filterEvents();
-}
-function filterEvents(){
-  const f=$('#ev-filter'); if(!f) return;
-  const v=f.value;
-  $$('#stream .ev').forEach(el=>{ el.style.display=(!v||el.dataset.kind===v)?'':'none'; });
 }
 function connectStream(tid){
   if(CUR.es) CUR.es.close();
@@ -1902,14 +2032,47 @@ function connectStream(tid){
   es.addEventListener('activity', e=>{
     let d; try{ d=JSON.parse(e.data); }catch(err){ return; }
     if(seen.has(d.id)) return; seen.add(d.id);
-    const box=$('#stream');
-    if(box && CUR.taskTab==='activity'){
-      box.appendChild(renderEvent(d));
-      if($('#auto-scroll')&&$('#auto-scroll').checked) box.scrollTop=box.scrollHeight;
-    }
-    const st=$('#stream-state'); if(st) st.textContent=t('实时连接中');
     if(!CUR.cache.tacts) CUR.cache.tacts=[];
     CUR.cache.tacts.push(d);
+    // 全量口径随实时帧递增(服务端 total 是查询时刻的快照)
+    if(CUR.cache.tactMeta) CUR.cache.tactMeta.total=(Number(CUR.cache.tactMeta.total)||0)+1;
+    const box=$('#stream');
+    if(box && CUR.taskTab==='activity'){
+      // 筛选态下, 不匹配当前筛选的帧只进缓存不上屏 —— 命中口径以服务端为准,
+      // 不在前端伪造 matched。
+      const f=activityFilterState();
+      const show=!f.kind||d.kind===f.kind;
+      const nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<80;
+      const auto=$('#auto-scroll')&&$('#auto-scroll').checked;
+      if(show && (f.q||f.since||f.until)){
+        // 关键字/时间窗筛选下新帧是否命中只有服务端知道 —— 计入未读, 交给
+        // 「回到最新」重查, 不猜测。
+        CUR.cache.actUnread=(Number(CUR.cache.actUnread)||0)+1;
+        updateActivityChrome();
+      }else if(show){
+        // 跨天追加日期分隔(当天首帧)
+        const groups=activityDayGroups([d]);
+        const day=groups.length?groups[0].day:'';
+        const seps=box.querySelectorAll('.ev-day');
+        const last=seps.length?seps[seps.length-1].dataset.day:'';
+        if(day && day!==last){
+          const sep=document.createElement('div');
+          sep.className='ev-day dim'; sep.dataset.day=day; sep.textContent=activityDayLabel(day);
+          box.appendChild(sep);
+        }
+        box.appendChild(renderEvent(d));
+        if(auto && nearBottom){ box.scrollTop=box.scrollHeight; }
+        else{
+          // 用户在回看历史: 只计未读, 绝不抢滚动条
+          CUR.cache.actUnread=(Number(CUR.cache.actUnread)||0)+1;
+          updateActivityChrome();
+        }
+      }else{
+        CUR.cache.actUnread=(Number(CUR.cache.actUnread)||0)+1;
+        updateActivityChrome();
+      }
+    }
+    const st=$('#stream-state'); if(st) st.textContent=t('实时连接中');
     refreshLightCounts();
   });
   es.addEventListener('task', e=>{
@@ -1930,7 +2093,7 @@ function refreshLightCounts(){
   clearTimeout(_lcT);
   _lcT=setTimeout(()=>{
     const set=(k,v)=>{ const el=$(`.n[data-tn="${k}"]`); if(el){ el.textContent=v; el.classList.toggle('hidden',!v); } };
-    set('activity',(CUR.cache.tacts||[]).length);
+    set('activity',Number((CUR.cache.tactMeta||{}).total)||(CUR.cache.tacts||[]).length);
   },800);
 }
 function renderEvent(d){
@@ -1968,7 +2131,7 @@ function renderEvent(d){
       body=`<div class="ev-b dim">${esc(p.msg?sysMsg(p.msg):truncate(JSON.stringify(p),200))}
         ${p.objective?`<div style="color:var(--tx-2);margin-top:2px">${esc(truncate(p.objective,140))}</div>`:''}</div>`;
   }
-  div.innerHTML=`<div class="ev-h"><span class="ts">${ts}</span><span class="kind k-${d.kind}">${esc(d.kind)}</span>
+  div.innerHTML=`<div class="ev-h"><span class="ts">${ts}</span><span class="kind k-${d.kind}" title="${esc(d.kind)}">${esc(actKindLabel(d.kind))}</span>
     ${d.intent_id?`<span class="dim mono">${esc(String(d.intent_id).slice(0,8))}</span>`:''}</div>${body}`;
   return div;
 }
