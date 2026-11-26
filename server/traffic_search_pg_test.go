@@ -275,6 +275,7 @@ func TestTrafficSearchMigrationIsIdempotent(t *testing.T) {
 }
 
 var _ = fmt.Sprintf
+
 // ★ 索引只加速, 不改变语义: 装/不装 pg_trgm 的检索结果必须一致。
 // 否则「有索引时查得到、没索引时查不到」会把环境差异伪装成测试结论。
 func TestTrafficSearchSemanticsIndependentOfTrigramIndex(t *testing.T) {

@@ -726,6 +726,17 @@ function toast(msg, type='info', ms=3000){
   setTimeout(()=>{ el.style.transition='opacity .3s,transform .3s'; el.style.opacity='0'; el.style.transform='translateX(20px)';
     setTimeout(()=>el.remove(),300); }, ms);
 }
+/* ---- 证据角色(与 server finding_traffic_bindings 的 CHECK 约束一致) ----
+   顺序即证据链叙事顺序: 基线(对照) → 攻击证明 → 修复复验 → 辅助上下文。
+   未知角色不静默丢弃, 归入辅助并保留原值展示 —— 后端扩角色时前端不吞数据。 */
+const EVIDENCE_ROLE = {
+  baseline:     '基线对照',
+  proof:        '攻击证明',
+  verification: '修复复验',
+  supporting:   '辅助上下文',
+};
+const EVIDENCE_ROLE_ORDER = ['baseline','proof','verification','supporting'];
+const EVIDENCE_ROLE_CLASS = {baseline:'b-plain', proof:'b-err', verification:'b-ok', supporting:'b-acc'};
 const SEV_LABEL = {critical:'Critical', high:'High', medium:'Medium', low:'Low', info:'Info'};
 const SEV_CLASS = {critical:'b-critical', high:'b-high', medium:'b-medium', low:'b-low', info:'b-info'};
 const SEV_COLOR = {critical:'var(--crit)', high:'var(--high)', medium:'var(--med)', low:'var(--low)', info:'var(--info)'};
@@ -1992,6 +2003,8 @@ async function openFindingFromGlobal(g){
   }catch(e){ toast(t('加载失败：{msg}',{msg:e.message}),'err'); }
 }
 function renderFindingDrawer(f, meta){
+  // 全局漏洞库进入时 CUR.taskId 可能是别的任务 —— 证据操作一律以本发现为准。
+  CUR.cache.evFinding={id:f.id, task_id:(meta&&meta.task_id)||f.task_id||''};
   $('#overlay').innerHTML=`
     <div class="drawer-bd" onclick="closeOverlay()"></div>
     <aside class="drawer" role="dialog" aria-modal="true">
@@ -2016,6 +2029,7 @@ function renderFindingDrawer(f, meta){
           max-height:340px;overflow:auto;line-height:1.55">${esc(f.evidence)}</pre>
           <div class="row mt-2"><button class="btn btn-sm" onclick="copyText(this.closest('.drawer-b').querySelector('pre').textContent)">${ic('copy','ic ic-sm')}${t('复制证据')}</button></div>`
           :`<p class="dim">${t('（无证据）')}</p>`}
+        ${renderEvidenceChain(f)}
         <div class="sec-t">${t('证据可信度')}</div>
         <div class="col" style="gap:var(--sp-2)">
           <div class="row" style="gap:var(--sp-2)">
@@ -2035,6 +2049,9 @@ function renderFindingDrawer(f, meta){
         ${f.intent_id?`<div class="sec-t">${t('来源')}</div><p class="dim mono">${t('意图')} ${esc(f.intent_id)}</p>`:''}
       </div>
       <div class="drawer-f">
+        ${(f.evidence_bindings||[]).length
+          ? `<button class="btn" onclick="openRetestModal('${f.id}')" title="${esc(retestNotice())}">${ic('refresh','ic ic-sm')}${t('重测')}</button>`
+          : `<button class="btn" disabled title="${esc(t('先绑定至少一条流量证据，重测才能复现同样的请求'))}">${ic('refresh','ic ic-sm')}${t('重测')}</button>`}
         ${f.status==='open'
           ? `<button class="btn btn-ok" onclick="patchFindingStatus('${f.id}','confirmed')">${ic('check','ic ic-sm')}${t('标记已确认')}</button>
              <button class="btn" onclick="patchFindingStatus('${f.id}','false_positive')">${ic('x','ic ic-sm')}${t('标记误报')}</button>`
@@ -2046,6 +2063,189 @@ function renderFindingDrawer(f, meta){
     </aside>`;
   hydrateIcons($('#overlay'));
   document.body.style.overflow='hidden';
+}
+/* ============================================================
+   证据链(角色化绑定 + 重测跟踪)
+   ★ 诚实性: 重测只排队, 平台不裁决「已修复/仍存在」。UI 必须把这句话写在
+     按钮旁边, 否则用户会把「重测跑完了」当成「漏洞修好了」。
+   ============================================================ */
+/* evidenceGroups: 按角色分组并保留绑定顺序。未知角色归入辅助但保留原值,
+   不静默丢弃 —— 后端扩角色时前端不能吞数据。 */
+function evidenceGroups(binds){
+  const list=Array.isArray(binds)?binds:[];
+  const g={}; EVIDENCE_ROLE_ORDER.forEach(r=>g[r]=[]);
+  list.forEach(b=>{
+    const r=EVIDENCE_ROLE_ORDER.includes(b&&b.role)?b.role:'supporting';
+    g[r].push(b);
+  });
+  EVIDENCE_ROLE_ORDER.forEach(r=>g[r].sort((a,b)=>(a.position||0)-(b.position||0)));
+  return g;
+}
+function evidenceRoleLabel(role){
+  return EVIDENCE_ROLE[role]?t(EVIDENCE_ROLE[role]):(role||t('辅助上下文'));
+}
+/* evidenceSummary: 一句话说明证据链完整度。缺基线或缺证明要直说 ——
+   只有攻击请求没有对照组, 无法排除「本来就返回这些数据」。 */
+function evidenceSummary(binds){
+  const list=Array.isArray(binds)?binds:[];
+  if(!list.length) return t('尚未绑定结构化证据');
+  const g=evidenceGroups(list);
+  const parts=EVIDENCE_ROLE_ORDER.filter(r=>g[r].length).map(r=>`${evidenceRoleLabel(r)} ${g[r].length}`);
+  const missing=[];
+  if(!g.baseline.length) missing.push(t('基线对照'));
+  if(!g.proof.length) missing.push(t('攻击证明'));
+  return parts.join(' · ')+(missing.length?`（${t('缺少')}：${missing.join('、')}）`:'');
+}
+/* retestNotice: 重测的判定权归属声明。任何重测入口都必须带上它。 */
+function retestNotice(){
+  return t('平台只记录重测过程，不自动判定「已修复 / 仍存在」。没复现不等于已修复：前置条件、凭据或目标状态都可能导致复现失败，请对比重测证据后人工判定。');
+}
+function renderEvidenceChain(f){
+  const binds=f.evidence_bindings||[];
+  const g=evidenceGroups(binds);
+  const head=`<div class="sec-t">${t('证据链')}</div>
+    <div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-2)">
+      <span class="dim">${esc(evidenceSummary(binds))}</span>
+      <span class="bdg b-plain mono">v${f.evidence_version||0}</span>
+      <div class="spacer"></div>
+      <button class="btn btn-sm" onclick="openEvidencePicker('${f.id}')">${ic('plus','ic ic-sm')}${t('绑定流量')}</button>
+    </div>`;
+  if(!binds.length) return head+`<p class="dim">${t('把基线请求、攻击证明与修复复验分别绑定到具体流量记录，复核时可直接对照原始请求与响应。')}</p>`;
+  const rows=EVIDENCE_ROLE_ORDER.filter(r=>g[r].length).map(r=>`
+    <div class="col" style="gap:var(--sp-1);margin-bottom:var(--sp-2)">
+      <div class="row" style="gap:var(--sp-2)">
+        <span class="bdg ${EVIDENCE_ROLE_CLASS[r]||'b-plain'}">${esc(evidenceRoleLabel(r))}</span>
+        <span class="dim">${g[r].length}</span></div>
+      ${g[r].map(b=>{
+        const path=(b.url||'').replace(/^[a-z]+:\/\/[^/]+/i,'');
+        return `<div class="row wrap" style="gap:var(--sp-2);padding:var(--sp-2);border:1px solid var(--bd);border-radius:var(--r-md)">
+          <span class="mono dim">#${b.traffic_id}</span>
+          <span class="mono">${esc(b.method||'')}</span>
+          <a class="mono trunc" style="max-width:280px;cursor:pointer" title="${esc(b.url||'')}"
+             onclick="openTrafficDetail(${b.traffic_id})">${esc(truncate(path||b.url||'',60))}</a>
+          <span class="bdg ${b.denied?'b-err':'b-plain'}">${b.denied?t('拦截'):(b.status_code||'—')}</span>
+          ${b.note?`<span class="dim trunc" style="max-width:200px" title="${esc(b.note)}">${esc(b.note)}</span>`:''}
+          <div class="spacer"></div>
+          <button class="btn btn-sm btn-ghost" onclick="unbindEvidence('${f.id}',${b.traffic_id})">${t('解绑')}</button>
+        </div>`;}).join('')}
+    </div>`).join('');
+  return head+rows;
+}
+/* 绑定选择器: 只列本任务的流量(后端也强制同任务), 支持服务端检索。 */
+async function openEvidencePicker(fid){
+  const f=(CUR.cache.tf||[]).find(x=>x.id===fid)||(CUR.cache.evFinding||null);
+  const taskID=(f&&f.task_id)||(CUR.view==='task_detail'?CUR.taskId:'')||'';
+  if(!taskID){ toast(t('无法确定所属任务'),'err'); return; }
+  openModal({title:t('绑定流量为证据'), icon:'shield', wide:true, body:`
+    <div class="col" style="gap:var(--sp-2)">
+      <div class="row wrap" style="gap:var(--sp-2)">
+        <select class="sel" id="ev-role">${EVIDENCE_ROLE_ORDER.map(r=>`<option value="${r}">${esc(evidenceRoleLabel(r))}</option>`).join('')}</select>
+        <input class="inp" id="ev-note" placeholder="${t('备注（可选）')}" style="flex:1;min-width:160px">
+        <input class="inp" id="ev-q" placeholder="${t('检索路径或响应内容')}" style="flex:1;min-width:160px"
+               onkeydown="if(event.key==='Enter')loadEvidencePicker('${taskID}')">
+        <button class="btn btn-sm" onclick="loadEvidencePicker('${taskID}')">${t('检索')}</button>
+      </div>
+      <div id="ev-rows" class="dim">${t('加载中…')}</div>
+    </div>`,
+    footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>`,
+    onOpen:()=>loadEvidencePicker(taskID)});
+  CUR.cache.evPickerFinding=fid;
+}
+async function loadEvidencePicker(taskID){
+  const box=$('#ev-rows'); if(!box) return;
+  const q=($('#ev-q')&&$('#ev-q').value)||'';
+  box.innerHTML=`<span class="dim">${t('加载中…')}</span>`;
+  let r;
+  try{
+    const qs=trafficQuery({q, path:'', status:'', min_len:'', max_len:'', sort:'ts', order:'desc'}, taskID, 100);
+    r=await api('/api/traffic'+(qs?'?'+qs:''));
+  }catch(e){
+    // 检索能力不可用要说清是平台问题, 不能显示成「没有流量」。
+    box.innerHTML=`<div class="alert al-err">${ic('alert')}<div>${t('流量检索失败：{msg}',{msg:esc(e.message||String(e))})}</div></div>`;
+    hydrateIcons(box); return;
+  }
+  const items=(r&&r.items)||[];
+  if(!items.length){ box.innerHTML=`<p class="dim">${t('没有匹配的流量记录')}</p>`; return; }
+  box.innerHTML=`<div class="dim" style="margin-bottom:var(--sp-2)">${esc(trafficCountLabel(r||{}, !!q))}</div>
+    <div class="tw" style="max-height:46vh;overflow:auto"><table class="tb"><tbody>${items.map(x=>{
+      const path=(x.url||'').replace(/^[a-z]+:\/\/[^/]+/i,'');
+      return `<tr><td class="mono dim">#${x.id}</td><td class="mono">${esc(x.method||'')}</td>
+        <td class="mono trunc" style="max-width:300px" title="${esc(x.url||'')}">${esc(truncate(path||x.url||'',70))}</td>
+        <td class="num">${x.denied?t('拦截'):(x.status_code||'—')}</td>
+        <td class="text-r"><button class="btn btn-sm" onclick="bindEvidence('${esc(CUR.cache.evPickerFinding||'')}',${x.id})">${t('绑定')}</button></td></tr>`;
+    }).join('')}</tbody></table></div>`;
+  hydrateIcons(box);
+}
+async function bindEvidence(fid, trafficID){
+  const role=($('#ev-role')&&$('#ev-role').value)||'supporting';
+  const note=($('#ev-note')&&$('#ev-note').value)||'';
+  try{
+    await api(`/api/findings/${fid}/evidence`,{method:'POST',body:JSON.stringify({traffic_id:trafficID,role,note})});
+    toast(t('证据已绑定'),'ok');
+    closeModal();
+    await refreshFindingDrawer(fid);
+  }catch(e){ toast(t('绑定失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
+async function unbindEvidence(fid, trafficID){
+  try{
+    await api(`/api/findings/${fid}/evidence/${trafficID}`,{method:'DELETE'});
+    toast(t('证据已解绑'),'ok');
+    await refreshFindingDrawer(fid);
+  }catch(e){ toast(t('解绑失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
+/* refreshFindingDrawer: 变更后重取该任务的发现并重绘抽屉(版本号随之刷新)。 */
+async function refreshFindingDrawer(fid){
+  const cur=(CUR.cache.evFinding||{});
+  const taskID=cur.id===fid?cur.task_id:'';
+  if(!taskID) return;
+  try{
+    const list=await api(`/api/tasks/${taskID}/findings`);
+    const f=list.find(x=>x.id===fid);
+    // 只有当前正看着这个任务时才覆盖它的缓存, 免得全局抽屉污染任务页。
+    if(CUR.view==='task_detail'&&CUR.taskId===taskID){ CUR.cache.tf=list; renderTaskPane(); }
+    if(f) renderFindingDrawer(f, CUR.view==='task_detail'?null:{task_id:taskID});
+  }catch(e){ toast(t('刷新失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
+/* 请求详情: 看到真实请求/响应体才能判定证据, 截断必须显式提示。 */
+async function openTrafficDetail(id){
+  let d;
+  try{ d=await api(`/api/traffic/${id}`); }
+  catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
+  const body=(label,txt,len,trunc)=>`
+    <div class="sec-t">${label}${len!=null?` <span class="dim">(${num(len)} ${t('字节')})</span>`:''}</div>
+    ${trunc?`<div class="alert al-warn">${ic('alert')}<div>${t('内容过大已截断，下方不是完整报文，请勿据此下结论。')}</div></div>`:''}
+    <pre style="background:var(--bg);border:1px solid var(--bd);border-radius:var(--r-md);padding:var(--sp-3);
+      font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-all;max-height:32vh;overflow:auto">${esc(txt||t('（空）'))}</pre>`;
+  openModal({title:`#${id} ${d.method||''} ${truncate(d.url||'',60)}`, icon:'globe', wide:true, body:`
+    <div class="row wrap" style="gap:var(--sp-2)">
+      <span class="bdg ${d.denied?'b-err':'b-ok'}">${d.denied?t('平台拦截'):t('放行')}</span>
+      <span class="bdg b-plain">${d.status_code||'—'}</span>
+      <span class="dim">${esc(d.host||'')} · ${d.duration_ms||0}ms · ${fmtFull(d.created_at)}</span></div>
+    ${d.denied&&d.deny_reason?`<div class="alert al-err mt-2">${ic('shield')}<div>${esc(d.deny_reason)}${t('（平台约束，不是目标防御）')}</div></div>`:''}
+    <div class="mono dim mt-2" style="word-break:break-all">${esc(d.url||'')}</div>
+    ${body(t('请求体'), d.req_body, d.req_len, d.req_truncated)}
+    ${body(t('响应体'), d.resp_body, d.resp_len, d.resp_truncated)}`,
+    footer:`<button class="btn" onclick="copyText(CUR.cache.evDetailResp||'')">${t('复制响应体')}</button>
+            <button class="btn" onclick="closeModal()">${t('关闭')}</button>`});
+  CUR.cache.evDetailResp=d.resp_body||'';
+}
+/* 重测: 只排队, 不裁决。按钮旁必须写明判定权归属。 */
+function openRetestModal(fid){
+  openModal({title:t('发起重测'), icon:'refresh', body:`
+    <div class="alert al-info">${ic('info')}<div>${esc(retestNotice())}</div></div>
+    <p class="dim mt-2">${t('重测将按已绑定的攻击证明重放同一请求，并要求先满足同样的前置条件。')}</p>
+    <input class="inp mt-2" id="rt-note" placeholder="${t('备注（可选，例如：已打补丁 v1.2）')}" style="width:100%">`,
+    footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
+            <button class="btn btn-primary" onclick="submitRetest('${fid}')">${t('排入重测')}</button>`});
+}
+async function submitRetest(fid){
+  const note=($('#rt-note')&&$('#rt-note').value)||'';
+  try{
+    const r=await api(`/api/findings/${fid}/retest`,{method:'POST',body:JSON.stringify({note})});
+    closeModal();
+    toast(t('重测已排入下一轮；平台不自动裁决，请人工判定'),'ok',5000);
+    if(r&&r.intent_id) CUR.cache.lastRetestIntent=r.intent_id;
+  }catch(e){ toast(t('重测失败：{msg}',{msg:e.message||String(e)}),'err',5000); }
 }
 function closeOverlay(){ $('#overlay').innerHTML=''; document.body.style.overflow=''; closeModal(true); }
 async function patchFindingStatus(id, status){

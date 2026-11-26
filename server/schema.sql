@@ -329,3 +329,43 @@ BEGIN
     EXECUTE 'CREATE INDEX IF NOT EXISTS traffic_url_trgm_idx ON traffic USING gin (url gin_trgm_ops)';
   END IF;
 END $$;
+
+-- ============ 迁移: 证据角色化绑定 (P1-4) ============
+-- findings.evidence 是自由文本, 与 traffic 无结构化关联: 用户看到「已佐证」
+-- 却回答不出「哪条是基线/攻击证明/修复后验证」, 复核只能人肉翻几万条流量。
+-- role 语义(平台只记录, 不裁决):
+--   baseline     = 正常身份下的基线请求(对照组)
+--   proof        = 触发漏洞的攻击请求(证明)
+--   verification = 修复/加固后的复验请求
+--   supporting   = 其他辅助上下文
+-- evidence_version 在每次绑定/解绑的事务内递增, 供乐观并发与「证据已变更」提示。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version int NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  finding_id  text NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+  traffic_id  bigint NOT NULL REFERENCES traffic(id) ON DELETE CASCADE,
+  role        text NOT NULL,
+  note        text NOT NULL DEFAULT '',
+  position    int  NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(finding_id, traffic_id),
+  CHECK (role IN ('baseline','proof','verification','supporting'))
+);
+CREATE INDEX IF NOT EXISTS ftb_finding_idx ON finding_traffic_bindings(finding_id, position);
+CREATE INDEX IF NOT EXISTS ftb_traffic_idx ON finding_traffic_bindings(traffic_id);
+
+-- ============ 迁移: 漏洞重测跟踪 (P1-4) ============
+-- 重测 = 创建跟踪意图 + 记录状态生命周期, **不做三值裁决**:
+-- 平台不宣称「已修复/仍存在」, 只如实记录重测请求与产出, 由人判定。
+CREATE TABLE IF NOT EXISTS finding_retests (
+  id          text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  finding_id  text NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+  intent_id   text NOT NULL DEFAULT '',
+  note        text NOT NULL DEFAULT '',
+  status      text NOT NULL DEFAULT 'requested', -- requested|running|finished|failed
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS finding_retests_idx ON finding_retests(finding_id, created_at);

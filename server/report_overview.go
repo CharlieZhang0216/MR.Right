@@ -22,25 +22,25 @@ import (
 )
 
 type overviewRow struct {
-	TaskID      string   `json:"task_id"`
-	Title       string   `json:"title"`
-	Scope       []string `json:"scope"`
-	Status      string   `json:"status"`
-	Confirmed   int      `json:"confirmed"`
-	Negative    int      `json:"negative"`
-	Review      int      `json:"review"`
-	CritHigh    int      `json:"crit_high"`
-	CoveredDims int      `json:"covered_dims"`
-	TotalTokens int64    `json:"total_tokens"`
-	Traffic     int      `json:"traffic"`
-	Rounds      int      `json:"rounds"`
+	TaskID      string    `json:"task_id"`
+	Title       string    `json:"title"`
+	Scope       []string  `json:"scope"`
+	Status      string    `json:"status"`
+	Confirmed   int       `json:"confirmed"`
+	Negative    int       `json:"negative"`
+	Review      int       `json:"review"`
+	CritHigh    int       `json:"crit_high"`
+	CoveredDims int       `json:"covered_dims"`
+	TotalTokens int64     `json:"total_tokens"`
+	Traffic     int       `json:"traffic"`
+	Rounds      int       `json:"rounds"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
 type overviewData struct {
-	Generated   time.Time     `json:"generated_at"`
-	StatusFilter string       `json:"status_filter"`
-	Rows        []overviewRow `json:"rows"`
+	Generated    time.Time     `json:"generated_at"`
+	StatusFilter string        `json:"status_filter"`
+	Rows         []overviewRow `json:"rows"`
 	// 合计
 	Tasks       int   `json:"tasks"`
 	Confirmed   int   `json:"confirmed"`
@@ -84,7 +84,7 @@ func (s *Server) buildOverview(ctx context.Context, statusFilter string) (*overv
 		row := overviewRow{
 			TaskID: rd.TaskID, Title: rd.Title, Scope: rd.Scope, Status: rd.Status,
 			Confirmed: len(rd.Confirmed), Negative: len(rd.Negative), Review: len(rd.Review),
-			CritHigh: rd.ConfirmedSev["critical"] + rd.ConfirmedSev["high"],
+			CritHigh:    rd.ConfirmedSev["critical"] + rd.ConfirmedSev["high"],
 			CoveredDims: len(rd.Coverage.Covered), TotalTokens: rd.TotalTokens,
 			Traffic: rd.Traffic.Total, Rounds: rd.Rounds, CreatedAt: rd.CreatedAt,
 		}

@@ -84,26 +84,26 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		"--add-host", "host.docker.internal:host-gateway",
 		// 资源限制(架构版 §5.3): 防单沙箱拖垮宿主; 配额随并行意图数缩放
 		"--memory", fmt.Sprintf("%dg", memGB), "--cpus", fmt.Sprintf("%.1f", cpus), "--pids-limit", fmt.Sprint(pids),
-		"-e", "MRRIGHT_SERVER="+serverAddr,
-		"-e", "MRRIGHT_INTERNAL_TOKEN="+s.cfg.InternalToken,
-		"-e", "MRRIGHT_TASK_ID="+taskID,
-		"-e", "MRRIGHT_INTENT_IDS="+strings.Join(intentIDs, ","),
-		"-e", "MRRIGHT_MAX_TURNS="+fmt.Sprint(maxTurns),
+		"-e", "MRRIGHT_SERVER=" + serverAddr,
+		"-e", "MRRIGHT_INTERNAL_TOKEN=" + s.cfg.InternalToken,
+		"-e", "MRRIGHT_TASK_ID=" + taskID,
+		"-e", "MRRIGHT_INTENT_IDS=" + strings.Join(intentIDs, ","),
+		"-e", "MRRIGHT_MAX_TURNS=" + fmt.Sprint(maxTurns),
 		// 强制出网经 egress。★ 必须同时注入小写变量: curl/wget 等工具优先读
 		// 小写 http_proxy/https_proxy, 而 ~/.docker/config.json 的 proxies 配置
 		// 会把宿主的 127.0.0.1:7890 之类小写代理注入容器, 不覆盖则沙箱出网全挂。
 		// ★ ADR-015: 代理 URL 带 taskID:token 凭据 —— 身份即授权边界。
-		"-e", "HTTP_PROXY="+httpProxy,
-		"-e", "HTTPS_PROXY="+httpProxy,
-		"-e", "ALL_PROXY="+socksCred,
-		"-e", "http_proxy="+httpProxy,
-		"-e", "https_proxy="+httpProxy,
-		"-e", "all_proxy="+socksCred,
+		"-e", "HTTP_PROXY=" + httpProxy,
+		"-e", "HTTPS_PROXY=" + httpProxy,
+		"-e", "ALL_PROXY=" + socksCred,
+		"-e", "http_proxy=" + httpProxy,
+		"-e", "https_proxy=" + httpProxy,
+		"-e", "all_proxy=" + socksCred,
 		// nmap 等非 HTTP 工具的 SOCKS5 代理(egress 同一套 scope ACL 与留痕)
-		"-e", "MRRIGHT_SOCKS="+socksCred,
+		"-e", "MRRIGHT_SOCKS=" + socksCred,
 		// runner setupProxychains 用的独立凭据字段(避免 URL 解析歧义)
-		"-e", "MRRIGHT_PROXY_USER="+taskID,
-		"-e", "MRRIGHT_PROXY_PASS="+s.cfg.InternalToken,
+		"-e", "MRRIGHT_PROXY_USER=" + taskID,
+		"-e", "MRRIGHT_PROXY_PASS=" + s.cfg.InternalToken,
 		"-e", "NO_PROXY=localhost,127.0.0.1,egress",
 		"-e", "no_proxy=localhost,127.0.0.1,egress",
 		// ★ 建模豁免的安全前提: curl 默认会读 ~/.curlrc, 其中的 url/--next/

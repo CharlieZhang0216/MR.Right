@@ -6,10 +6,10 @@ import "testing"
 
 func TestInjectSocksCred(t *testing.T) {
 	cases := map[string]string{
-		"socks5h://egress:1080":        "socks5h://task-1:tok@egress:1080",
-		"socks5://egress:1080":         "socks5://task-1:tok@egress:1080",
-		"socks5h://u:p@egress:1080":    "socks5h://u:p@egress:1080", // 已带凭据幂等
-		"egress:1080":                  "egress:1080",               // 无 scheme 原样
+		"socks5h://egress:1080":     "socks5h://task-1:tok@egress:1080",
+		"socks5://egress:1080":      "socks5://task-1:tok@egress:1080",
+		"socks5h://u:p@egress:1080": "socks5h://u:p@egress:1080", // 已带凭据幂等
+		"egress:1080":               "egress:1080",               // 无 scheme 原样
 	}
 	for in, want := range cases {
 		if got := injectSocksCred(in, "task-1:tok"); got != want {
@@ -17,6 +17,7 @@ func TestInjectSocksCred(t *testing.T) {
 		}
 	}
 }
+
 // ---------- ADR-015: planner 派单预检与 egress 同语义 ----------
 
 func TestTargetInScopeUnified(t *testing.T) {

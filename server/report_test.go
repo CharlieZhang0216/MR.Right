@@ -26,8 +26,8 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 			// 旧: "rce"⊂"enforce" → 命令注入建议。新: 应命中 auto-approve。
 			name: "enforce_not_rce",
 			f: reportFinding{
-				Title: "Customer withdrawals auto-complete and debit balance immediately, bypassing admin review",
-				Detail: "The review threshold is enforced server-side but the create endpoint finalizes instantly.",
+				Title:    "Customer withdrawals auto-complete and debit balance immediately, bypassing admin review",
+				Detail:   "The review threshold is enforced server-side but the create endpoint finalizes instantly.",
 				Verified: true,
 			},
 			wantNot: "shell",
@@ -37,8 +37,8 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 			// 旧: "negative result" 的 negative → 数值精度建议。新: 阴性分支。
 			name: "negative_result_not_numeric",
 			f: reportFinding{
-				Title: "Admin API correctly role-gated against customer forged context (negative result)",
-				Detail: "All forged contexts rejected.",
+				Title:    "Admin API correctly role-gated against customer forged context (negative result)",
+				Detail:   "All forged contexts rejected.",
 				Verified: true,
 			},
 			wantNot: "decimal",
@@ -48,8 +48,8 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 			// 旧: 泛词 session 抢走 critical 账户接管。新: otp-leak 优先。
 			name: "account_takeover_otp_not_session",
 			f: reportFinding{
-				Title: "Account takeover via password-reset code leaked in send-code response",
-				Detail: "The send-code endpoint returns the verification code in the response body; session is unrelated.",
+				Title:    "Account takeover via password-reset code leaked in send-code response",
+				Detail:   "The send-code endpoint returns the verification code in the response body; session is unrelated.",
 				Verified: true,
 			},
 			wantNot: "重新生成 session",
@@ -58,8 +58,8 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 		{
 			name: "payment_state_revive",
 			f: reportFinding{
-				Title: "Payment-state bypass: failed recharge revived to success via retryToken credits full amount",
-				Detail: "failed->success flip without payment proof.",
+				Title:    "Payment-state bypass: failed recharge revived to success via retryToken credits full amount",
+				Detail:   "failed->success flip without payment proof.",
 				Verified: true,
 			},
 			wantHas: "支付",
@@ -67,8 +67,8 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 		{
 			name: "hardcoded_demo_admin",
 			f: reportFinding{
-				Title: "Hardcoded demo admin credentials in frontend grant full admin access",
-				Detail: "admin.js ships demo admin password.",
+				Title:    "Hardcoded demo admin credentials in frontend grant full admin access",
+				Detail:   "admin.js ships demo admin password.",
 				Verified: true,
 			},
 			wantHas: "硬编码",
@@ -76,7 +76,7 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 		{
 			name: "contradicted_goes_retest",
 			f: reportFinding{
-				Title: "Upload hardened (negative result)",
+				Title:        "Upload hardened (negative result)",
 				Contradicted: true, Verified: true,
 			},
 			wantHas: "复核",
@@ -84,7 +84,7 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 		{
 			name: "unverified_goes_retest",
 			f: reportFinding{
-				Title: "Possible SQL injection in search",
+				Title:    "Possible SQL injection in search",
 				Verified: false,
 			},
 			wantHas: "复核",
@@ -93,8 +93,8 @@ func TestRemediationNoSubstringMisfire(t *testing.T) {
 			// inconclusive 即使 verified 也先复核, 不给对症修复(未定论≠实锤)
 			name: "inconclusive_goes_retest",
 			f: reportFinding{
-				Title: "Recharge complete-variant bypass testing inconclusive (card creation gate)",
-				Detail: "Blocked by card creation gate; could not verify the complete variant.",
+				Title:    "Recharge complete-variant bypass testing inconclusive (card creation gate)",
+				Detail:   "Blocked by card creation gate; could not verify the complete variant.",
 				Verified: true,
 			},
 			wantHas: "复核",
@@ -402,9 +402,9 @@ func TestRedactReportDataMasksLoadedAssets(t *testing.T) {
 		Evidence: "login 13800000001 / demo1234 -> 200",
 	}
 	rd := &reportData{
-		Goal:   "用 demo1234 登录验证",
-		Result: "reset to hacked123 then restored to demo1234",
-		Findings: []reportFinding{f},
+		Goal:      "用 demo1234 登录验证",
+		Result:    "reset to hacked123 then restored to demo1234",
+		Findings:  []reportFinding{f},
 		Confirmed: []reportFinding{f},
 		Negative:  []reportFinding{f},
 		Review:    []reportFinding{f},

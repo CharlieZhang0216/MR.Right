@@ -561,4 +561,52 @@ window.I18N_EN = {
     "This is a platform capability problem, not proof that the target never returned that content. Filter by path / status / length instead, or ask an administrator to check the traffic body columns and migrations.",
   "调整检索词或筛选条件；任务运行后沙箱全部出网请求都会记录在此。":
     "Adjust the search term or filters; every sandbox egress request is recorded here once a task runs.",
+
+  // ---- 证据链: 角色化绑定 + 重测跟踪(平台不裁决) ----
+  "证据链": "Evidence chain",
+  "基线对照": "Baseline",
+  "攻击证明": "Attack proof",
+  "修复复验": "Fix verification",
+  "辅助上下文": "Supporting",
+  "尚未绑定结构化证据": "No structured evidence bound yet",
+  "缺少": "missing",
+  "把基线请求、攻击证明与修复复验分别绑定到具体流量记录，复核时可直接对照原始请求与响应。":
+    "Bind the baseline request, the attack proof and the post-fix verification to specific traffic records so a reviewer can compare the raw requests and responses directly.",
+  "绑定流量": "Bind traffic",
+  "绑定流量为证据": "Bind a traffic record as evidence",
+  "绑定": "Bind",
+  "解绑": "Unbind",
+  "备注（可选）": "Note (optional)",
+  "检索": "Search",
+  "检索路径或响应内容": "Search path or response content",
+  "加载中…": "Loading…",
+  "证据已绑定": "Evidence bound",
+  "证据已解绑": "Evidence unbound",
+  "绑定失败：{msg}": "Bind failed: {msg}",
+  "解绑失败：{msg}": "Unbind failed: {msg}",
+  "刷新失败：{msg}": "Refresh failed: {msg}",
+  "流量检索失败：{msg}": "Traffic search failed: {msg}",
+  "无法确定所属任务": "Cannot determine the owning task",
+  "请求体": "Request body",
+  "响应体": "Response body",
+  "复制响应体": "Copy response body",
+  "字节": "bytes",
+  "（空）": "(empty)",
+  "平台拦截": "Blocked by platform",
+  "（平台约束，不是目标防御）": " (a platform constraint, not a target defense)",
+  "内容过大已截断，下方不是完整报文，请勿据此下结论。":
+    "Content was truncated because it is too large. What follows is not the full message — do not draw conclusions from it.",
+  "重测": "Retest",
+  "发起重测": "Request a retest",
+  "排入重测": "Queue retest",
+  "备注（可选，例如：已打补丁 v1.2）": "Note (optional, e.g. patched in v1.2)",
+  "先绑定至少一条流量证据，重测才能复现同样的请求":
+    "Bind at least one traffic record as evidence first, so the retest can replay the same request",
+  "重测将按已绑定的攻击证明重放同一请求，并要求先满足同样的前置条件。":
+    "The retest replays the same request as the bound attack proof and must first satisfy the same preconditions.",
+  "重测已排入下一轮；平台不自动裁决，请人工判定":
+    "Retest queued for the next round; the platform does not adjudicate — a human decides",
+  "重测失败：{msg}": "Retest failed: {msg}",
+  "平台只记录重测过程，不自动判定「已修复 / 仍存在」。没复现不等于已修复：前置条件、凭据或目标状态都可能导致复现失败，请对比重测证据后人工判定。":
+    "The platform only records the retest; it never declares an issue fixed or still present. A failed reproduction is not proof of a fix — preconditions, credentials or target state can all break it. Compare the retest evidence and decide yourself.",
 };

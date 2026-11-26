@@ -17,10 +17,10 @@ import (
 func TestPreauthorizedWriteDecision(t *testing.T) {
 	builtinWrite := "[内置] 写类 HTTP 请求"
 	for _, tc := range []struct {
-		name              string
-		preauth           bool
-		action, rule      string
-		want              bool
+		name         string
+		preauth      bool
+		action, rule string
+		want         bool
 	}{
 		{"preauth + builtin write", true, "approve", builtinWrite, true},
 		{"no preauth keeps approval", false, "approve", builtinWrite, false},

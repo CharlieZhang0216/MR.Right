@@ -87,10 +87,10 @@ func TestExtractGateNoSignal(t *testing.T) {
 
 func TestNormalizePath(t *testing.T) {
 	cases := map[string]string{
-		"/api/orders/ORD-fdbaaa7af65e828bc6":      "/api/orders/{id}",
+		"/api/orders/ORD-fdbaaa7af65e828bc6":           "/api/orders/{id}",
 		"/api/holdings/HD_a3e4ff4f2666d37d1b72/redeem": "/api/holdings/{id}/redeem",
-		"/api/flash-sales/flash-demo-gold/reserve": "/api/flash-sales/{id}/reserve",
-		"/api/me": "/api/me",
+		"/api/flash-sales/flash-demo-gold/reserve":     "/api/flash-sales/{id}/reserve",
+		"/api/me":              "/api/me",
 		"/api/transfers/12345": "/api/transfers/{id}",
 		// 空值字面量(worker 把 Python None / JS undefined 插值进 URL) → {id}
 		"/api/admin/withdrawals/None/review": "/api/admin/withdrawals/{id}/review",
@@ -316,8 +316,8 @@ func TestGateStillBlocking(t *testing.T) {
 		meta string
 		want bool // 是否仍阻塞业务维度
 	}{
-		{`{"class":"state","status":401}`, false},            // 登录门: 靠登录解决, 不阻塞业务维度
-		{`{"class":"state","status":403}`, true},             // 业务门: 阻塞
+		{`{"class":"state","status":401}`, false},                 // 登录门: 靠登录解决, 不阻塞业务维度
+		{`{"class":"state","status":403}`, true},                  // 业务门: 阻塞
 		{`{"class":"state","status":403,"resolved":true}`, false}, // 已解除(同端点后续 2xx)
 		{`{"class":"balance","status":400}`, true},
 		{`{"class":"throttle","status":429}`, true},

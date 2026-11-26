@@ -172,6 +172,7 @@ func TestBudgetDeferredClearsOnEvidenceButRoleGapDoesNot(t *testing.T) {
 		t.Error("missing-role gap must never be cleared by traffic")
 	}
 }
+
 // ── 真实语料离线核对(opt-in, 通用工具, 非单靶机断言) ────────────────────
 //
 // 为什么需要: 合成夹具只能证明"逻辑分支存在", 证不了"真实规模下标注真的生效"。

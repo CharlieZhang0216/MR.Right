@@ -69,8 +69,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			Modeling     string `json:"modeling"`      // ADR-016 Phase A 建模("off"=禁用, 默认启用)
 		} `json:"budget"`
 		Start         bool   `json:"start"`
-		Acknowledged  bool   `json:"acknowledged"`  // 外部目标授权断言(必勾)
-		Authorization string `json:"authorization"` // 授权说明(可选, 落库留痕)
+		Acknowledged  bool   `json:"acknowledged"`   // 外部目标授权断言(必勾)
+		Authorization string `json:"authorization"`  // 授权说明(可选, 落库留痕)
 		PreauthWrites bool   `json:"preauth_writes"` // 授权范围内写操作免逐条审批(显式, 默认关)
 	}](r)
 	if err != nil || req.Title == "" || len(req.Scope) == 0 {
@@ -272,8 +272,10 @@ func (s *Server) taskAssets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// ★ P1-4: 结构化证据绑定一次查回(避免 N+1), 未绑定的发现回传空数组。
+	bindings := s.loadEvidenceBindings(r.Context(), id)
 	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, created_at
+		`SELECT id, task_id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, evidence_version, created_at
 		 FROM findings WHERE task_id=$1 ORDER BY created_at`, id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -282,18 +284,25 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var fid, intentID, title, sev, detail, ev, status, cnote string
+		var fid, ftask, intentID, title, sev, detail, ev, status, cnote string
 		var verified, contradicted bool
 		var corroborated *bool
+		var evVersion int
 		var ts time.Time
-		if err := rows.Scan(&fid, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &contradicted, &cnote, &ts); err != nil {
+		if err := rows.Scan(&fid, &ftask, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &contradicted, &cnote, &evVersion, &ts); err != nil {
 			continue
 		}
+		binds := bindings[fid]
+		if binds == nil {
+			binds = []evidenceBinding{}
+		}
 		out = append(out, map[string]any{
-			"id": fid, "intent_id": intentID, "title": title, "severity": sev,
+			// task_id 必须回传: 前端绑定证据时要按同任务拉流量, 缺它只能靠猜。
+			"id": fid, "task_id": ftask, "intent_id": intentID, "title": title, "severity": sev,
 			"detail": detail, "evidence": ev, "status": status,
 			"verified": verified, "corroborated": corroborated,
 			"contradicted": contradicted, "contradiction_note": cnote, "created_at": ts,
+			"evidence_version": evVersion, "evidence_bindings": binds,
 		})
 	}
 	writeJSON(w, 200, out)

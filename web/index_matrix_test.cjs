@@ -602,3 +602,130 @@ test('MTX-10: search unavailable is surfaced as an error, not an empty result', 
   assert.ok(!out.includes('没有匹配'), 'must not masquerade as an empty result');
   assert.ok(out.includes('检索'), 'must explain the capability problem');
 });
+
+// ---------- 11. 证据链: 角色化绑定 + 重测不裁决 ----------
+//
+// 后端把证据按 baseline/proof/verification/supporting 角色化绑定后, 前端一度
+// 只把 evidence 自由文本贴出来 —— 复核者仍无法回答「哪条是基线、哪条是攻击证明」。
+// 更危险的是重测: 若 UI 暗示「重测跑完 = 已修复」, 就会制造虚假的安全结论。
+// 本组锁死分组语义、缺失提示与「平台不裁决」声明。
+
+// vm.runInContext 返回的数组属于另一个 realm, 与宿主 Array.prototype 不同 ——
+// deepStrictEqual 会因原型不同而失败(值其实一致)。断言前统一归一化到本 realm,
+// 这是夹具问题, 不是放宽断言。
+function plain(v) { return JSON.parse(JSON.stringify(v)); }
+
+function evCtx(extra = []) {
+  const c = ctxWith({}, ['esc', 'truncate', 'num', 'fmtFull', ...extra]);
+  for (const n of ['EVIDENCE_ROLE', 'EVIDENCE_ROLE_ORDER', 'EVIDENCE_ROLE_CLASS']) {
+    vm.runInContext(constant(n), c);
+  }
+  for (const n of ['evidenceGroups', 'evidenceRoleLabel', 'evidenceSummary', 'retestNotice', 'renderEvidenceChain']) {
+    vm.runInContext(declaration(n), c);
+  }
+  return c;
+}
+
+const EV = [
+  { traffic_id: 3, role: 'proof', position: 2, url: 'http://t.test/api/orders/2', method: 'GET', status_code: 200, note: 'cross-account' },
+  { traffic_id: 1, role: 'baseline', position: 1, url: 'http://t.test/api/orders/1', method: 'GET', status_code: 200, note: 'own session' },
+  { traffic_id: 9, role: 'verification', position: 3, url: 'http://t.test/api/orders/2', method: 'GET', status_code: 403, note: 'after fix' },
+];
+
+test('MTX-11: evidence groups follow the narrative order, not insertion order', () => {
+  const c = evCtx();
+  const g = vm.runInContext('evidenceGroups', c)(EV);
+  assert.deepEqual(plain(Object.keys(g)), ['baseline', 'proof', 'verification', 'supporting']);
+  assert.equal(g.baseline[0].traffic_id, 1);
+  assert.equal(g.proof[0].traffic_id, 3);
+  assert.equal(g.verification[0].traffic_id, 9);
+  assert.equal(g.supporting.length, 0);
+  // 同角色内按 position 排序, 不按数组顺序
+  const g2 = vm.runInContext('evidenceGroups', c)([
+    { traffic_id: 8, role: 'proof', position: 5 },
+    { traffic_id: 7, role: 'proof', position: 2 },
+  ]);
+  assert.deepEqual(plain(g2.proof.map(b => b.traffic_id)), [7, 8]);
+});
+
+test('MTX-11: unknown roles are kept, never silently dropped', () => {
+  const c = evCtx();
+  const g = vm.runInContext('evidenceGroups', c)([
+    { traffic_id: 11, role: 'future_role', position: 1 },
+    { traffic_id: 12, position: 2 },
+  ]);
+  const ids = Object.values(g).flat().map(b => b.traffic_id).sort();
+  assert.deepEqual(plain(ids), [11, 12], 'backend-added roles must still surface in the UI');
+  // 非法输入不得抛异常
+  assert.deepEqual(plain(vm.runInContext('evidenceGroups', c)(null).proof), []);
+  assert.deepEqual(plain(vm.runInContext('evidenceGroups', c)(undefined).baseline), []);
+});
+
+test('MTX-11: summary calls out a missing baseline or missing proof', () => {
+  const c = evCtx();
+  const fn = vm.runInContext('evidenceSummary', c);
+  assert.ok(fn([]).includes('尚未绑定'), 'empty chain must say so');
+  const onlyProof = fn([{ traffic_id: 3, role: 'proof', position: 1 }]);
+  assert.ok(onlyProof.includes('缺少'), 'a proof without a control group is not a complete chain');
+  assert.ok(onlyProof.includes('基线对照'), 'must name the missing role');
+  const onlyBaseline = fn([{ traffic_id: 1, role: 'baseline', position: 1 }]);
+  assert.ok(onlyBaseline.includes('攻击证明'), 'must name the missing proof');
+  const full = fn(EV);
+  assert.ok(!full.includes('缺少'), 'a complete chain must not warn');
+  assert.ok(full.includes('基线对照') && full.includes('攻击证明') && full.includes('修复复验'));
+});
+
+test('MTX-11: retest notice denies platform adjudication explicitly', () => {
+  const c = evCtx();
+  const notice = vm.runInContext('retestNotice', c)();
+  assert.ok(notice.includes('不自动判定'), 'must state the platform does not adjudicate');
+  assert.ok(notice.includes('没复现不等于已修复'), 'a failed reproduction must not read as a fix');
+  assert.ok(notice.includes('人工判定'), 'the decision must be handed to a human');
+  // 不得出现任何暗示平台已下结论的措辞
+  for (const bad of ['已修复结论', '平台判定为', '自动标记为已修复']) {
+    assert.ok(!notice.includes(bad), `must not imply a verdict: ${bad}`);
+  }
+});
+
+test('MTX-11: evidence chain renders every bound request with an unbind action', () => {
+  const c = evCtx();
+  const html = vm.runInContext('renderEvidenceChain', c)({ id: 'f1', evidence_version: 3, evidence_bindings: EV });
+  assert.ok(html.includes('证据链'), 'section title missing');
+  assert.ok(html.includes('v3'), 'optimistic-concurrency version must be visible');
+  for (const b of EV) {
+    assert.ok(html.includes(`#${b.traffic_id}`), `traffic ${b.traffic_id} missing`);
+    assert.ok(html.includes(b.note), `note for ${b.traffic_id} missing`);
+  }
+  assert.ok(html.includes('openTrafficDetail(3)'), 'each binding must open the raw request');
+  assert.ok(html.includes("unbindEvidence('f1',3)"), 'unbind action missing');
+  assert.ok(html.includes("openEvidencePicker('f1')"), 'bind action missing');
+});
+
+test('MTX-11: an empty chain offers binding instead of pretending evidence exists', () => {
+  const c = evCtx();
+  const html = vm.runInContext('renderEvidenceChain', c)({ id: 'f2', evidence_bindings: [] });
+  assert.ok(html.includes('尚未绑定结构化证据'));
+  assert.ok(html.includes("openEvidencePicker('f2')"));
+  assert.ok(!html.includes('unbindEvidence'), 'nothing to unbind');
+  // 缺字段也不得崩
+  assert.ok(vm.runInContext('renderEvidenceChain', c)({ id: 'f3' }).includes('尚未绑定'));
+});
+
+test('MTX-11: a denied binding is labelled as a platform block, not a target response', () => {
+  const c = evCtx();
+  const html = vm.runInContext('renderEvidenceChain', c)({
+    id: 'f4',
+    evidence_bindings: [{ traffic_id: 5, role: 'proof', position: 1, url: 'http://t.test/x', method: 'DELETE', status_code: 0, denied: true }],
+  });
+  assert.ok(html.includes('拦截'), 'a platform-blocked request must not show a fake status code');
+  assert.ok(!html.includes('>0<'), 'must not render status 0 as if the target answered');
+});
+
+test('MTX-11: the drawer gates retest on bound evidence and carries the notice', () => {
+  // 抽屉整体依赖 DOM, 这里只锁死生产源码里的两条硬契约(不做脆弱的全量渲染)。
+  assert.ok(/openRetestModal\('\$\{f\.id\}'\)/.test(inlineScript), 'retest entry must exist in the drawer');
+  assert.ok(/title="\$\{esc\(retestNotice\(\)\)\}"/.test(inlineScript), 'retest button must carry the no-adjudication notice');
+  const gated = inlineScript.match(/\(f\.evidence_bindings\|\|\[\]\)\.length[\s\S]{0,400}?disabled/);
+  assert.ok(gated, 'retest must be disabled until evidence is bound');
+  assert.ok(inlineScript.includes("${renderEvidenceChain(f)}"), 'evidence chain must be rendered in the drawer');
+});
