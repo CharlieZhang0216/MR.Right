@@ -1134,3 +1134,18 @@ test('MTX-14: the kind dropdown follows the data, not a hardcoded list', () => {
   assert.ok(/id="ev-q"/.test(pane), 'keyword input missing');
   assert.ok(/applyActivityFilter\(\)/.test(pane), 'search action missing');
 });
+
+// ---------- 15. 常驻版本标识 ----------
+//
+// 版本号(VERSION 文件)长期不变, 变的是 commit。用户核对「本地是不是老版本」
+// 唯一可靠依据是 commit —— 它必须常驻可见(登录前也能看), 不能只藏在关于页。
+test('MTX-15: build label is always visible in the sidebar, keyed by commit', () => {
+  assert.ok(/id="sb-ver"/.test(html), 'a persistent version node must exist in the sidebar shell');
+  assert.ok(/sv\.textContent=buildLabel\(\)/.test(inlineScript), 'boot must populate the sidebar version');
+  assert.ok(/sv\.title=.*APP_BUILT/.test(inlineScript), 'hover must expose the full build timestamp');
+  const bl = declaration('buildLabel');
+  assert.ok(/APP_COMMIT/.test(bl), 'the label must include the commit, not just the static version');
+  // 侧边栏节点在登录壳层(不在 #content 里), 登录前可见
+  const shell = html.slice(0, html.indexOf('<script>'));
+  assert.ok(/id="sb-ver"/.test(shell), 'version node must live in the static shell, not a rendered view');
+});
