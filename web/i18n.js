@@ -522,4 +522,20 @@ window.I18N_EN = {
   "已切换至{lang}": "Switched to {lang}",
   "已切换至深色主题": "Dark theme enabled",
   "已切换至浅色主题": "Light theme enabled",
+
+  // ---- guard: destructive HTTP requests (P0-1) ----
+  "批量销毁处置": "Mass-destruction handling",
+  "硬底线阻断（推荐）": "Hard block (recommended)",
+  "降为逐条人工审批": "Downgrade to per-call approval",
+  "作用于清空/truncate/drop/恢复出厂等批量不可逆接口。设为 approve 后规则可停用，但每次调用仍需人工批准；单对象删除接口始终逐条审批，不受此项影响。":
+    "Applies to purge / truncate / drop / factory-reset style irreversible bulk endpoints. With approve the rule can be disabled, but every call still needs human approval; single-object delete endpoints always require per-call approval and are unaffected.",
+  "平台硬底线：批量/不可逆销毁，不可停用；如需删除测试请在设置中改为逐条审批":
+    "Platform hard baseline: bulk / irreversible destruction cannot be disabled. For delete testing, switch it to per-call approval in Settings.",
+
+  // ---- guard block kinds (P0-2, aligned with cmd/runner/guard_feedback.go) ----
+  "平台规则阻断（不可绕过）": "Blocked by platform rule (no workaround)",
+  "平台硬底线（不可协商）": "Platform hard baseline (non-negotiable)",
+  "人工否决": "Declined by operator",
+  "审批超时": "Approval timed out",
+  "控制面不可达（保守拒绝）": "Control plane unavailable (failed closed)",
 };

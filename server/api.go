@@ -414,6 +414,8 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request) {
 		out = append(out, map[string]any{
 			"id": id, "name": name, "target": target, "type": typ, "pattern": pattern,
 			"action": action, "message": msg, "priority": prio, "builtin": builtin, "enabled": enabled,
+			// hard: 硬底线规则不可停用(控制台据此渲染锁定态)。
+			"hard": hardDestructionRuleNames[name] && s.hardDestructionDenied(r.Context()),
 		})
 	}
 	writeJSON(w, 200, out)
@@ -423,14 +425,20 @@ func (s *Server) toggleRule(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	// 厂商底线(priority=1 的 host deny)不可禁用 —— 平台底线不容租户配置突破
 	var prio int
-	var action, target string
+	var name, action, target string
 	if err := s.pool.QueryRow(r.Context(),
-		`SELECT priority, action, target FROM intercept_rules WHERE id=$1`, id).Scan(&prio, &action, &target); err != nil {
+		`SELECT name, priority, action, target FROM intercept_rules WHERE id=$1`, id).Scan(&name, &prio, &action, &target); err != nil {
 		writeErr(w, 404, "not found")
 		return
 	}
 	if prio <= 1 && action == "deny" && target == "host" {
 		writeErr(w, 403, "vendor baseline rules cannot be disabled")
+		return
+	}
+	// 硬底线(批量/不可逆销毁)同样不可停用。需要放宽时改设置
+	// guard.hard_destruction=approve(降为逐条人工审批), 而不是关掉规则。
+	if hardDestructionRuleNames[name] && s.hardDestructionDenied(r.Context()) {
+		writeErr(w, 403, "hard destruction baseline cannot be disabled; set guard.hard_destruction=approve to require per-call approval instead")
 		return
 	}
 	if _, err := s.pool.Exec(r.Context(),

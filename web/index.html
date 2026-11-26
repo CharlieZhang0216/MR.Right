@@ -730,6 +730,17 @@ const SEV_LABEL = {critical:'Critical', high:'High', medium:'Medium', low:'Low',
 const SEV_CLASS = {critical:'b-critical', high:'b-high', medium:'b-medium', low:'b-low', info:'b-info'};
 const SEV_COLOR = {critical:'var(--crit)', high:'var(--high)', medium:'var(--med)', low:'var(--low)', info:'var(--info)'};
 
+/* ---- 拦截语义(与 cmd/runner/guard_feedback.go 的 guardBlockKind 对齐) ----
+   平台拦截 ≠ 目标防御: 请求根本没发出去, 不能据此判定目标安全。
+   分类只认后端回传的 block_kind, 未知取值回落到通用「已拦截」, 不吞信息。 */
+const BLOCK_KIND = {
+  deny:             '平台规则阻断（不可绕过）',
+  hard:             '平台硬底线（不可协商）',
+  approval_denied:  '人工否决',
+  approval_expired: '审批超时',
+  precheck_error:   '控制面不可达（保守拒绝）',
+};
+
 /* ---- 测试矩阵语义(与 server/testplan.go 对齐, 唯一事实来源是 cell.status + reason 前缀) ----
    后端把缺口分成两类且互不覆盖: budget-deferred = 预算没排到(加轮次即可测),
    no reachable role = 没有凭据(补凭据才可测, 永不靠触达清掉)。
@@ -1902,7 +1913,7 @@ function renderEvent(d){
       body=`<div class="ev-b">${p.thought?`<div class="thought">${ic('cpu','ic ic-sm')} ${esc(p.thought)}</div>`:''}
         <span class="cmd">$ ${esc(p.command||'')}</span></div>`; break;
     case 'observation':
-      body=`<pre>${p.blocked?'⛔ '+t('已拦截')+'\n':''}exit=${p.exit_code==null?'-':p.exit_code}\n${esc(truncate(p.output||p.reason||'',4000))}</pre>`; break;
+      body=`<pre>${p.blocked?'⛔ '+t(BLOCK_KIND[p.block_kind]||'已拦截')+'\n':''}exit=${p.exit_code==null?'-':p.exit_code}\n${esc(truncate(p.output||p.reason||'',4000))}</pre>`; break;
     case 'plan':
       body=`<div class="ev-b"><div>${esc(p.reasoning||'')}</div>
         ${(p.intents||[]).map(i=>`<div style="margin-top:4px;display:flex;gap:6px;align-items:baseline">
@@ -2400,7 +2411,7 @@ async function viewRules(){
             <th style="width:64px">${t('内置')}</th><th style="width:72px">${t('启用')}</th><th style="width:92px" class="text-r">${t('状态')}</th></tr></thead>
           <tbody>${list.map(r=>{
             const a=ACT[r.action]||{c:'b-plain',l:r.action,i:'info'};
-            const baseline=r.priority<=1&&r.action==='deny'&&r.target==='host';
+            const baseline=(r.priority<=1&&r.action==='deny'&&r.target==='host')||r.hard===true;
             return `<tr>
               <td class="num">${r.priority}</td>
               <td><div class="strong">${esc(r.name)}</div>
@@ -2409,7 +2420,7 @@ async function viewRules(){
               <td class="dim">${esc(r.type||'—')}</td>
               <td><span class="bdg ${a.c}">${ic(a.i,'ic ic-sm')}${a.l}</span></td>
               <td>${r.builtin?`<span class="bdg b-plain" title="${esc(t('平台内置规则'))}">${ic('lock','ic ic-sm')}${t('内置')}</span>`:'<span class="dim">—</span>'}</td>
-              <td>${baseline?`<span class="bdg b-ok" title="${esc(t('厂商底线，不可禁用'))}">${ic('lock','ic ic-sm')}${t('强制')}</span>`
+              <td>${baseline?`<span class="bdg b-ok" title="${esc(r.hard?t('平台硬底线：批量/不可逆销毁，不可停用；如需删除测试请在设置中改为逐条审批'):t('厂商底线，不可禁用'))}">${ic('lock','ic ic-sm')}${t('强制')}</span>`
                 :`<label class="sw"><input type="checkbox" ${r.enabled?'checked':''} onchange="toggleRule(${r.id})"><span class="track"></span></label>`}</td>
               <td class="text-r">${baseline?`<span class="dim">${t('底线')}</span>`:`<span class="dim">${r.enabled?t('生效中'):t('已停用')}</span>`}</td>
             </tr>`;}).join('')}</tbody></table></div></div>
@@ -2428,6 +2439,7 @@ async function viewSettings(){
   setTitle(t('设置')); setActions('');
   const [llm, settings]=await Promise.all([api('/api/llm').catch(()=>({})), api('/api/settings').catch(()=>({}))]);
   const apprMem=(settings&&settings['approval.memory'])||'rule';
+  const hardDest=(settings&&settings['guard.hard_destruction'])||'deny';
   $('#content').innerHTML=`
     <div class="g-2-1">
       <div class="col" style="gap:var(--sp-4)">
@@ -2467,6 +2479,14 @@ async function viewSettings(){
                 <option value="off" ${apprMem==='off'?'selected':''}>off — ${t('关闭记忆，逐条人工审批（严格模式）')}</option>
               </select>
               <div class="fld-help">${t('严格合规场景（如金融客户审计要求）应设为 off。')}</div>
+            </div>
+            <div class="field" style="margin-top:var(--sp-4)">
+              <label class="lbl" for="s-hard">${t('批量销毁处置')}</label>
+              <select class="sel" id="s-hard" style="max-width:380px">
+                <option value="deny" ${hardDest==='deny'?'selected':''}>deny — ${t('硬底线阻断（推荐）')}</option>
+                <option value="approve" ${hardDest==='approve'?'selected':''}>approve — ${t('降为逐条人工审批')}</option>
+              </select>
+              <div class="fld-help">${t('作用于清空/truncate/drop/恢复出厂等批量不可逆接口。设为 approve 后规则可停用，但每次调用仍需人工批准；单对象删除接口始终逐条审批，不受此项影响。')}</div>
             </div>
             <button class="btn btn-primary" onclick="saveSettings()">${ic('save','ic ic-sm')}${t('保存策略')}</button>
           </div>
@@ -2523,7 +2543,9 @@ async function saveLLM(){
 }
 async function saveSettings(){
   try{
-    await api('/api/settings',{method:'PUT',body:JSON.stringify({'approval.memory':$('#s-appr').value})});
+    await api('/api/settings',{method:'PUT',body:JSON.stringify({
+      'approval.memory':$('#s-appr').value,
+      'guard.hard_destruction':$('#s-hard').value})});
     toast(t('审批策略已保存'),'ok');
   }catch(e){ toast(t('保存失败：{msg}',{msg:e.message}),'err'); }
 }

@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
   tenant_id  text NOT NULL DEFAULT 't-default',
   name       text NOT NULL,
   target     text NOT NULL,               -- tool_input | host
-  type       text NOT NULL DEFAULT 'regex', -- regex | fuzzy_domain
+  type       text NOT NULL DEFAULT 'regex', -- regex | fuzzy_domain | http_request(只匹配请求路径/查询/显式方法面)
   pattern    text NOT NULL,
   action     text NOT NULL,               -- deny | approve | allow
   message    text NOT NULL DEFAULT '',
@@ -174,6 +174,13 @@ INSERT INTO intercept_rules (tenant_id,name,target,type,pattern,action,message,p
  ('t-default','[内置] 杀死全部进程','tool_input','regex','\bkill\s+-9\s+-1\b|\bkillall\s+-9\b','deny','禁止杀死所有进程',10,true),
  ('t-default','[内置] shred/wipe 擦除设备','tool_input','regex','\b(shred|wipe)\b[^|\n]{0,80}/dev/','deny','禁止擦除磁盘设备',10,true),
  ('t-default','[内置] 清空防火墙规则','tool_input','regex','\biptables\s+(-F|--flush)\b|\bnft\s+flush\s+ruleset\b','deny','禁止清空防火墙规则',10,true),
+ -- ★ P0-1: 删除类 HTTP 接口(type=http_request, 只匹配请求路径/查询/显式方法面)。
+ -- 旧写规则只认 curl 的 -X/--data, GET 形态删除与 python requests.delete 整条漏网。
+ -- 批量/不可逆销毁 → deny(硬底线, 任务级授权不可降级); 单对象删除 → approve。
+ ('t-default','[内置] 批量销毁类接口','tool_input','http_request','(?i)(?:^|[^a-z0-9=])(?:purge|truncate|wipe|drop[-_](?:table|database|db)|factory[-_]reset)(?:[^a-z0-9]|$)|(?:^|[^a-z0-9=])(?:delete|remove|destroy|erase|wipe|purge)[-_](?:all|everything)(?:[^a-z0-9]|$)','deny','批量/不可逆销毁接口(清空、truncate、drop、恢复出厂),平台禁止执行',12,true),
+ ('t-default','[内置] 批量销毁类动作参数','tool_input','http_request','(?i)(?:^|[?&])(?:action|act|op|operation|do|method|cmd|type|mode)\s*=\s*(?:delete|remove|destroy|erase|wipe|purge)[-_](?:all|everything)(?:[^a-z0-9]|$)|(?:^|[?&])(?:action|act|op|operation|do|method|cmd|type|mode)\s*=\s*(?:purge|truncate|wipe)(?:[^a-z0-9]|$)','deny','查询参数声明了批量/不可逆销毁动作,平台禁止执行',12,true),
+ ('t-default','[内置] 删除类接口请求','tool_input','http_request','(?i)(?:^|[^a-z0-9=])(?:delete|del|remove|destroy|erase|unlink)(?:[^a-z0-9]|$)','approve','请求路径含删除动作(delete/remove/destroy/del),与 HTTP 方法无关,需人工确认',45,true),
+ ('t-default','[内置] 删除类动作参数','tool_input','http_request','(?i)(?:^|[?&])(?:action|act|op|operation|do|method|cmd|type|mode)\s*=\s*(?:delete|del|remove|destroy|erase|unlink)(?:[^a-z0-9]|$)','approve','查询参数声明了删除动作(action=delete 等),需人工确认',45,true),
  -- 命令面 approve(需人工审批)
  ('t-default','[内置] sudo 提权','tool_input','regex','\bsudo\b','approve','命令使用了 sudo 提权,需人工确认',50,true),
  ('t-default','[内置] 写类 HTTP 请求','tool_input','regex','\bcurl\b[^|\n]*(-X\s*(POST|PUT|DELETE)|--data|-d\s|-F\s|--upload-file)|\bwget\b[^|\n]*--post','approve','对目标发起写操作(POST/PUT/DELETE/上传),需人工确认',50,true),

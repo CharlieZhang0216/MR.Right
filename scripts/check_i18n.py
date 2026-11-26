@@ -21,6 +21,10 @@ for m in re.finditer(r'\bt\(\s*"((?:[^"\\]|\\.)*)"', html):
 # data-i18n="…"
 for m in re.finditer(r'data-i18n="([^"]+)"', html):
     keys.add(m.group(1))
+# t(EXPR || '字面量') 形态: 动态查表 + 字面量兜底。兜底键线上真会用到,
+# 必须计入覆盖率, 否则漏译在未知取值时才暴露(见 BLOCK_KIND)。
+for m in re.finditer(r"\bt\(\s*[^()'\"]*\|\|\s*'((?:[^'\\]|\\.)*)'", html):
+    keys.add(m.group(1).replace("\\'", "'"))
 
 # 解析 EN 词典键(逐行 "key": )
 en_keys = set()
@@ -35,13 +39,13 @@ missing = sorted(k for k in keys if k not in en_keys)
 #   1. NAV / TASK_TABS:  label:'仪表盘'
 #   2. VIEW_TITLES:      dashboard:'仪表盘'
 #   3. stLabel / about:  ['待启动','Created']  (zh,en 成对数组)
-#   4. 语义映射表:       CELL_KIND / DIM_LABEL / SYS_MSG / SYS_MSG_PREFIX
+#   4. 语义映射表:       CELL_KIND / DIM_LABEL / BLOCK_KIND / SYS_MSG / SYS_MSG_PREFIX
 #      这些表的值在运行时经 t(meta.label) / t(SYS_MSG[s]) 间接引用。
 #      不识别它们会把线上真在用的译文误报成「可清理」, 照着删就砸翻译。
 CJK = re.compile(r"[一-鿿]")
 dynamic = set()
 # 映射表内的中文字面量(键或值)一律视为已引用
-for tbl in ("CELL_KIND", "DIM_LABEL", "SYS_MSG", "SYS_MSG_ENUM", "SYS_MSG_PREFIX", "SYS_MSG_RES"):
+for tbl in ("CELL_KIND", "DIM_LABEL", "BLOCK_KIND", "SYS_MSG", "SYS_MSG_ENUM", "SYS_MSG_PREFIX", "SYS_MSG_RES"):
     m = re.search(r"^const " + tbl + r"\s*=\s*[\{\[]", html, re.M)
     if not m:
         continue

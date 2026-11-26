@@ -400,3 +400,67 @@ test('MTX-05: unknown system message payload is escaped, never executed', () => 
   assert.ok(!/<img\b/i.test(el.innerHTML), 'system msg injected an active tag');
   assert.ok(el.innerHTML.includes(escaped(payloads[0])), 'system msg not escaped');
 });
+
+// ---------- 8. 拦截语义(P0-2) ----------
+// 平台拦截 ≠ 目标防御。前端必须按 block_kind 分类呈现, 而不是笼统一句
+// 「已拦截」—— 用户要能一眼分清「平台不许做」和「人没批」, 否则会把
+// 平台管控误读成目标的安全结论。
+
+test('MTX-08: BLOCK_KIND covers every runner guard kind with distinct labels', () => {
+  const c = ctxWith({}, []);
+  const start = lines.findIndex(line => line.startsWith('const BLOCK_KIND = '));
+  assert.notEqual(start, -1, 'missing BLOCK_KIND');
+  vm.runInContext(constant('BLOCK_KIND'), c);
+  const map = vm.runInContext('BLOCK_KIND', c);
+  const kinds = ['deny', 'hard', 'approval_denied', 'approval_expired', 'precheck_error'];
+  for (const k of kinds) {
+    assert.ok(typeof map[k] === 'string' && map[k].length > 0, `missing label for ${k}`);
+  }
+  // 标签必须互不相同, 否则分类在 UI 上等于没做
+  assert.equal(new Set(kinds.map(k => map[k])).size, kinds.length, 'labels must be distinct');
+  // 平台类必须点明「不可绕过 / 不可协商」, 人工类必须点明是人
+  assert.match(map.deny, /不可绕过/);
+  assert.match(map.hard, /不可协商/);
+  assert.match(map.approval_denied, /人工/);
+});
+
+test('MTX-08: observation renders the kind-specific label, unknown kind falls back', () => {
+  const rc = ctxWith({}, []);
+  vm.runInContext(constant('BLOCK_KIND'), rc);
+  vm.runInContext(declaration('renderEvent'), rc);
+  rc.document = { createElement: () => ({ dataset: {}, classList: { add() {} }, set innerHTML(v) { this._h = v; }, get innerHTML() { return this._h; } }) };
+  const render = vm.runInContext('renderEvent', rc);
+  const mk = (kind) => render({ kind: 'observation', ts: Date.now(), payload: { blocked: true, block_kind: kind, reason: 'why' } });
+  assert.ok(mk('hard').innerHTML.includes('平台硬底线（不可协商）'), 'hard label missing');
+  assert.ok(mk('approval_denied').innerHTML.includes('人工否决'), 'human denial label missing');
+  // 未知/缺失 kind 回落到通用词, 不吞掉 reason
+  for (const k of ['weird', undefined]) {
+    const out = mk(k).innerHTML;
+    assert.ok(out.includes('已拦截'), 'unknown kind must fall back');
+    assert.ok(out.includes('why'), 'reason must survive');
+  }
+  // 未拦截的观察不得出现拦截标签
+  const ok = render({ kind: 'observation', ts: Date.now(), payload: { exit_code: 0, output: 'HTTP/1.1 200 OK' } });
+  assert.ok(!ok.innerHTML.includes('已拦截'), 'executed observation must not be labelled blocked');
+});
+
+test('MTX-08: block labels are localized in EN with no Chinese residue', () => {
+  const win = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'i18n.js'), 'utf8'), { window: win });
+  const rc = ctxWith({}, []);
+  rc.LANG = 'en';
+  rc.I18N_EN = win.I18N_EN;
+  rc.window = win;
+  rc.t = (s, vars) => {
+    const out = (rc.LANG === 'en' && win.I18N_EN[s]) || s;
+    return vars ? out.replace(/\{(\w+)\}/g, (_, k) => vars[k]) : out;
+  };
+  vm.runInContext(constant('BLOCK_KIND'), rc);
+  vm.runInContext(declaration('renderEvent'), rc);
+  rc.document = { createElement: () => ({ dataset: {}, classList: { add() {} }, set innerHTML(v) { this._h = v; }, get innerHTML() { return this._h; } }) };
+  const render = vm.runInContext('renderEvent', rc);
+  for (const k of ['deny', 'hard', 'approval_denied', 'approval_expired', 'precheck_error', 'weird']) {
+    const out = render({ kind: 'observation', ts: Date.now(), payload: { blocked: true, block_kind: k, reason: 'platform refused' } }).innerHTML;
+    assert.ok(!/[一-鿿]/.test(out), `EN observation kept Chinese for kind=${k}: ${out}`);
+  }
+});

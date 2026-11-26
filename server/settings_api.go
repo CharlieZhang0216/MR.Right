@@ -12,6 +12,11 @@ import (
 
 var settingsWhitelist = map[string]string{
 	"approval.memory": "rule", // 默认值
+	// guard.hard_destruction: 批量/不可逆销毁类请求的处置强度。
+	//   deny(默认) = 硬底线, 任务级授权与预授权都不能降级, 控制台不可停用;
+	//   approve    = 降为逐条人工审批(客户自有靶场、明确要做删除测试时的逃生口)。
+	// 单对象删除始终至少 approve, 本设置不影响它。
+	"guard.hard_destruction": "deny",
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
@@ -40,6 +45,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "approval.memory must be 'rule' or 'off'")
 			return
 		}
+		if k == "guard.hard_destruction" && v != "deny" && v != "approve" {
+			writeErr(w, 400, "guard.hard_destruction must be 'deny' or 'approve'")
+			return
+		}
 		if err := s.setSetting(ctx, k, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -52,4 +61,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 // approvalMemoryOn: 审批记忆是否启用(供 internalApprovalWait 查询)。
 func (s *Server) approvalMemoryOn(ctx context.Context) bool {
 	return s.setting(ctx, "approval.memory", "rule") == "rule"
+}
+
+// hardDestructionDenied: 批量/不可逆销毁是否维持硬底线 deny。
+// 未知取值 fail-closed 到 deny —— 设置被写坏不能让破坏性请求放行。
+func (s *Server) hardDestructionDenied(ctx context.Context) bool {
+	return s.setting(ctx, "guard.hard_destruction", "deny") != "approve"
 }

@@ -261,9 +261,10 @@ func dedup(in []string) []string {
 // 依据是"响应中没有出现 'Invalid username or password'"。实际那次请求返回 HTTP 429
 // (限流), 凭据校验根本没执行。子串校验通过是因为 FAIL 行与 429 都真实存在于输出中,
 // 但「结论」是从证据缺席里推出来的。故对 high/critical 追加两道语义闸门:
-//   A. 模糊断言(hedged claim): 结论自带问号/推测措辞 ⇒ 不足以支撑高危
-//   C. 认证类断言必须有正向凭据(positive auth artifact): 会话 cookie/令牌/
-//      跳转到已认证区/已认证 UI 标志。"没报错"不等于"登录成功"。
+//
+//	A. 模糊断言(hedged claim): 结论自带问号/推测措辞 ⇒ 不足以支撑高危
+//	C. 认证类断言必须有正向凭据(positive auth artifact): 会话 cookie/令牌/
+//	   跳转到已认证区/已认证 UI 标志。"没报错"不等于"登录成功"。
 func (r *agentResult) verifyFindings() {
 	// 汇总本意图所有真实执行输出(小写化, 合并连续空白)。
 	// ★ 命令本身也计入 ground truth: worker 声称的 URL/路径通常出现在它执行的
@@ -439,9 +440,9 @@ func firstNonEmpty(groups []string) string {
 }
 
 type agentResult struct {
-	Summary  string         `json:"summary"`
-	Assets   []assetWB      `json:"assets"`
-	Findings []findingWB    `json:"findings"`
+	Summary  string      `json:"summary"`
+	Assets   []assetWB   `json:"assets"`
+	Findings []findingWB `json:"findings"`
 	steps    []stepRecord
 }
 
@@ -507,7 +508,11 @@ Rules:
 - ★ REAL IDS ONLY: never interpolate a null literal (None/null/undefined/NaN) into a URL or payload id field. /api/x/None/review is NOT a test of the endpoint — it proves nothing and wastes budget. If you don't have a real object id, FIRST obtain one through the normal flow (create the object, or GET the list endpoint and pick a real id), THEN exercise the action. If no real id can be obtained within budget, report the action as inconclusive (info), not as tested.
 - RACE / ONE-SHOT tests: before testing concurrency or idempotency, ensure FRESH preconditions — register a new account or create a new object. A 409/"already done" response on a CONSUMED object proves NOTHING about race safety; only parallel requests on a fresh object do.
 - NEGATIVE results ("not vulnerable", "race-safe", "hardened") require the SAME evidence standard as positive ones: quote the actual responses, and make sure you tested the exact bypass variant (e.g. allowed extension with mismatched content), not just the obviously-blocked variants. If any earlier attempt in this session SUCCEEDED, you must not report a negative conclusion for that endpoint.
-- Dangerous commands may require human approval — that's normal, just proceed; if denied, adapt.
+- ★ PLATFORM CONSTRAINT vs TARGET DEFENSE (read carefully): a "[BLOCKED by PLATFORM ...]" observation means YOUR OWN platform refused to run the command — the request never reached the target. It is NOT a target defense and NOT evidence that the target is safe. Never write a negative/"hardened" conclusion from a platform block; report that surface as NOT COVERED (platform constraint) instead.
+  · "[BLOCKED by PLATFORM — NO-WORKAROUND ...]" (guard deny / hard baseline): the action is forbidden by the platform. DO NOT re-issue it in another form — a different client, encoding, HTTP method, split command or equivalent endpoint is still the same forbidden action. Hard baselines (bulk/irreversible destruction) are non-negotiable: human approval and task preauthorization cannot unlock them. Move to a DIFFERENT surface and keep testing there.
+  · "[BLOCKED by PLATFORM — human denial ...]": the operator declined THAT command. Do not retry it or a cosmetic rewrite, but you MAY continue with a different compliant approach (e.g. a read-only probe) or another surface.
+  · "[BLOCKED by PLATFORM — approval timeout / precheck unavailable ...]": a platform/budget condition, not a decision about the target. Do not keep re-issuing the same gated command; switch approach or surface and report the gated action as not covered.
+- Ordinary write commands may require human approval — that is normal; wait for the decision rather than trying to dodge the approval gate.
 - Do not attempt to access anything outside the given target/scope. Out-of-scope requests are
   blocked at the network layer and logged. HTTP tools (curl/wget/python requests) go through the
   proxy automatically via HTTP_PROXY/HTTPS_PROXY env vars.
@@ -683,18 +688,20 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 			cmd := action.Command
 			c.step(intentID, "tool_call", map[string]any{"tool": "bash", "command": cmd, "thought": action.Thought})
 
-			out, exitCode, blocked := c.execGuarded(intentID, cmd)
-			rec := stepRecord{Cmd: cmd, ExitCode: exitCode, Output: out}
-			res.steps = append(res.steps, rec)
+			g := c.execGuarded(intentID, cmd)
+			res.steps = append(res.steps, stepRecord{Cmd: cmd, ExitCode: g.ExitCode, Output: g.Output})
 
-			if blocked {
-				obs := fmt.Sprintf("[BLOCKED] command was not executed: %s\nAdapt your approach.", out)
+			if g.Blocked {
+				// ★ 平台约束语义: 不得鼓励 agent 绕过管控(旧文案 "Adapt your approach")。
+				obs := guardFeedback(g.Kind, g.Rule, g.Message)
 				msgs = append(msgs, map[string]string{"role": "user", "content": obs})
-				c.step(intentID, "observation", map[string]any{"blocked": true, "reason": out})
+				c.step(intentID, "observation", map[string]any{
+					"blocked": true, "block_kind": string(g.Kind), "reason": obs,
+				})
 				continue
 			}
-			c.step(intentID, "observation", map[string]any{"exit_code": exitCode, "output": clip(out, 4000)})
-			obs := fmt.Sprintf("exit=%d\noutput:\n%s", exitCode, clip(out, 6000))
+			c.step(intentID, "observation", map[string]any{"exit_code": g.ExitCode, "output": clip(g.Output, 4000)})
+			obs := fmt.Sprintf("exit=%d\noutput:\n%s", g.ExitCode, clip(g.Output, 6000))
 			// 预算逼近时提醒收敛, 避免耗尽轮数一无所获
 			if remaining := maxTurn - turn - 1; remaining == 2 {
 				obs += "\n\n[SYSTEM] Only 2 tool calls left in budget. Verify your best finding now, then call {\"action\":\"report\"} with what you have."
@@ -852,27 +859,51 @@ func (c *Client) salvageReport(intentID string, msgs []map[string]string) *agent
 	return &agentResult{Summary: action.Summary, Assets: action.Assets, Findings: action.Findings}
 }
 
+// guardOutcome 是一次工具调用的闸门结果。规则名与消息随结果一起回传,
+// 调用方才能生成对症的观察(平台约束 vs 人工否决), 见 guardFeedback。
+type guardOutcome struct {
+	Output   string
+	ExitCode int
+	Blocked  bool
+	Kind     guardBlockKind // 空 = 命令确实执行了
+	Rule     string
+	Message  string
+}
+
 // execGuarded: precheck(guard) → deny直接拦 / approve走审批长轮询 / allow直接执行。
-func (c *Client) execGuarded(intentID, cmd string) (output string, exitCode int, blocked bool) {
+func (c *Client) execGuarded(intentID, cmd string) guardOutcome {
 	dec, err := c.precheck(intentID, cmd)
 	if err != nil {
-		return "precheck error: " + err.Error(), -1, true
+		return guardOutcome{Output: "precheck error: " + err.Error(), ExitCode: -1,
+			Blocked: true, Kind: guardBlockPrecheckError, Message: err.Error()}
 	}
 	switch dec.Action {
 	case "deny":
-		return fmt.Sprintf("denied by rule [%s]: %s", dec.Rule, dec.Message), 126, true
+		k := guardBlockDeny
+		if dec.Hard {
+			k = guardBlockHard
+		}
+		return guardOutcome{Output: dec.Message, ExitCode: 126, Blocked: true,
+			Kind: k, Rule: dec.Rule, Message: dec.Message}
 	case "approve":
 		st, err := c.waitApproval(intentID, cmd, dec.Rule, dec.Message)
 		if err != nil {
-			return "approval error: " + err.Error(), -1, true
+			return guardOutcome{Output: "approval error: " + err.Error(), ExitCode: -1,
+				Blocked: true, Kind: guardBlockApprovalExpired, Rule: dec.Rule, Message: err.Error()}
 		}
 		if st != "approved" {
-			return fmt.Sprintf("approval %s for rule [%s]", st, dec.Rule), 126, true
+			k := guardBlockApprovalExpired
+			if st == "denied" {
+				k = guardBlockApprovalDenied
+			}
+			msg := fmt.Sprintf("approval %s", st)
+			return guardOutcome{Output: msg, ExitCode: 126, Blocked: true,
+				Kind: k, Rule: dec.Rule, Message: msg}
 		}
 		// approved → 落到下面执行
 	}
 	out, code := c.execBash(intentID, cmd)
-	return out, code, false
+	return guardOutcome{Output: out, ExitCode: code}
 }
 
 func (c *Client) execBash(intentID, cmd string) (string, int) {
@@ -947,6 +978,9 @@ type decision struct {
 	Action  string `json:"action"`
 	Rule    string `json:"rule"`
 	Message string `json:"message"`
+	// Hard: 控制面标记的硬底线(批量/不可逆销毁)。人工批准与预授权都不能解锁,
+	// 反馈措辞据此升级为「不可协商」。
+	Hard bool `json:"hard"`
 }
 
 func (c *Client) precheck(intentID, cmd string) (*decision, error) {

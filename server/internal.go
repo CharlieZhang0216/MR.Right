@@ -34,7 +34,31 @@ func (s *Server) loadRules(ctx context.Context, target string) []guard.Rule {
 		}
 		out = append(out, r)
 	}
-	return out
+	return s.applyGuardPolicy(ctx, out)
+}
+
+// hardDestructionRuleNames 是「批量/不可逆销毁」类内置规则。它们默认是硬底线:
+// 任务级授权与预授权都不能把 deny 降级, 控制台也不允许停用。
+//
+// 为什么单列名单而不是给所有 deny 加锁: 用户明确要求「不要过度限制, 免得伤到
+// 其他类型靶机」。客户在自有环境里做删除测试是合理需求, 因此提供
+// settings.guard.hard_destruction=approve 的显式逃生口 —— 降级后仍逐条人工审批,
+// 不是放行。单对象删除规则从来就是 approve, 不受本机制影响。
+var hardDestructionRuleNames = map[string]bool{
+	"[内置] 批量销毁类接口":   true,
+	"[内置] 批量销毁类动作参数": true,
+}
+
+// applyGuardPolicy 把平台策略(硬底线)叠加到规则集上。策略存在 settings 里,
+// 规则表只存策略数据本身 —— 单一事实来源, 避免两处状态漂移。
+func (s *Server) applyGuardPolicy(ctx context.Context, rules []guard.Rule) []guard.Rule {
+	hard := s.hardDestructionDenied(ctx)
+	for i := range rules {
+		if hardDestructionRuleNames[rules[i].Name] {
+			rules[i].Hard = hard
+		}
+	}
+	return rules
 }
 
 func (s *Server) internalRules(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +241,7 @@ func (s *Server) internalPrecheck(w http.ResponseWriter, r *http.Request) {
 			Scan(&intentTask, &intentMode)
 		if applyPreauthorizedWrite(&d, s.taskPreauthWrites(ctx, intentTask)) {
 			s.logActivity(ctx, intentTask, req.IntentID, "system", map[string]any{
-				"msg": "write auto-approved (task preauthorization)",
+				"msg":  "write auto-approved (task preauthorization)",
 				"rule": d.Rule, "command": truncateStr(req.Command, 200),
 			})
 		}
