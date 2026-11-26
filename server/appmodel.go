@@ -76,6 +76,7 @@ type modelDecision struct {
 	Next     []plannerIntent // complete=false 时下一步建模探查意图
 	Reason   string
 	usage    llm.Usage
+	model    string // 实际服务的模型
 }
 
 const modelerSystem = `You are the application modeler of Mr.Right, an autonomous penetration-testing platform operating ONLY against explicitly authorized targets.
@@ -137,7 +138,7 @@ func modelingCap(b budget) int {
 // runModelingPhase: Phase A 循环。返回(最终轮次水位, 是否过闸)。
 // 轮次与渗透意图共用 intents 水位(mode='model'), 续跑时由 loadAppModel
 // 判定已完成建模直接跳过 —— 重启不重复烧建模预算(ADR-015b 同语义)。
-func (s *Server) runModelingPhase(ctx context.Context, taskID string, prov *llm.Provider, b budget, scope []string, goal, title string, startRound int) (int, bool) {
+func (s *Server) runModelingPhase(ctx context.Context, taskID string, prov *llm.Pool, b budget, scope []string, goal, title string, startRound int) (int, bool) {
 	cap := modelingCap(b)
 	round := startRound
 	for i := 0; i < cap; i++ {
@@ -161,7 +162,7 @@ func (s *Server) runModelingPhase(ctx context.Context, taskID string, prov *llm.
 			// 建模失败不致命: 带着已有模型(可能为空)进入渗透, 旧范式兜底。
 			return round, draft != nil && draft.modelComplete()
 		}
-		s.recordLLMUsage(ctx, taskID, "modeler", prov, dec.usage)
+		s.recordLLMUsage(ctx, taskID, "modeler", dec.model, dec.usage)
 		s.saveAppModel(ctx, taskID, &dec.Model, dec.Complete)
 		s.logActivity(ctx, taskID, "", "model", map[string]any{
 			"round": round, "complete": dec.Complete, "reasoning": dec.Reason,
@@ -620,7 +621,7 @@ func (s *Server) appModelComplete(ctx context.Context, taskID string) bool {
 
 // ---------- LLM 决策 ----------
 
-func (s *Server) askModeler(ctx context.Context, prov *llm.Provider, title, goal string, scope []string, situation string, round int) (*modelDecision, error) {
+func (s *Server) askModeler(ctx context.Context, prov *llm.Pool, title, goal string, scope []string, situation string, round int) (*modelDecision, error) {
 	user := fmt.Sprintf(`Task: %s
 Goal: %s
 Authorized scope (ONLY these may be targeted): %s
@@ -651,7 +652,7 @@ Modeling round: %d
 			valid = append(valid, in)
 		}
 	}
-	return &modelDecision{Model: out.Model, Complete: out.Complete, Next: valid, Reason: out.Reasoning, usage: resp.Usage}, nil
+	return &modelDecision{Model: out.Model, Complete: out.Complete, Next: valid, Reason: out.Reasoning, usage: resp.Usage, model: resp.Model}, nil
 }
 
 // ---------- 消费侧: situation 段落 ----------

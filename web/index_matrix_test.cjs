@@ -729,3 +729,75 @@ test('MTX-11: the drawer gates retest on bound evidence and carries the notice',
   assert.ok(gated, 'retest must be disabled until evidence is bound');
   assert.ok(inlineScript.includes("${renderEvidenceChain(f)}"), 'evidence chain must be rendered in the drawer');
 });
+
+// ---------- 12. 模型池健康展示 ----------
+//
+// 后端把硬失败(401/402/403/404)与瞬态(429/5xx)分流后, 前端若一律显示"正常",
+// 用户就看不出「密钥废了要人去改」和「限流平台会自己扛」的区别 —— 后端的分流
+// 在 UI 上等于没做。更糟的是把从未探测过的 profile 显示成"可用", 那是捏造状态。
+
+function poolCtx() {
+  const c = ctxWith({}, ['esc', 'truncate', 'num', 'fmtTime']);
+  for (const n of ['poolHealthLabel', 'poolHealthClass', 'poolFailureHint', 'renderPoolRows']) {
+    vm.runInContext(declaration(n), c);
+  }
+  return c;
+}
+
+test('MTX-12: pool health has three honest states, never a fabricated OK', () => {
+  const c = poolCtx();
+  const label = vm.runInContext('poolHealthLabel', c);
+  const klass = vm.runInContext('poolHealthClass', c);
+  assert.equal(label({ open: true, last_ok: '2026-11-26T02:00:00Z' }), '熔断中');
+  assert.equal(klass({ open: true }), 'b-err');
+  assert.equal(label({ open: false, last_ok: '2026-11-26T02:00:00Z' }), '可用');
+  assert.equal(klass({ open: false, last_ok: '2026-11-26T02:00:00Z' }), 'b-ok');
+  // 从未成功过 → 未探测, 不得显示可用
+  assert.equal(label({ open: false }), '未探测');
+  assert.equal(label({ open: false, last_ok: '0001-01-01T00:00:00Z' }), '未探测');
+  assert.equal(label(null), '未探测');
+  assert.notEqual(klass({ open: false }), 'b-ok', 'an unprobed profile must not look healthy');
+});
+
+test('MTX-12: fatal and transient failures get different, actionable guidance', () => {
+  const c = poolCtx();
+  const hint = vm.runInContext('poolFailureHint', c);
+  const fatal = hint({ reason: 'fatal' });
+  const transient = hint({ reason: 'transient' });
+  const request = hint({ reason: 'request' });
+  assert.ok(fatal.includes('重试不会恢复'), 'fatal must say retrying is useless');
+  assert.ok(fatal.includes('检查'), 'fatal must tell the human to fix the config');
+  assert.ok(transient.includes('退避重试'), 'transient must say the platform handles it');
+  assert.ok(!transient.includes('重试不会恢复'), 'transient must not read as fatal');
+  assert.ok(request.includes('未熔断'), 'a 400 must be explained as not tripping the breaker');
+  assert.equal(hint({}), '');
+  assert.equal(hint(null), '');
+});
+
+test('MTX-12: an open breaker shows its recovery time, not a silent red badge', () => {
+  const c = poolCtx();
+  const html = vm.runInContext('renderPoolRows', c)(
+    [{ id: 'p1', name: 'primary', base_url: 'http://a/v1', model: 'm-a', priority: 10, enabled: true }],
+    [{ id: 'p1', open: true, until: '2026-11-26T03:05:00Z', reason: 'fatal', last_ok: '2026-11-26T02:00:00Z' }]);
+  assert.ok(html.includes('熔断中'), 'breaker state must be visible');
+  assert.ok(html.includes('恢复'), 'recovery time must be shown so the user knows it self-heals');
+  assert.ok(html.includes('重试不会恢复'), 'the fatal-failure guidance must reach the row');
+  assert.ok(html.includes("deleteProfile('p1')") && html.includes("openProfileModal('p1')"));
+});
+
+test('MTX-12: an empty pool says it falls back, never implies models are configured', () => {
+  const c = poolCtx();
+  const html = vm.runInContext('renderPoolRows', c)([], []);
+  assert.ok(html.includes('沿用上方单模型配置'), 'must explain the fallback');
+  assert.ok(!html.includes('<table'), 'no phantom rows');
+  // 缺字段不得崩
+  assert.ok(vm.runInContext('renderPoolRows', c)(null, null).includes('沿用'));
+});
+
+test('MTX-12: a profile with no health data is rendered as unprobed', () => {
+  const c = poolCtx();
+  const html = vm.runInContext('renderPoolRows', c)(
+    [{ id: 'p9', name: 'new', base_url: 'http://n/v1', model: 'm-n', priority: 50, enabled: false }], []);
+  assert.ok(html.includes('未探测'), 'missing health must not be rendered as available');
+  assert.ok(!html.includes('b-ok">可用'), 'must not fabricate a healthy badge');
+});

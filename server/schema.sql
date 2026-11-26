@@ -369,3 +369,41 @@ CREATE TABLE IF NOT EXISTS finding_retests (
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS finding_retests_idx ON finding_retests(finding_id, created_at);
+
+-- ============ 迁移: 多模型池 (P2-6) ============
+-- 单 provider 时一次 401(密钥失效)/402(余额耗尽) 会让整轮任务直接失败, 而这两类
+-- 错误重试永远不会好。池按链序 failover: 硬失败首触熔断 + 冷却, 瞬态退避重试。
+-- priority 小者先试(链序即优先级, 不做负载均衡 —— 主模型稳定时不该被随机分流)。
+-- api_key 明文存库与 llm.api_key 一致(控制面本就持有密钥); API 出口一律掩码。
+CREATE TABLE IF NOT EXISTS llm_profiles (
+  id          text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  name        text NOT NULL DEFAULT '',
+  base_url    text NOT NULL DEFAULT '',
+  api_key     text NOT NULL DEFAULT '',
+  model       text NOT NULL DEFAULT '',
+  priority    int  NOT NULL DEFAULT 100,
+  enabled     boolean NOT NULL DEFAULT true,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS llm_profiles_priority_idx ON llm_profiles(priority, created_at);
+
+-- ============ 迁移: 多模型池 (P2-6) ============
+-- 单 provider 时一次 401(密钥失效)/402(余额耗尽) 会让整轮任务直接失败, 而这两类
+-- 错误重试永远不会好。池按链序 failover: 硬失败首触熔断 + 冷却, 瞬态退避重试。
+-- priority 小者先试(链序即优先级, 不做负载均衡 —— 主模型稳定时不该被随机分流)。
+-- api_key 明文存库与 llm.api_key 一致(控制面本就持有密钥); API 出口一律掩码。
+CREATE TABLE IF NOT EXISTS llm_profiles (
+  id          text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  name        text NOT NULL DEFAULT '',
+  base_url    text NOT NULL DEFAULT '',
+  api_key     text NOT NULL DEFAULT '',
+  model       text NOT NULL DEFAULT '',
+  priority    int  NOT NULL DEFAULT 100,
+  enabled     boolean NOT NULL DEFAULT true,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS llm_profiles_priority_idx ON llm_profiles(priority, created_at);

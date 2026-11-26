@@ -609,4 +609,42 @@ window.I18N_EN = {
   "重测失败：{msg}": "Retest failed: {msg}",
   "平台只记录重测过程，不自动判定「已修复 / 仍存在」。没复现不等于已修复：前置条件、凭据或目标状态都可能导致复现失败，请对比重测证据后人工判定。":
     "The platform only records the retest; it never declares an issue fixed or still present. A failed reproduction is not proof of a fix — preconditions, credentials or target state can all break it. Compare the retest evidence and decide yourself.",
+
+  // ---- 模型池: 链序 failover + 熔断 ----
+  "模型池": "Model pool",
+  "添加模型": "Add model",
+  "编辑模型": "Edit model",
+  "编辑": "Edit",
+  "保存": "Save",
+  "名称": "Name",
+  "主模型": "Primary model",
+  "优先级": "Priority",
+  "启用": "Enabled",
+  "是": "Yes",
+  "否": "No",
+  "可用": "Available",
+  "熔断中": "Circuit open",
+  "未探测": "Not probed",
+  "恢复": "Recovers",
+  "按优先级链序尝试：主模型不可用时自动切换备份。":
+    "Tried in priority order: when the primary model is unavailable the pool fails over to a backup.",
+  "密钥失效 / 余额耗尽 / 模型不存在属硬失败，首次即熔断并冷却，不做无谓重试；限流与 5xx 属瞬态，先退避重试再换家。":
+    "Invalid keys, exhausted balance and unknown models are fatal: the breaker opens on first touch and cools down instead of retrying pointlessly. Rate limits and 5xx are transient: back off and retry before failing over.",
+  "未添加任何模型时，沿用上方单模型配置。":
+    "With no profiles added, the single-model configuration above is used.",
+  "尚未添加模型池条目，当前沿用上方单模型配置。":
+    "No pool entries yet — the single-model configuration above is in use.",
+  "数字小者先试。主模型稳定可用时不会被分流到备份。":
+    "Lower numbers are tried first. A healthy primary is never load-balanced away to a backup.",
+  "硬失败：密钥失效 / 余额耗尽 / 模型不存在。重试不会恢复，请检查该模型配置。":
+    "Fatal failure: invalid key, exhausted balance or unknown model. Retrying will not help — check this model's configuration.",
+  "瞬态失败：限流或服务端错误，平台会自动退避重试并尝试备份模型。":
+    "Transient failure: rate limit or server error. The platform backs off, retries and tries backup models.",
+  "请求被拒绝：提示词或参数问题，换模型也无用，未熔断。":
+    "Request rejected: a prompt or parameter problem. Switching models will not help; the breaker stays closed.",
+  "模型配置已保存": "Model configuration saved",
+  "模型已删除": "Model deleted",
+  "删除模型": "Delete model",
+  "删除后该模型不再参与故障切换。确认删除？":
+    "This model will no longer take part in failover. Delete it?",
 };

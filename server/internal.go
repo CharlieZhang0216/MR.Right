@@ -605,16 +605,10 @@ func truncRespBody(rawURL, body string) string {
 
 // ---------- LLM 代理(保护密钥: runner 不持有 key) ----------
 
-func (s *Server) llmProvider(ctx context.Context) (*llm.Provider, error) {
-	apiKey := s.setting(ctx, "llm.api_key", "")
-	if apiKey == "" {
-		return nil, errLLMNotConfigured
-	}
-	return llm.New(llm.Config{
-		BaseURL: s.setting(ctx, "llm.base_url", "https://api.deepseek.com/v1"),
-		APIKey:  apiKey,
-		Model:   s.setting(ctx, "llm.model", "deepseek-chat"),
-	}), nil
+// llmProvider 返回带熔断状态的多模型池(P2-6)。
+// 未配置任何 profile 时回落既有 llm.* 单 provider 设置, 老部署零改动可用。
+func (s *Server) llmProvider(ctx context.Context) (*llm.Pool, error) {
+	return s.llmPool(ctx)
 }
 
 func (s *Server) internalLLM(w http.ResponseWriter, r *http.Request) {
@@ -643,6 +637,7 @@ func (s *Server) internalLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	s.recordLLMUsage(ctx, req.TaskID, req.Role, prov, resp.Usage)
-	writeJSON(w, 200, map[string]any{"text": resp.Text})
+	// ★ 计量按**实际服务的模型**记: failover 后若仍按主模型记账, 成本归因全错。
+	s.recordLLMUsage(ctx, req.TaskID, req.Role, resp.Model, resp.Usage)
+	writeJSON(w, 200, map[string]any{"text": resp.Text, "model": resp.Model, "profile_id": resp.ProfileID})
 }

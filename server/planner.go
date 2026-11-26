@@ -186,7 +186,7 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 			situation := s.buildSituation(ctx, taskID, scope, round) + notice
 			decision, err := s.askPlanner(ctx, prov, title, goal, scope, situation, round, limit)
 			if err == nil {
-				s.recordLLMUsage(ctx, taskID, "planner", prov, decision.usage)
+				s.recordLLMUsage(ctx, taskID, "planner", decision.model, decision.usage)
 			}
 			return decision, err
 		},
@@ -309,19 +309,14 @@ func (s *Server) executePlannerRound(ctx context.Context, taskID string, round i
 	return nil
 }
 
-func (s *Server) plannerContext(ctx context.Context, taskID string) (*llm.Provider, budget, []string, string, string, error) {
-	apiKey := s.setting(ctx, "llm.api_key", "")
-	if apiKey == "" {
-		return nil, budget{}, nil, "", "", fmt.Errorf("LLM not configured: set api_key in /api/llm or env at startup")
+func (s *Server) plannerContext(ctx context.Context, taskID string) (*llm.Pool, budget, []string, string, string, error) {
+	prov, err := s.llmPool(ctx)
+	if err != nil {
+		return nil, budget{}, nil, "", "", fmt.Errorf("LLM not configured: add a model profile or set api_key in /api/llm")
 	}
-	prov := llm.New(llm.Config{
-		BaseURL: s.setting(ctx, "llm.base_url", "https://api.deepseek.com/v1"),
-		APIKey:  apiKey,
-		Model:   s.setting(ctx, "llm.model", "deepseek-chat"),
-	})
 	var scopeB, budgetB []byte
 	var goal, title string
-	err := s.pool.QueryRow(ctx, `SELECT title, goal, scope, budget FROM tasks WHERE id=$1`, taskID).
+	err = s.pool.QueryRow(ctx, `SELECT title, goal, scope, budget FROM tasks WHERE id=$1`, taskID).
 		Scan(&title, &goal, &scopeB, &budgetB)
 	if err != nil {
 		return nil, budget{}, nil, "", "", err
@@ -339,6 +334,7 @@ type plannerDecision struct {
 	reasoning string
 	summary   string
 	usage     llm.Usage
+	model     string // 实际服务的模型(failover 后可能不是主模型)
 }
 
 func (d plannerDecision) summaryOr(def string) string {
@@ -381,7 +377,7 @@ Respond with ONLY a JSON object:
 or when finished:
 {"done": true, "reasoning": "<short>", "intents": [], "summary": "<what was achieved, key findings>"}`
 
-func (s *Server) askPlanner(ctx context.Context, prov *llm.Provider, title, goal string, scope []string, situation string, round, maxRounds int) (*plannerDecision, error) {
+func (s *Server) askPlanner(ctx context.Context, prov *llm.Pool, title, goal string, scope []string, situation string, round, maxRounds int) (*plannerDecision, error) {
 	user := fmt.Sprintf(`Task: %s
 Goal: %s
 Authorized scope (ONLY these may be targeted): %s
@@ -419,7 +415,7 @@ Round: %d/%d
 		}
 	}
 	out.Intents = valid
-	return &plannerDecision{intents: out.Intents, done: out.Done, reasoning: out.Reasoning, summary: out.Summary, usage: resp.Usage}, nil
+	return &plannerDecision{intents: out.Intents, done: out.Done, reasoning: out.Reasoning, summary: out.Summary, usage: resp.Usage, model: resp.Model}, nil
 }
 
 // targetInScope: planner 派单预检 —— 与 egress 放行同一套 core/scope 语义
@@ -729,11 +725,15 @@ func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covere
 	return gaps, covered
 }
 
-func (s *Server) recordLLMUsage(ctx context.Context, taskID, role string, prov *llm.Provider, u llm.Usage) {
+// recordLLMUsage 按**实际服务的模型**记账。空值回落配置值只为兼容老调用,
+// 正常路径一律传 PoolResponse.Model —— failover 后按主模型记账会让成本归因失真。
+func (s *Server) recordLLMUsage(ctx context.Context, taskID, role, model string, u llm.Usage) {
 	if u.PromptTokens == 0 && u.CompletionTokens == 0 {
 		return
 	}
-	model := s.setting(ctx, "llm.model", "unknown")
+	if model == "" {
+		model = s.setting(ctx, "llm.model", "unknown")
+	}
 	_, _ = s.pool.Exec(ctx,
 		`INSERT INTO llm_usage(task_id, role, model, prompt_tokens, completion_tokens) VALUES($1,$2,$3,$4,$5)`,
 		taskID, role, model, u.PromptTokens, u.CompletionTokens)

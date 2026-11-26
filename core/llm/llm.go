@@ -75,14 +75,8 @@ type chatResp struct {
 }
 
 // Complete 带退避重试(瞬态错误分类: 429/5xx/网络错误可重试, 4xx 直接失败)。
+// 单 provider 入口保留给不经池的调用方; 池化路径见 Pool.Complete。
 func (p *Provider) Complete(ctx context.Context, system string, msgs []Message, maxTokens int) (*Response, error) {
-	all := make([]Message, 0, len(msgs)+1)
-	if system != "" {
-		all = append(all, Message{Role: "system", Content: system})
-	}
-	all = append(all, msgs...)
-	body, _ := json.Marshal(chatReq{Model: p.cfg.Model, Messages: all, Temperature: 0.3, MaxTokens: maxTokens})
-
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
@@ -92,45 +86,65 @@ func (p *Provider) Complete(ctx context.Context, system string, msgs []Message, 
 			case <-time.After(time.Duration(attempt*3) * time.Second):
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
-		if err != nil {
+		resp, kind, err := p.completeOnce(ctx, system, msgs, maxTokens)
+		if kind == failureNone {
+			return resp, nil
+		}
+		if kind != failureTransient {
 			return nil, err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
-		resp, err := p.http.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		resp.Body.Close()
-		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("llm http %d: %s", resp.StatusCode, truncate(string(raw), 200))
-			continue
-		}
-		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("llm http %d: %s", resp.StatusCode, truncate(string(raw), 300))
-		}
-		var cr chatResp
-		if err := json.Unmarshal(raw, &cr); err != nil {
-			lastErr = fmt.Errorf("llm bad json: %w", err)
-			continue
-		}
-		if cr.Error != nil {
-			return nil, fmt.Errorf("llm error: %s", cr.Error.Message)
-		}
-		if len(cr.Choices) == 0 {
-			lastErr = fmt.Errorf("llm empty choices")
-			continue
-		}
-		return &Response{
-			Text:  cr.Choices[0].Message.Content,
-			Usage: Usage{PromptTokens: cr.Usage.PromptTokens, CompletionTokens: cr.Usage.CompletionTokens},
-			Model: cr.Model,
-		}, nil
+		lastErr = err
 	}
 	return nil, fmt.Errorf("llm retries exhausted: %w", lastErr)
+}
+
+// completeOnce 发一次请求并给出**失败分类** —— 池据此决定重试/换家/熔断。
+// 分类逻辑单一事实来源在 classifyStatus/classifyError, 池与单 provider 共用。
+func (p *Provider) completeOnce(ctx context.Context, system string, msgs []Message, maxTokens int) (*Response, failureKind, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, failureCanceled, err
+	}
+	all := make([]Message, 0, len(msgs)+1)
+	if system != "" {
+		all = append(all, Message{Role: "system", Content: system})
+	}
+	all = append(all, msgs...)
+	body, _ := json.Marshal(chatReq{Model: p.cfg.Model, Messages: all, Temperature: 0.3, MaxTokens: maxTokens})
+
+	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, failureRequest, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+	resp, err := p.http.Do(req)
+	if err != nil {
+		kind := classifyError(err)
+		return nil, kind, err
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	resp.Body.Close()
+	kind := classifyStatus(resp.StatusCode)
+	if kind != failureNone {
+		return nil, kind, fmt.Errorf("llm http %d: %s", resp.StatusCode, redactSecrets(truncate(string(raw), 300), p.cfg.APIKey))
+	}
+	var cr chatResp
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		return nil, failureTransient, fmt.Errorf("llm bad json: %w", err)
+	}
+	if cr.Error != nil {
+		// 200 里夹带 error 体: 有些网关这么干。按内容分类, 不一律当瞬态。
+		return nil, classifyProviderError(cr.Error.Message),
+			fmt.Errorf("llm error: %s", redactSecrets(cr.Error.Message, p.cfg.APIKey))
+	}
+	if len(cr.Choices) == 0 {
+		return nil, failureTransient, fmt.Errorf("llm empty choices")
+	}
+	return &Response{
+		Text:  cr.Choices[0].Message.Content,
+		Usage: Usage{PromptTokens: cr.Usage.PromptTokens, CompletionTokens: cr.Usage.CompletionTokens},
+		Model: cr.Model,
+	}, failureNone, nil
 }
 
 func truncate(s string, n int) string {

@@ -2785,9 +2785,112 @@ async function toggleRule(id){
 /* ============================================================
    设置
    ============================================================ */
+/* ============================================================
+   模型池(P2-6): 链序 failover + 硬失败熔断
+   ★ 健康状态必须如实展示: 熔断中就说熔断中并给出恢复时间, 不能一律显示"正常"。
+     未探测过(没有 last_ok)也不得假装健康 —— 显示「未探测」。
+   ============================================================ */
+/* poolHealthLabel: 把健康快照翻成一句人话。三态互斥且诚实。 */
+function poolHealthLabel(h){
+  if(!h) return t('未探测');
+  if(h.open) return t('熔断中');
+  if(!h.last_ok || h.last_ok.startsWith('0001-')) return t('未探测');
+  return t('可用');
+}
+function poolHealthClass(h){
+  if(!h) return 'b-plain';
+  if(h.open) return 'b-err';
+  if(!h.last_ok || h.last_ok.startsWith('0001-')) return 'b-plain';
+  return 'b-ok';
+}
+/* poolFailureHint: 硬失败与瞬态的处置不同, 提示也要分开 ——
+   密钥/余额问题重试无用, 必须人去改配置。 */
+function poolFailureHint(h){
+  if(!h||!h.reason) return '';
+  if(h.reason==='fatal') return t('硬失败：密钥失效 / 余额耗尽 / 模型不存在。重试不会恢复，请检查该模型配置。');
+  if(h.reason==='transient') return t('瞬态失败：限流或服务端错误，平台会自动退避重试并尝试备份模型。');
+  if(h.reason==='request') return t('请求被拒绝：提示词或参数问题，换模型也无用，未熔断。');
+  return '';
+}
+function renderPoolRows(items, health){
+  const list=Array.isArray(items)?items:[];
+  if(!list.length) return `<p class="dim">${t('尚未添加模型池条目，当前沿用上方单模型配置。')}</p>`;
+  const hm={}; (health||[]).forEach(h=>{ hm[h.id]=h; });
+  return `<div class="tw"><table class="tb">
+    <thead><tr><th style="width:56px" class="num">${t('优先级')}</th><th>${t('名称')}</th><th>${t('模型')}</th>
+      <th style="width:96px">${t('状态')}</th><th style="width:76px">${t('启用')}</th><th style="width:120px"></th></tr></thead>
+    <tbody>${list.map(p=>{
+      const h=hm[p.id];
+      const hint=poolFailureHint(h);
+      return `<tr>
+        <td class="num">${p.priority}</td>
+        <td><div class="strong">${esc(p.name||'')}</div><div class="dim mono trunc" style="max-width:220px">${esc(p.base_url||'')}</div></td>
+        <td class="mono">${esc(p.model||'')}</td>
+        <td><span class="bdg ${poolHealthClass(h)}" title="${esc(hint)}">${esc(poolHealthLabel(h))}</span>
+          ${h&&h.open&&h.until&&!h.until.startsWith('0001-')?`<div class="dim">${t('恢复')} ${fmtTime(h.until)}</div>`:''}
+          ${hint?`<div class="dim trunc" style="max-width:150px" title="${esc(hint)}">${esc(truncate(hint,28))}</div>`:''}</td>
+        <td>${p.enabled?`<span class="bdg b-ok">${t('是')}</span>`:`<span class="bdg b-plain">${t('否')}</span>`}</td>
+        <td class="text-r">
+          <button class="btn btn-sm" onclick="openProfileModal('${p.id}')">${t('编辑')}</button>
+          <button class="btn btn-sm btn-ghost" onclick="deleteProfile('${p.id}')">${t('删除')}</button></td></tr>`;
+    }).join('')}</tbody></table></div>`;
+}
+function openProfileModal(id){
+  const p=((CUR.cache.llmProfiles||{}).items||[]).find(x=>x.id===id)||{};
+  const editing=!!id;
+  openModal({title:editing?t('编辑模型'):t('添加模型'), icon:'cpu', body:`
+    <div class="field"><label class="lbl">${t('名称')}</label>
+      <input class="inp" id="pf-name" value="${esc(p.name||'')}" placeholder="${t('主模型')}"></div>
+    <div class="field"><label class="lbl">Base URL<span class="req">*</span></label>
+      <input class="inp mono" id="pf-url" value="${esc(p.base_url||'')}" placeholder="https://api.deepseek.com/v1"></div>
+    <div class="field"><label class="lbl">${t('模型')}<span class="req">*</span></label>
+      <input class="inp mono" id="pf-model" value="${esc(p.model||'')}" placeholder="deepseek-chat"></div>
+    <div class="field"><label class="lbl">API Key${editing?`<span class="hint">${t('已保存，留空则不修改')}</span>`:'<span class="req">*</span>'}</label>
+      <input class="inp mono" id="pf-key" type="password" autocomplete="off" placeholder="${editing?'••••••••':'sk-…'}"></div>
+    <div class="row" style="gap:var(--sp-3)">
+      <div class="field" style="flex:1"><label class="lbl">${t('优先级')}</label>
+        <input class="inp" id="pf-prio" type="number" value="${p.priority!=null?p.priority:100}"></div>
+      <div class="field" style="flex:1"><label class="lbl">${t('启用')}</label>
+        <select class="sel" id="pf-enabled"><option value="1" ${p.enabled!==false?'selected':''}>${t('是')}</option>
+          <option value="0" ${p.enabled===false?'selected':''}>${t('否')}</option></select></div>
+    </div>
+    <div class="fld-help">${t('数字小者先试。主模型稳定可用时不会被分流到备份。')}</div>`,
+    footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
+            <button class="btn btn-primary" onclick="saveProfile('${id||''}')">${t('保存')}</button>`});
+}
+async function saveProfile(id){
+  const body={
+    name:($('#pf-name')||{}).value||'', base_url:($('#pf-url')||{}).value||'',
+    model:($('#pf-model')||{}).value||'', api_key:($('#pf-key')||{}).value||'',
+    priority:parseInt((($('#pf-prio')||{}).value)||'100',10)||100,
+    enabled:((($('#pf-enabled')||{}).value)||'1')==='1',
+  };
+  try{
+    if(id) await api(`/api/llm/profiles/${id}`,{method:'PATCH',body:JSON.stringify(body)});
+    else await api('/api/llm/profiles',{method:'POST',body:JSON.stringify(body)});
+    closeModal(); toast(t('模型配置已保存'),'ok');
+    CUR.cache.llmProfiles=await api('/api/llm/profiles').catch(()=>({items:[],health:[]}));
+    const box=$('#pool-rows');
+    if(box){ box.innerHTML=renderPoolRows(CUR.cache.llmProfiles.items||[], CUR.cache.llmProfiles.health||[]); hydrateIcons(box); }
+  }catch(e){ toast(t('保存失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
+async function deleteProfile(id){
+  const ok=await confirmModal(t('删除模型'), t('删除后该模型不再参与故障切换。确认删除？'), t('删除'), true);
+  if(!ok) return;
+  try{
+    await api(`/api/llm/profiles/${id}`,{method:'DELETE'});
+    toast(t('模型已删除'),'ok');
+    CUR.cache.llmProfiles=await api('/api/llm/profiles').catch(()=>({items:[],health:[]}));
+    const box=$('#pool-rows');
+    if(box){ box.innerHTML=renderPoolRows(CUR.cache.llmProfiles.items||[], CUR.cache.llmProfiles.health||[]); hydrateIcons(box); }
+  }catch(e){ toast(t('删除失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
 async function viewSettings(){
   setTitle(t('设置')); setActions('');
-  const [llm, settings]=await Promise.all([api('/api/llm').catch(()=>({})), api('/api/settings').catch(()=>({}))]);
+  const [llm, settings, profiles]=await Promise.all([
+    api('/api/llm').catch(()=>({})), api('/api/settings').catch(()=>({})),
+    api('/api/llm/profiles').catch(()=>({items:[],health:[]}))]);
+  CUR.cache.llmProfiles=profiles||{items:[],health:[]};
   const apprMem=(settings&&settings['approval.memory'])||'rule';
   const hardDest=(settings&&settings['guard.hard_destruction'])||'deny';
   $('#content').innerHTML=`
@@ -2814,6 +2917,17 @@ async function viewSettings(){
               <input class="inp mono" id="s-key" type="password" placeholder="${llm.enabled?'••••••••••••••••':'sk-…'}" autocomplete="off">
             </div>
             <div class="row"><button class="btn btn-primary" onclick="saveLLM()">${ic('save','ic ic-sm')}${t('保存配置')}</button></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>${ic('cpu','ic ic-sm')}${t('模型池')}</h3><div class="sp"></div>
+            <button class="btn btn-sm" onclick="openProfileModal()">${ic('plus','ic ic-sm')}${t('添加模型')}</button></div>
+          <div class="card-b">
+            <div class="alert al-info">${ic('info')}<div>
+              ${t('按优先级链序尝试：主模型不可用时自动切换备份。')}
+              <b>${t('密钥失效 / 余额耗尽 / 模型不存在属硬失败，首次即熔断并冷却，不做无谓重试；限流与 5xx 属瞬态，先退避重试再换家。')}</b>
+              ${t('未添加任何模型时，沿用上方单模型配置。')}</div></div>
+            <div id="pool-rows">${renderPoolRows((CUR.cache.llmProfiles||{}).items||[], (CUR.cache.llmProfiles||{}).health||[])}</div>
           </div>
         </div>
         <div class="card">
