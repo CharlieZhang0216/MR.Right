@@ -15,10 +15,19 @@ import (
 // ---------- tasks ----------
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
+	// ★ P1-5: 分档计数与总数一次查回。只回总数时用户无法判断「12 个发现」
+	// 是 12 条 info 观察还是 3 个 critical, 任务多了必须逐个点进去看。
+	// 未知 severity 归 info(与前端 sevBadge 的兜底一致), 保证五档之和 == 总数。
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT t.id, t.title, t.goal, t.scope, t.status, t.result, t.created_at, t.updated_at,
 		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id) AS findings,
-		       (SELECT count(*) FROM intents i WHERE i.task_id=t.id) AS intents
+		       (SELECT count(*) FROM intents i WHERE i.task_id=t.id) AS intents,
+		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id AND lower(f.severity)='critical') AS crit,
+		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id AND lower(f.severity)='high') AS high,
+		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id AND lower(f.severity)='medium') AS med,
+		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id AND lower(f.severity)='low') AS low,
+		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id
+		          AND lower(f.severity) NOT IN ('critical','high','medium','low')) AS info
 		FROM tasks t ORDER BY created_at DESC LIMIT 100`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -30,14 +39,18 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		var id, title, goal, status, result string
 		var scope []byte
 		var created, updated time.Time
-		var nf, ni int
-		if err := rows.Scan(&id, &title, &goal, &scope, &status, &result, &created, &updated, &nf, &ni); err != nil {
+		var nf, ni, crit, high, med, low, info int
+		if err := rows.Scan(&id, &title, &goal, &scope, &status, &result, &created, &updated,
+			&nf, &ni, &crit, &high, &med, &low, &info); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
 			"id": id, "title": title, "goal": goal, "scope": jsonRaw(scope), "status": status,
 			"result": result, "created_at": created, "updated_at": updated,
 			"findings": nf, "intents": ni,
+			"severity_counts": map[string]int{
+				"critical": crit, "high": high, "medium": med, "low": low, "info": info,
+			},
 		})
 	}
 	writeJSON(w, 200, out)
@@ -456,7 +469,18 @@ func (s *Server) toggleRule(w http.ResponseWriter, r *http.Request) {
 // 但 total/denied/hosts/methods/codes 聚合永远基于全量数据 ——
 // 修复旧实现"KPI 拿窗口行数冒充总数"的口径 bug(大任务恒显 300)。
 func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
-	taskID := r.URL.Query().Get("task_id")
+	get := r.URL.Query().Get
+	filter, err := parseTrafficFilter(get)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// 内容检索不可用时显式报错: 静默空集会让用户把平台缺陷当成测试结论。
+	if filter.Q != "" && !s.trafficSearchAvailable(r.Context()) {
+		writeErr(w, 503, "traffic content search is unavailable (body columns missing); narrow by path/status instead")
+		return
+	}
+	taskID := filter.TaskID
 	where, args := "", []any{}
 	if taskID != "" {
 		where = ` WHERE task_id=$1`
@@ -510,19 +534,29 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 	if limit > 2000 {
 		limit = 2000
 	}
-	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at, source FROM traffic`
-	if where != "" {
-		q += where
-	} else {
-		q += ` WHERE TRUE`
+	// ---- 筛选后的命中总数(与全量聚合分开, 不用窗口行数冒充) ----
+	filterClause, filterArgs := buildTrafficWhere(filter, len(args))
+	matchWhere := where
+	if matchWhere == "" {
+		matchWhere = ` WHERE TRUE`
 	}
+	matchWhere += filterClause
+	matched := total
+	if filterClause != "" {
+		_ = s.pool.QueryRow(r.Context(),
+			`SELECT count(*) FROM traffic`+matchWhere, append(append([]any{}, args...), filterArgs...)...).Scan(&matched)
+	}
+
+	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at, source, length(resp_body) AS resp_len FROM traffic`
+	q += matchWhere
+	queryArgs := append(append([]any{}, args...), filterArgs...)
 	if v := r.URL.Query().Get("before_id"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			q += fmt.Sprintf(` AND id < %d`, n)
 		}
 	}
-	q += fmt.Sprintf(` ORDER BY id DESC LIMIT %d`, limit)
-	rows, err := s.pool.Query(r.Context(), q, args...)
+	q += trafficOrderBy(filter) + fmt.Sprintf(` LIMIT %d`, limit)
+	rows, err := s.pool.Query(r.Context(), q, queryArgs...)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -532,23 +566,24 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id int64
 		var tid, host, method, url, denyReason, source string
-		var code int
+		var code, respLen int
 		var denied bool
 		var dur int64
 		var ts time.Time
-		if err := rows.Scan(&id, &tid, &host, &method, &url, &code, &denied, &denyReason, &dur, &ts, &source); err != nil {
+		if err := rows.Scan(&id, &tid, &host, &method, &url, &code, &denied, &denyReason, &dur, &ts, &source, &respLen); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
 			"id": id, "task_id": tid, "host": host, "method": method, "url": url,
 			"status_code": code, "denied": denied, "deny_reason": denyReason,
-			"duration_ms": dur, "created_at": ts, "source": source,
+			"duration_ms": dur, "created_at": ts, "source": source, "resp_len": respLen,
 		})
 	}
 	writeJSON(w, 200, map[string]any{
-		"items": out, "total": total, "denied": denied,
+		"items": out, "total": total, "denied": denied, "matched": matched,
 		"hosts": hosts, "methods": methods, "codes": codes,
 		"window": len(out), "limit": limit,
+		"sort": filter.Sort, "order": filter.Order,
 	})
 }
 

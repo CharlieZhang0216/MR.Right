@@ -869,6 +869,25 @@ function stLabel(s){
 }
 const ST_CLASS = {created:'b-plain', running:'b-ok', done:'b-acc', stopped:'b-warn', failed:'b-err'};
 function sevBadge(s){ const k=String(s||'info').toLowerCase(); return `<span class="bdg ${esc(SEV_CLASS[k]||'b-info')}"><span class="dot"></span>${esc(SEV_LABEL[k]||k)}</span>`; }
+/* ---- 漏洞分档(P1-5, 与 server listTasks 的 severity_counts 对齐) ----
+   只渲染五档已知严重度, 零档省略; 后端没给分档时回落到总数, 绝不捏造分布。 */
+function severityBreakdown(counts, total){
+  const order=['critical','high','medium','low','info'];
+  if(!counts || typeof counts!=='object'){
+    const n=Number(total)||0;
+    return `<span class="dim" title="${esc(t('后端未提供严重度分档'))}">${n}</span>`;
+  }
+  const parts=[];
+  let sum=0;
+  for(const k of order){
+    const n=Number(counts[k])||0;
+    if(n<=0) continue;
+    sum+=n;
+    parts.push(`<span class="bdg ${SEV_CLASS[k]}" style="font-size:9.5px;padding:0 5px" title="${esc(SEV_LABEL[k])}">${n}</span>`);
+  }
+  if(!sum) return `<span class="dim">0</span>`;
+  return `<span class="row" style="gap:3px;justify-content:flex-end">${parts.join('')}</span>`;
+}
 function stBadge(s){ const k=String(s||'created'); return `<span class="bdg ${ST_CLASS[k]||'b-plain'} ${k==='running'?'pulse':''}"><span class="dot"></span>${stLabel(k)}</span>`; }
 function trustBadge(f){
   const corr = f.corroborated;
@@ -1316,7 +1335,7 @@ function renderTaskRows(){
   }
   box.innerHTML = `<div class="tw"><table class="tb">
     <thead><tr><th>${t('任务')}</th><th style="width:200px">${t('范围')}</th><th style="width:104px">${t('状态')}</th>
-      <th style="width:70px" class="text-r">${t('发现')}</th><th style="width:70px" class="text-r">${t('意图')}</th>
+      <th style="width:132px" class="text-r">${t('发现（按严重度）')}</th><th style="width:70px" class="text-r">${t('意图')}</th>
       <th style="width:96px">${t('创建')}</th><th style="width:130px" class="text-r">${t('操作')}</th></tr></thead><tbody>
     ${filtered.map(tk=>`<tr>
       <td class="rowlink" onclick="openTask('${tk.id}')">
@@ -1324,7 +1343,7 @@ function renderTaskRows(){
         <div class="dim trunc" style="max-width:300px">${esc(truncate(tk.goal||t('（未设目标）'),60))}</div></td>
       <td>${(tk.scope||[]).map(sc=>`<code class="mono" style="background:var(--bg-3);padding:1px 5px;border-radius:3px;font-size:11px">${esc(sc)}</code>`).join(' ')||'<span class="dim">—</span>'}</td>
       <td>${stBadge(tk.status)}</td>
-      <td class="num">${tk.findings||0}</td><td class="num">${tk.intents||0}</td>
+      <td class="num">${severityBreakdown(tk.severity_counts, tk.findings)}</td><td class="num">${tk.intents||0}</td>
       <td class="dim">${ago(tk.created_at)}</td>
       <td class="text-r" onclick="event.stopPropagation()">
         <div class="row end" style="gap:4px">
@@ -2309,11 +2328,55 @@ function renderFindingRows(){
 /* ============================================================
    流量留痕
    ============================================================ */
-const TR_FILTER={denied:'',q:''};
+/* ---- 流量筛选(P1-3) ----
+   q/path/status/长度区间一律下发服务端(全量检索), 前端只对 denied 做窗口内快筛。
+   排序偏好持久化: 用户按响应长度排查大响应后, 刷新不该退回默认。 */
+const TR_FILTER=(()=>{
+  let saved={};
+  try{ saved=JSON.parse(localStorage.getItem('mrright_tr_sort')||'{}')||{}; }catch(e){ saved={}; }
+  const sort=['ts','status','resp_len'].includes(saved.sort)?saved.sort:'ts';
+  const order=['asc','desc'].includes(saved.order)?saved.order:'desc';
+  return {denied:'',q:'',path:'',status:'',min_len:'',max_len:'',sort,order};
+})();
+function saveTrafficSort(){
+  try{ localStorage.setItem('mrright_tr_sort', JSON.stringify({sort:TR_FILTER.sort,order:TR_FILTER.order})); }catch(e){}
+}
+/* trafficQuery: 组装服务端查询串。空值一律省略, 不下发无意义参数。 */
+function trafficQuery(f, taskID, limit, beforeID){
+  const p=new URLSearchParams();
+  if(taskID) p.set('task_id', taskID);
+  for(const k of ['q','path','status','min_len','max_len']){
+    const v=String(f[k]==null?'':f[k]).trim();
+    if(v) p.set(k, v);
+  }
+  if(f.denied==='0'||f.denied==='1') p.set('denied', f.denied);
+  if(f.sort) p.set('sort', f.sort);
+  if(f.order) p.set('order', f.order);
+  if(limit) p.set('limit', String(limit));
+  if(beforeID) p.set('before_id', String(beforeID));
+  return p.toString();
+}
+/* trafficCountLabel: 命中数(筛选后全量) 与 任务全量 分开说, 不拿窗口行数冒充。 */
+function trafficCountLabel(meta, filtered){
+  const total=Number(meta&&meta.total)||0;
+  const win=Number(meta&&meta.window)||0;
+  if(filtered){
+    const m=Number(meta&&meta.matched)||0;
+    return t('命中 {m} 条 / 全量 {n} 条（本页 {w} 条）',{m:num(m),n:num(total),w:num(win)});
+  }
+  return t('本页 {w} 条 / 全量 {n} 条',{w:num(win),n:num(total)});
+}
+/* trafficSearchError: 检索能力不可用必须显式报错, 不能伪装成「没有匹配」。 */
+function trafficSearchError(msg){
+  return `<div class="alert al-err">${ic('alert')}<div>
+    <b>${t('内容检索不可用')}</b> —— ${esc(msg||'')}
+    <div class="dim mt-2">${t('这是平台能力问题，不代表目标没有返回过该内容。请改用路径 / 状态码 / 长度区间筛选，或联系管理员检查流量正文列与迁移。')}</div>
+  </div></div>`;
+}
 async function viewTraffic(){
   setTitle(t('流量留痕'));
   setActions(`<button class="btn" onclick="viewTraffic()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>`);
-  const [trResp,tasks]=await Promise.all([api('/api/traffic').catch(()=>({items:[]})), api('/api/tasks').catch(()=>[])]);
+  const [trResp,tasks]=await Promise.all([loadTraffic(), api('/api/tasks').catch(()=>[])]);
   const tr=(trResp&&trResp.items)||[];
   CUR.cache.allTraffic=tr; CUR.cache.allTrafficMeta=trResp||{}; CUR.cache.tasks=tasks||[];
   const denied=trResp&&trResp.denied!=null?trResp.denied:tr.filter(x=>x.denied).length;
@@ -2333,9 +2396,6 @@ async function viewTraffic(){
       <div class="card-h">
         <h3>${ic('list','ic ic-sm')}${t('请求明细')}</h3><div class="sp"></div>
         <div class="filters">
-          <div class="search">${ic('search','ic ic-sm')}
-            <input class="inp" placeholder="${esc(t('搜索主机 / URL…'))}" style="width:200px" value="${esc(TR_FILTER.q)}"
-              oninput="TR_FILTER.q=this.value;renderTrafficRows()"></div>
           <div class="btn-group">
             <button class="btn btn-sm ${TR_FILTER.denied===''?'on':''}" onclick="TR_FILTER.denied='';renderTrafficRows()">${t('全部')}</button>
             <button class="btn btn-sm ${TR_FILTER.denied==='1'?'on':''}" onclick="TR_FILTER.denied='1';renderTrafficRows()">${t('仅拦截')}</button>
@@ -2343,26 +2403,115 @@ async function viewTraffic(){
           </div>
         </div>
       </div>
+      <div class="card-b" style="border-bottom:1px solid var(--bd);padding-bottom:var(--sp-3)">
+        <div class="row" style="gap:var(--sp-2);flex-wrap:wrap;align-items:flex-end">
+          <div class="field" style="margin:0;width:190px">
+            <label class="lbl" for="tr-task">${t('任务')}</label>
+            <select class="sel" id="tr-task" onchange="CUR.cache.trafficTask=this.value;reloadTraffic()">
+              <option value="">${t('全部任务')}</option>
+              ${(tasks||[]).map(tk=>`<option value="${esc(tk.id)}" ${(CUR.cache.trafficTask||'')===tk.id?'selected':''}>${esc(truncate(tk.title,26))}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" style="margin:0;flex:1;min-width:200px">
+            <label class="lbl" for="tr-q">${t('内容检索（URL / 请求体 / 响应体）')}</label>
+            <input class="inp" id="tr-q" value="${esc(TR_FILTER.q)}" placeholder="${esc(t('如 admin、token、报错关键字…'))}"
+              onchange="TR_FILTER.q=this.value;reloadTraffic()">
+          </div>
+          <div class="field" style="margin:0;width:150px">
+            <label class="lbl" for="tr-path">${t('路径包含')}</label>
+            <input class="inp mono" id="tr-path" value="${esc(TR_FILTER.path)}" placeholder="/api/"
+              onchange="TR_FILTER.path=this.value;reloadTraffic()">
+          </div>
+          <div class="field" style="margin:0;width:104px">
+            <label class="lbl" for="tr-status">${t('状态码')}</label>
+            <select class="sel" id="tr-status" onchange="TR_FILTER.status=this.value;reloadTraffic()">
+              ${['','2xx','3xx','4xx','5xx','200','302','401','403','404','500'].map(v=>
+                `<option value="${v}" ${TR_FILTER.status===v?'selected':''}>${v||t('全部')}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" style="margin:0;width:96px">
+            <label class="lbl" for="tr-min">${t('响应长度 ≥')}</label>
+            <input class="inp" id="tr-min" type="number" min="0" value="${esc(TR_FILTER.min_len)}"
+              onchange="TR_FILTER.min_len=this.value;reloadTraffic()">
+          </div>
+          <div class="field" style="margin:0;width:96px">
+            <label class="lbl" for="tr-max">${t('响应长度 ≤')}</label>
+            <input class="inp" id="tr-max" type="number" min="0" value="${esc(TR_FILTER.max_len)}"
+              onchange="TR_FILTER.max_len=this.value;reloadTraffic()">
+          </div>
+          <div class="field" style="margin:0;width:132px">
+            <label class="lbl" for="tr-sort">${t('排序')}</label>
+            <select class="sel" id="tr-sort" onchange="TR_FILTER.sort=this.value;saveTrafficSort();reloadTraffic()">
+              ${[['ts',t('时间')],['status',t('状态码')],['resp_len',t('响应长度')]].map(([v,l])=>
+                `<option value="${v}" ${TR_FILTER.sort===v?'selected':''}>${l}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" style="margin:0;width:92px">
+            <label class="lbl" for="tr-order">${t('方向')}</label>
+            <select class="sel" id="tr-order" onchange="TR_FILTER.order=this.value;saveTrafficSort();reloadTraffic()">
+              <option value="desc" ${TR_FILTER.order==='desc'?'selected':''}>${t('降序')}</option>
+              <option value="asc" ${TR_FILTER.order==='asc'?'selected':''}>${t('升序')}</option>
+            </select>
+          </div>
+          <button class="btn btn-sm" onclick="resetTrafficFilters()">${ic('refresh','ic ic-sm')}${t('重置')}</button>
+        </div>
+        <div class="dim mt-2" style="font-size:var(--fs-sm)" id="tr-count"></div>
+      </div>
       <div class="card-b tight"><div id="tr-rows"></div></div>
     </div>`;
   hydrateIcons($('#content'));
   renderTrafficRows();
 }
+/* loadTraffic: 服务端全量检索。检索失败必须显式呈现, 不能退化成空列表。 */
+async function loadTraffic(){
+  const qs=trafficQuery(TR_FILTER, CUR.cache.trafficTask||'', 300);
+  try{
+    const r=await api('/api/traffic'+(qs?'?'+qs:''));
+    CUR.cache.trafficError='';
+    return r;
+  }catch(e){
+    CUR.cache.trafficError=e.message||String(e);
+    return {items:[],total:0,matched:0,window:0};
+  }
+}
+async function reloadTraffic(){
+  const r=await loadTraffic();
+  CUR.cache.allTraffic=(r&&r.items)||[];
+  CUR.cache.allTrafficMeta=r||{};
+  renderTrafficRows();
+}
+function resetTrafficFilters(){
+  TR_FILTER.q=''; TR_FILTER.path=''; TR_FILTER.status='';
+  TR_FILTER.min_len=''; TR_FILTER.max_len=''; TR_FILTER.denied='';
+  TR_FILTER.sort='ts'; TR_FILTER.order='desc';
+  saveTrafficSort(); viewTraffic();
+}
+function trafficFilterActive(){
+  return !!(TR_FILTER.q||TR_FILTER.path||TR_FILTER.status||TR_FILTER.min_len!==''||TR_FILTER.max_len!=='');
+}
 function renderTrafficRows(){
   const tr=CUR.cache.allTraffic||[];
   const tmap={}; (CUR.cache.tasks||[]).forEach(tk=>tmap[tk.id]=tk.title);
-  const q=TR_FILTER.q.toLowerCase().trim();
+  // denied 是窗口内快筛(服务端也支持, 这里保留即时响应);
+  // q/path/status/长度已由服务端全量筛过, 前端不再二次过滤 —— 否则窗口外命中会被丢掉。
   const rows=tr.filter(x=>{
     if(TR_FILTER.denied==='1'&&!x.denied) return false;
     if(TR_FILTER.denied==='0'&&x.denied) return false;
-    if(q&&!((x.host||'')+' '+(x.url||'')).toLowerCase().includes(q)) return false;
     return true;
-  }).slice(0,300);
+  });
+  const cnt=$('#tr-count');
+  if(cnt) cnt.textContent=trafficCountLabel(CUR.cache.allTrafficMeta||{}, trafficFilterActive());
   const box=$('#tr-rows'); if(!box) return;
-  if(!rows.length){ box.innerHTML=emptyState('globe', t('没有匹配的流量记录'), t('任务运行后沙箱全部出网请求都会记录在此。')); hydrateIcons(box); return; }
+  if(CUR.cache.trafficError){
+    box.innerHTML=trafficFilterActive()?trafficSearchError(CUR.cache.trafficError)
+      :`<div class="alert al-err">${ic('alert')}<div>${t('加载失败：{msg}',{msg:esc(CUR.cache.trafficError)})}</div></div>`;
+    hydrateIcons(box); return;
+  }
+  if(!rows.length){ box.innerHTML=emptyState('globe', t('没有匹配的流量记录'), t('调整检索词或筛选条件；任务运行后沙箱全部出网请求都会记录在此。')); hydrateIcons(box); return; }
   box.innerHTML=`<div class="tw" style="max-height:min(62vh,700px);overflow-y:auto"><table class="tb">
     <thead><tr><th style="width:76px">${t('结果')}</th><th style="width:66px">${t('方法')}</th><th style="width:150px">${t('主机')}</th>
       <th>${t('路径')}</th><th style="width:150px">${t('任务')}</th><th style="width:56px" class="num">${t('码')}</th>
+      <th style="width:78px" class="num">${t('响应长度')}</th>
       <th style="width:70px" class="num">${t('耗时')}</th><th style="width:96px">${t('时间')}</th></tr></thead>
     <tbody>${rows.map(x=>{
       const path=(x.url||'').replace(/^[a-z]+:\/\/[^/]+/i,'');
@@ -2374,6 +2523,7 @@ function renderTrafficRows(){
           ${x.denied&&x.deny_reason?`<div class="dim">⛔ ${esc(x.deny_reason)}</div>`:''}</td>
         <td class="dim trunc" style="max-width:150px">${x.task_id?`<a onclick="openTask('${x.task_id}')" style="cursor:pointer">${esc(truncate(tmap[x.task_id]||x.task_id.slice(0,8),20))}</a>`:'—'}</td>
         <td class="num">${x.status_code||'—'}</td>
+        <td class="num dim">${x.resp_len==null?'—':num(x.resp_len)}</td>
         <td class="num">${x.duration_ms||0}ms</td>
         <td class="dim">${fmtTime(x.created_at)}</td></tr>`;}).join('')}</tbody></table></div>`;
   hydrateIcons(box);

@@ -310,3 +310,22 @@ CREATE INDEX IF NOT EXISTS traffic_trusted_task_idx ON traffic(task_id, id) WHER
 -- 拒绝越界出网; deny 规则与自定义审批不受影响。默认 false, 旧任务行为不变。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS preauth_writes   boolean NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS preauth_writes_at timestamptz;
+
+-- ============ 迁移: 流量内容检索索引 (P1-3) ============
+-- 检索语义是 ILIKE 子串(对短词也正确); pg_trgm GIN 只是长词的加速手段,
+-- 不改变匹配语义 —— 有索引/没索引结果必须一致。
+-- 扩展装不上(权限不足)时不阻塞启动: 检索退化为顺序扫描, 仍然正确;
+-- 正文列缺失才由 trafficSearchAvailable 显式报错(绝不静默返回空集)。
+DO $$
+BEGIN
+  BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+  EXCEPTION WHEN others THEN
+    RAISE NOTICE 'pg_trgm unavailable (%): traffic content search falls back to sequential scan', SQLERRM;
+  END;
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+    EXECUTE 'CREATE INDEX IF NOT EXISTS traffic_resp_body_trgm_idx ON traffic USING gin (resp_body gin_trgm_ops)';
+    EXECUTE 'CREATE INDEX IF NOT EXISTS traffic_req_body_trgm_idx ON traffic USING gin (req_body gin_trgm_ops)';
+    EXECUTE 'CREATE INDEX IF NOT EXISTS traffic_url_trgm_idx ON traffic USING gin (url gin_trgm_ops)';
+  END IF;
+END $$;

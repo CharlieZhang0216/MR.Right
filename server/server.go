@@ -40,6 +40,10 @@ type Server struct {
 	activeIntents map[string]map[string]time.Time
 
 	sseHub *SSEHub
+
+	// trafficSearchBroken 是内容检索的故障注入开关(仅测试用)。
+	// 检索不可用时必须显式报错而不是返回空集, 该开关让这条诚实性契约可测。
+	trafficSearchBroken bool
 }
 
 func New(cfg Config) (*Server, error) {

@@ -57,6 +57,9 @@ function ctxWith(cache, extra = []) {
     ic: () => '',
     $: () => null,
     hydrateIcons: () => {},
+    // 浏览器全局: 生产代码用 URLSearchParams 组装查询串, 夹具须提供真实实现
+    URLSearchParams,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
     console,
   });
   const names = ['esc', 'truncate', 'num', 'emptyState', 'sevBadge',
@@ -463,4 +466,139 @@ test('MTX-08: block labels are localized in EN with no Chinese residue', () => {
     const out = render({ kind: 'observation', ts: Date.now(), payload: { blocked: true, block_kind: k, reason: 'platform refused' } }).innerHTML;
     assert.ok(!/[一-鿿]/.test(out), `EN observation kept Chinese for kind=${k}: ${out}`);
   }
+});
+
+// ---------- 9. 任务列表漏洞分档(P1-5) ----------
+// 只回总数时「12 个发现」无法区分 12 条 info 与 3 个 critical。
+// 前端必须按严重度着色分档, 且零发现/缺字段时不崩、不捏造。
+
+test('MTX-09: severityBreakdown renders colored per-severity counts', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('severityBreakdown'), c);
+  const fn = vm.runInContext('severityBreakdown', c);
+  const out = fn({ critical: 2, high: 1, medium: 0, low: 0, info: 3 });
+  assert.ok(out.includes('2'), 'critical count missing');
+  assert.ok(out.includes('b-critical'), 'critical must use its severity class');
+  assert.ok(out.includes('b-high'), 'high must use its severity class');
+  // 零档不渲染, 避免一排 0 噪声
+  assert.ok(!out.includes('b-medium'), 'zero buckets must be omitted');
+  assert.ok(!out.includes('b-low'), 'zero buckets must be omitted');
+});
+
+test('MTX-09: severityBreakdown degrades honestly without inventing data', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('severityBreakdown'), c);
+  const fn = vm.runInContext('severityBreakdown', c);
+  // 全 0 → 明确的 0, 不是空白也不是 dash 伪装
+  assert.match(fn({ critical: 0, high: 0, medium: 0, low: 0, info: 0 }), /0/);
+  // 缺字段(旧后端) → 回落到总数, 不捏造分档
+  const fallback = fn(undefined, 7);
+  assert.ok(fallback.includes('7'), 'must fall back to the legacy total');
+  assert.ok(!fallback.includes('b-critical'), 'must not invent a severity split');
+  // 两者都缺 → 0
+  assert.match(fn(undefined, undefined), /0/);
+});
+
+test('MTX-09: unknown severity keys are ignored, never rendered as a new bucket', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('severityBreakdown'), c);
+  const fn = vm.runInContext('severityBreakdown', c);
+  const out = fn({ critical: 1, bogus: 99 });
+  assert.ok(!out.includes('99'), 'unknown bucket must not be rendered');
+  assert.ok(!out.includes('bogus'), 'unknown bucket name must not leak');
+});
+
+test('MTX-09: task rows show the breakdown and keep XSS-safe sinks', () => {
+  const tasks = [{
+    id: 't1', title: 'demo', goal: '', scope: ['mr-range'], status: 'done',
+    findings: 3, intents: 2, created_at: new Date().toISOString(),
+    severity_counts: { critical: 1, high: 2, medium: 0, low: 0, info: 0 },
+  }];
+  const c = ctxWith({ tasks }, []);
+  c.TASK_FILTER = { q: '', status: '' };
+  const rows = [];
+  c.$ = (sel) => (sel === '#task-rows' ? { set innerHTML(v) { rows.push(v); }, get innerHTML() { return rows[rows.length - 1] || ''; } } : null);
+  c.$$ = () => [];
+  for (const n of ['severityBreakdown', 'stBadge', 'stLabel', 'ago', 'renderTaskRows']) {
+    const start = lines.findIndex(line => line.startsWith(`function ${n}(`));
+    if (start !== -1) vm.runInContext(declaration(n), c);
+  }
+  const stc = lines.findIndex(line => line.startsWith('const ST_CLASS = '));
+  if (stc !== -1) vm.runInContext(constant('ST_CLASS'), c);
+  vm.runInContext('renderTaskRows', c)();
+  const out = rows.join('');
+  assert.ok(out.includes('b-critical'), 'task row must render the severity breakdown');
+  assert.ok(!/<(?:img|svg|script)\b/i.test(out), 'active tag injected');
+});
+
+// ---------- 10. 流量检索(P1-3) ----------
+// 明细窗口只有最近 N 条, 前端子串过滤会让窗口外的记录「看起来不存在」。
+// 内容检索必须走服务端全量; 前端只负责组装参数、诚实呈现命中数与不可用状态。
+
+test('MTX-10: trafficQuery sends content search to the server, never filters locally', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('trafficQuery'), c);
+  const fn = vm.runInContext('trafficQuery', c);
+  const qs = fn({ q: 'admin', path: '/api/', status: '4xx', min_len: '10', max_len: '900', sort: 'resp_len', order: 'asc' }, 't1', 300);
+  const p = new URLSearchParams(qs);
+  assert.equal(p.get('task_id'), 't1');
+  assert.equal(p.get('q'), 'admin');
+  assert.equal(p.get('path'), '/api/');
+  assert.equal(p.get('status'), '4xx');
+  assert.equal(p.get('min_len'), '10');
+  assert.equal(p.get('max_len'), '900');
+  assert.equal(p.get('sort'), 'resp_len');
+  assert.equal(p.get('order'), 'asc');
+  assert.equal(p.get('limit'), '300');
+});
+
+test('MTX-10: trafficQuery omits empty filters and survives missing values', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('trafficQuery'), c);
+  const fn = vm.runInContext('trafficQuery', c);
+  const p = new URLSearchParams(fn({}, '', undefined));
+  for (const k of ['q', 'path', 'status', 'min_len', 'max_len', 'task_id']) {
+    assert.equal(p.get(k), null, `${k} must be omitted when empty`);
+  }
+  // 空白输入不得变成一次无意义检索
+  const p2 = new URLSearchParams(fn({ q: '   ', path: '  ' }, '', 300));
+  assert.equal(p2.get('q'), null);
+  assert.equal(p2.get('path'), null);
+});
+
+test('MTX-10: trafficQuery keeps denied filter and cursor pagination', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('trafficQuery'), c);
+  const fn = vm.runInContext('trafficQuery', c);
+  const p = new URLSearchParams(fn({ denied: '1' }, 't1', 300, 42));
+  assert.equal(p.get('denied'), '1');
+  assert.equal(p.get('before_id'), '42');
+  // denied='' 表示全部, 不应下发
+  assert.equal(new URLSearchParams(fn({ denied: '' }, 't1', 300)).get('denied'), null);
+});
+
+test('MTX-10: matched vs total are reported honestly, never conflated', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('trafficCountLabel'), c);
+  const fn = vm.runInContext('trafficCountLabel', c);
+  // 有筛选: 命中数与全量分开说
+  const filtered = fn({ total: 12000, matched: 7, window: 7 }, true);
+  assert.ok(filtered.includes('7'), 'matched count missing');
+  assert.ok(filtered.includes('12000') || filtered.includes('12,000'), 'full total missing');
+  // 无筛选: 只说窗口/全量, 不捏造命中数
+  const plain = fn({ total: 12000, window: 300 }, false);
+  assert.ok(plain.includes('300'), 'window count missing');
+  // 命中数超过窗口时必须点明「还有更多」, 不能让用户以为只有这些
+  const more = fn({ total: 12000, matched: 900, window: 300 }, true);
+  assert.ok(more.includes('900'), 'must show the full matched count, not the window');
+});
+
+test('MTX-10: search unavailable is surfaced as an error, not an empty result', () => {
+  const c = ctxWith({}, []);
+  vm.runInContext(declaration('trafficSearchError'), c);
+  const fn = vm.runInContext('trafficSearchError', c);
+  const out = fn('traffic content search is unavailable (body columns missing)');
+  assert.ok(out.includes('al-err') || out.includes('al-warn'), 'must render an alert');
+  assert.ok(!out.includes('没有匹配'), 'must not masquerade as an empty result');
+  assert.ok(out.includes('检索'), 'must explain the capability problem');
 });

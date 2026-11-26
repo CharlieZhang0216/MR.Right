@@ -452,9 +452,7 @@ window.I18N_EN = {
   "越界 / 黑名单命中": "out-of-scope / blacklist hits",
   "去重后": "deduplicated",
   "请求明细": "Request detail",
-  "搜索主机 / URL…": "Search host / URL…",
   "没有匹配的流量记录": "No matching traffic",
-  "任务运行后沙箱全部出网请求都会记录在此。": "Once tasks run, all sandbox egress appears here.",
 
   // ---- rules ----
   "策略即数据": "Policy as data",
@@ -538,4 +536,29 @@ window.I18N_EN = {
   "人工否决": "Declined by operator",
   "审批超时": "Approval timed out",
   "控制面不可达（保守拒绝）": "Control plane unavailable (failed closed)",
+
+  // ---- task list severity breakdown (P1-5) ----
+  "后端未提供严重度分档": "Severity breakdown not provided by the backend",
+  "发现（按严重度）": "Findings (by severity)",
+
+  // ---- traffic search & filters (P1-3) ----
+  "内容检索（URL / 请求体 / 响应体）": "Content search (URL / request body / response body)",
+  "如 admin、token、报错关键字…": "e.g. admin, token, an error keyword…",
+  "路径包含": "Path contains",
+  "状态码": "Status",
+  "响应长度 ≥": "Resp length ≥",
+  "响应长度 ≤": "Resp length ≤",
+  "响应长度": "Resp length",
+  "排序": "Sort",
+  "方向": "Order",
+  "降序": "Desc",
+  "升序": "Asc",
+  "重置": "Reset",
+  "命中 {m} 条 / 全量 {n} 条（本页 {w} 条）": "{m} matched / {n} total ({w} on this page)",
+  "本页 {w} 条 / 全量 {n} 条": "{w} on this page / {n} total",
+  "内容检索不可用": "Content search unavailable",
+  "这是平台能力问题，不代表目标没有返回过该内容。请改用路径 / 状态码 / 长度区间筛选，或联系管理员检查流量正文列与迁移。":
+    "This is a platform capability problem, not proof that the target never returned that content. Filter by path / status / length instead, or ask an administrator to check the traffic body columns and migrations.",
+  "调整检索词或筛选条件；任务运行后沙箱全部出网请求都会记录在此。":
+    "Adjust the search term or filters; every sandbox egress request is recorded here once a task runs.",
 };
