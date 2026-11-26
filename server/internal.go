@@ -492,6 +492,9 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 		}
 		if tag.RowsAffected() > 0 {
 			addedFindings++
+			// ★ P2-7: 新发现推送(去重命中的不重复推)。通知失败不影响写回。
+			s.emitNotify(ctx, req.TaskID, "finding", sev, f.Title, truncateStr(f.Detail, 800),
+				map[string]any{"intent_id": req.IntentID, "verified": f.Verified})
 		} else {
 			dedupFindings++
 		}

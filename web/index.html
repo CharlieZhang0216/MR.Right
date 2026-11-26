@@ -539,6 +539,7 @@ const ICONS = {
   shield:'<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/>',
   gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
   plus:'<path d="M12 5v14M5 12h14"/>',
+  bell:'<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
   play:'<polygon points="6 3 20 12 6 21 6 3"/>',
   stop:'<rect x="5" y="5" width="14" height="14" rx="2"/>',
   trash:'<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
@@ -2885,12 +2886,191 @@ async function deleteProfile(id){
     if(box){ box.innerHTML=renderPoolRows(CUR.cache.llmProfiles.items||[], CUR.cache.llmProfiles.health||[]); hydrateIcons(box); }
   }catch(e){ toast(t('删除失败：{msg}',{msg:e.message||String(e)}),'err'); }
 }
+/* ============================================================
+   通知渠道(P2-7)
+   ★ URL 即凭据: 展示一律用后端返回的掩码串; 改地址必须勾选「修改地址」
+     才下发 change_url —— 否则一次"只改名字"会把渠道指向别处或掩码串。
+   ============================================================ */
+const NOTIFY_KIND_LABEL = {
+  slack:'Slack', wecom:'企业微信', feishu:'飞书',
+  dingtalk:'钉钉', discord:'Discord', webhook:'通用 Webhook',
+};
+const NOTIFY_EVENT_LABEL = {
+  finding:'新漏洞发现', task_done:'任务完成', task_failed:'任务失败',
+  approval_pending:'待人工审批', guard_block:'平台拦截',
+};
+const NOTIFY_STATUS_LABEL = {
+  pending:'待投递', sending:'投递中', sent:'已送达', failed:'失败',
+};
+function channelKindLabel(k){ return NOTIFY_KIND_LABEL[k]?t(NOTIFY_KIND_LABEL[k]):(k||'—'); }
+function notifyEventLabel(k){ return NOTIFY_EVENT_LABEL[k]?t(NOTIFY_EVENT_LABEL[k]):(k||'—'); }
+function deliveryStatusLabel(s){ return NOTIFY_STATUS_LABEL[s]?t(NOTIFY_STATUS_LABEL[s]):(s||'—'); }
+/* channelEventSummary: 空订阅＝全部, 要说清楚而不是显示空白。 */
+function channelEventSummary(events){
+  const list=Array.isArray(events)?events:[];
+  if(!list.length||list.includes('*')) return t('全部事件');
+  return list.map(notifyEventLabel).join(' · ');
+}
+function renderChannelRows(items){
+  const list=Array.isArray(items)?items:[];
+  if(!list.length) return `<p class="dim">${t('尚未配置通知渠道。任务终态与新发现只在控制台可见。')}</p>`;
+  return `<div class="tw"><table class="tb">
+    <thead><tr><th>${t('名称')}</th><th style="width:110px">${t('渠道')}</th><th>${t('订阅事件')}</th>
+      <th style="width:88px">${t('门槛')}</th><th style="width:70px">${t('启用')}</th><th style="width:168px"></th></tr></thead>
+    <tbody>${list.map(c=>`<tr>
+      <td><div class="strong">${esc(c.name||'')}</div>
+        <div class="dim mono trunc" style="max-width:240px" title="${esc(c.url||'')}">${esc(c.url||'')}</div></td>
+      <td>${esc(channelKindLabel(c.kind))}</td>
+      <td class="dim">${esc(channelEventSummary(c.events))}</td>
+      <td>${esc(c.min_severity||'low')}</td>
+      <td>${c.enabled?`<span class="bdg b-ok">${t('是')}</span>`:`<span class="bdg b-plain">${t('否')}</span>`}</td>
+      <td class="text-r">
+        <button class="btn btn-sm" onclick="testChannel('${c.id}')">${t('测试')}</button>
+        <button class="btn btn-sm" onclick="openChannelModal('${c.id}')">${t('编辑')}</button>
+        <button class="btn btn-sm btn-ghost" onclick="deleteChannel('${c.id}')">${t('删除')}</button></td></tr>`).join('')}</tbody></table></div>`;
+}
+function openChannelModal(id){
+  const c=((CUR.cache.notifyChannels||{}).items||[]).find(x=>x.id===id)||{};
+  const editing=!!id;
+  const subs=Array.isArray(c.events)?c.events:[];
+  openModal({title:editing?t('编辑渠道'):t('添加渠道'), icon:'bell', wide:true, body:`
+    <div class="row" style="gap:var(--sp-3)">
+      <div class="field" style="flex:1"><label class="lbl">${t('名称')}</label>
+        <input class="inp" id="ch-name" value="${esc(c.name||'')}"></div>
+      <div class="field" style="flex:1"><label class="lbl">${t('渠道')}<span class="req">*</span></label>
+        <select class="sel" id="ch-kind" ${editing?'disabled':''}>
+          ${Object.keys(NOTIFY_KIND_LABEL).map(k=>`<option value="${k}" ${c.kind===k?'selected':''}>${esc(channelKindLabel(k))}</option>`).join('')}
+        </select></div>
+    </div>
+    <div class="field">
+      <label class="lbl">Webhook URL${editing?'':'<span class="req">*</span>'}</label>
+      ${editing?`<label class="row" style="gap:var(--sp-2);margin-bottom:var(--sp-1)">
+        <input type="checkbox" id="ch-changeurl"><span class="dim">${t('修改地址（不勾选则保持原地址不变）')}</span></label>
+        <input class="inp mono" id="ch-url" value="${esc(c.url||'')}" disabled>`
+        :`<input class="inp mono" id="ch-url" placeholder="https://hooks.slack.com/services/…">`}
+      <div class="fld-help">${t('地址含凭据，展示时已掩码。外发会拒绝环回与云元数据地址。')}</div>
+    </div>
+    <div class="field"><label class="lbl">${t('加签密钥（可选）')}</label>
+      <input class="inp mono" id="ch-secret" type="password" autocomplete="off" placeholder="${editing&&c.has_secret?'••••••••':t('钉钉 / 飞书加签用')}"></div>
+    <div class="field"><label class="lbl">${t('订阅事件')}</label>
+      <div class="row wrap" style="gap:var(--sp-3)">
+        ${Object.keys(NOTIFY_EVENT_LABEL).map(k=>`<label class="row" style="gap:var(--sp-1)">
+          <input type="checkbox" class="ch-ev" value="${k}" ${subs.includes(k)?'checked':''}>
+          <span>${esc(notifyEventLabel(k))}</span></label>`).join('')}
+      </div>
+      <div class="fld-help">${t('全不勾选表示订阅全部事件。')}</div></div>
+    <div class="row" style="gap:var(--sp-3)">
+      <div class="field" style="flex:1"><label class="lbl">${t('最低严重度')}</label>
+        <select class="sel" id="ch-sev">${['info','low','medium','high','critical'].map(s=>`<option value="${s}" ${(c.min_severity||'low')===s?'selected':''}>${s}</option>`).join('')}</select></div>
+      <div class="field" style="flex:1"><label class="lbl">${t('每分钟上限')}</label>
+        <input class="inp" id="ch-rate" type="number" min="1" max="600" value="${c.rate_per_min||20}"></div>
+      <div class="field" style="flex:1"><label class="lbl">${t('启用')}</label>
+        <select class="sel" id="ch-enabled"><option value="1" ${c.enabled!==false?'selected':''}>${t('是')}</option>
+          <option value="0" ${c.enabled===false?'selected':''}>${t('否')}</option></select></div>
+    </div>`,
+    footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
+            <button class="btn btn-primary" onclick="saveChannel('${id||''}')">${t('保存')}</button>`,
+    onOpen:()=>{
+      const cb=$('#ch-changeurl'), inp=$('#ch-url');
+      if(cb&&inp) cb.addEventListener('change',()=>{ inp.disabled=!cb.checked; if(cb.checked) inp.value=''; });
+    }});
+}
+/* channelFormBody: 组装提交体。改地址只在显式勾选时下发 change_url。 */
+function channelFormBody(v){
+  const body={
+    name:v.name||'', kind:v.kind||'webhook', events:v.events||[],
+    min_severity:v.sev||'low', rate_per_min:v.rate||20, enabled:v.enabled!==false,
+  };
+  if(v.secret) body.secret=v.secret;
+  if(v.editing){
+    if(v.changeURL){ body.change_url=true; body.url=v.url||''; }
+  }else{ body.url=v.url||''; }
+  return body;
+}
+async function saveChannel(id){
+  const box=$('#overlay');
+  const events=Array.from(box.querySelectorAll('.ch-ev')).filter(x=>x.checked).map(x=>x.value);
+  const cb=$('#ch-changeurl');
+  const body=channelFormBody({
+    name:($('#ch-name')||{}).value, kind:($('#ch-kind')||{}).value,
+    url:($('#ch-url')||{}).value, secret:($('#ch-secret')||{}).value,
+    events, sev:($('#ch-sev')||{}).value,
+    rate:parseInt((($('#ch-rate')||{}).value)||'20',10)||20,
+    enabled:((($('#ch-enabled')||{}).value)||'1')==='1',
+    editing:!!id, changeURL:!!(cb&&cb.checked),
+  });
+  try{
+    if(id) await api(`/api/notify/channels/${id}`,{method:'PATCH',body:JSON.stringify(body)});
+    else await api('/api/notify/channels',{method:'POST',body:JSON.stringify(body)});
+    closeModal(); toast(t('渠道已保存'),'ok');
+    await refreshChannelRows();
+  }catch(e){ toast(t('保存失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
+async function refreshChannelRows(){
+  CUR.cache.notifyChannels=await api('/api/notify/channels').catch(()=>({items:[]}));
+  const box=$('#ch-rows');
+  if(box){ box.innerHTML=renderChannelRows(CUR.cache.notifyChannels.items||[]); hydrateIcons(box); }
+}
+async function deleteChannel(id){
+  const ok=await confirmModal(t('删除渠道'), t('删除后该渠道不再接收推送，历史投递记录一并清除。确认删除？'), t('删除'), true);
+  if(!ok) return;
+  try{ await api(`/api/notify/channels/${id}`,{method:'DELETE'}); toast(t('渠道已删除'),'ok'); await refreshChannelRows(); }
+  catch(e){ toast(t('删除失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
+async function testChannel(id){
+  toast(t('正在发送测试消息…'),'info',2000);
+  try{
+    const r=await api(`/api/notify/channels/${id}/test`,{method:'POST'});
+    if(r&&r.ok) toast(t('测试消息已送达'),'ok');
+    else toast(t('测试失败：{msg}',{msg:(r&&r.error)||t('未知错误')}),'err',6000);
+  }catch(e){ toast(t('测试失败：{msg}',{msg:e.message||String(e)}),'err',6000); }
+}
+/* deliveryStateNote: 失败原因要区分平台约束与渠道故障 —— 前者不是"没发出去"
+   而是"平台拒绝外发", 处置方式完全不同。 */
+function deliveryStateNote(d){
+  const err=String((d&&d.last_error)||'');
+  if(!err) return '';
+  if(err.includes('egress refused')||err.includes('blocked')) return t('平台拒绝外发（SSRF 防护）：目标地址或重定向不被允许，请检查渠道地址。');
+  if(err.includes('errcode')||err.includes('code=')) return t('渠道返回业务错误：地址或加签可能失效，请核对渠道配置。');
+  return '';
+}
+async function openDeliveryHistory(){
+  let r;
+  try{ r=await api('/api/notify/deliveries?limit=100'); }
+  catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
+  const items=(r&&r.items)||[];
+  const rows=items.length?`<div class="tw" style="max-height:56vh;overflow:auto"><table class="tb">
+    <thead><tr><th style="width:88px">${t('状态')}</th><th>${t('事件')}</th><th style="width:120px">${t('渠道')}</th>
+      <th style="width:60px" class="num">${t('尝试')}</th><th>${t('错误')}</th><th style="width:80px"></th></tr></thead>
+    <tbody>${items.map(d=>{
+      const note=deliveryStateNote(d);
+      const cls=d.status==='sent'?'b-ok':d.status==='failed'?'b-err':'b-plain';
+      return `<tr><td><span class="bdg ${cls}">${esc(deliveryStatusLabel(d.status))}</span></td>
+        <td><div class="trunc" style="max-width:220px">${esc(d.title||'')}</div>
+          <div class="dim">${esc(notifyEventLabel(d.event_kind))}</div></td>
+        <td class="dim">${esc(d.channel_name||'')}</td>
+        <td class="num">${d.attempts||0}</td>
+        <td class="dim trunc" style="max-width:240px" title="${esc(d.last_error||'')}">${esc(truncate(d.last_error||'',60))}
+          ${note?`<div class="dim">${esc(note)}</div>`:''}</td>
+        <td class="text-r">${d.status==='failed'?`<button class="btn btn-sm" onclick="retryDelivery(${d.id})">${t('重发')}</button>`:''}</td></tr>`;
+    }).join('')}</tbody></table></div>`
+    :`<p class="dim">${t('暂无投递记录。')}</p>`;
+  openModal({title:t('投递历史'), icon:'bell', wide:true,
+    body:`<div class="dim" style="margin-bottom:var(--sp-2)">${t('待投递 {n} 条',{n:(r&&r.pending)||0})}</div>${rows}`,
+    footer:`<button class="btn" onclick="closeModal()">${t('关闭')}</button>`});
+}
+async function retryDelivery(id){
+  try{ await api(`/api/notify/deliveries/${id}/retry`,{method:'POST'}); toast(t('已排入重发'),'ok'); openDeliveryHistory(); }
+  catch(e){ toast(t('重发失败：{msg}',{msg:e.message||String(e)}),'err'); }
+}
 async function viewSettings(){
   setTitle(t('设置')); setActions('');
-  const [llm, settings, profiles]=await Promise.all([
+  const [llm, settings, profiles, channels]=await Promise.all([
     api('/api/llm').catch(()=>({})), api('/api/settings').catch(()=>({})),
-    api('/api/llm/profiles').catch(()=>({items:[],health:[]}))]);
+    api('/api/llm/profiles').catch(()=>({items:[],health:[]})),
+    api('/api/notify/channels').catch(()=>({items:[]}))]);
   CUR.cache.llmProfiles=profiles||{items:[],health:[]};
+  CUR.cache.notifyChannels=channels||{items:[]};
   const apprMem=(settings&&settings['approval.memory'])||'rule';
   const hardDest=(settings&&settings['guard.hard_destruction'])||'deny';
   $('#content').innerHTML=`
@@ -2928,6 +3108,17 @@ async function viewSettings(){
               <b>${t('密钥失效 / 余额耗尽 / 模型不存在属硬失败，首次即熔断并冷却，不做无谓重试；限流与 5xx 属瞬态，先退避重试再换家。')}</b>
               ${t('未添加任何模型时，沿用上方单模型配置。')}</div></div>
             <div id="pool-rows">${renderPoolRows((CUR.cache.llmProfiles||{}).items||[], (CUR.cache.llmProfiles||{}).health||[])}</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>${ic('bell','ic ic-sm')}${t('通知推送')}</h3><div class="sp"></div>
+            <button class="btn btn-sm" onclick="openDeliveryHistory()">${t('投递历史')}</button>
+            <button class="btn btn-sm" onclick="openChannelModal()">${ic('plus','ic ic-sm')}${t('添加渠道')}</button></div>
+          <div class="card-b">
+            <div class="alert al-info">${ic('info')}<div>
+              ${t('任务完成 / 失败与新漏洞发现可推送到 Slack、企业微信、飞书、钉钉、Discord 或通用 webhook。')}
+              <b>${t('外发在拨号阶段设防：拒绝环回与云元数据地址，拒绝跨主机重定向；企业内网自建 webhook 正常放行。')}</b></div></div>
+            <div id="ch-rows">${renderChannelRows((CUR.cache.notifyChannels||{}).items||[])}</div>
           </div>
         </div>
         <div class="card">

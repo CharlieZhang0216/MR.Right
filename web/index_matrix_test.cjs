@@ -801,3 +801,173 @@ test('MTX-12: a profile with no health data is rendered as unprobed', () => {
   assert.ok(html.includes('未探测'), 'missing health must not be rendered as available');
   assert.ok(!html.includes('b-ok">可用'), 'must not fabricate a healthy badge');
 });
+
+// ---------- 13. 通知渠道: 地址即凭据 + 失败归因 ----------
+//
+// 通知渠道的 webhook URL 本身就是凭据, 且外发受 SSRF 防线约束。UI 上有两个
+// 会造成真实损害的失真:
+//   1. 编辑时把展示用的掩码串当真实地址回传 —— 一次"只改名字"就把渠道打废;
+//   2. 把"平台拒绝外发(SSRF)"渲染成"渠道故障" —— 用户会去反复重试/换密钥,
+//      而真正要做的是改目标地址。两者的处置方式完全相反。
+// 本组锁死这两条契约, 外加订阅语义(空订阅＝全部, 不是"没订阅")。
+
+function notifyCtx() {
+  const c = ctxWith({}, ['esc', 'truncate', 'num']);
+  for (const n of ['NOTIFY_KIND_LABEL', 'NOTIFY_EVENT_LABEL', 'NOTIFY_STATUS_LABEL']) {
+    vm.runInContext(constant(n), c);
+  }
+  for (const n of ['channelKindLabel', 'notifyEventLabel', 'deliveryStatusLabel',
+    'channelEventSummary', 'renderChannelRows', 'channelFormBody', 'deliveryStateNote']) {
+    vm.runInContext(declaration(n), c);
+  }
+  return c;
+}
+
+const CH = {
+  id: 'c1', name: '安全群', kind: 'feishu',
+  url: 'https://open.feishu.cn/open-apis/bot/v2/hook/****',
+  events: ['finding', 'task_failed'], min_severity: 'high', enabled: true,
+};
+
+test('MTX-13: an empty subscription means all events, never a blank cell', () => {
+  const c = notifyCtx();
+  const fn = vm.runInContext('channelEventSummary', c);
+  assert.equal(fn([]), '全部事件', 'empty list is a wildcard, not "nothing subscribed"');
+  assert.equal(fn(null), '全部事件');
+  assert.equal(fn(undefined), '全部事件');
+  assert.equal(fn(['*']), '全部事件');
+  const some = fn(['finding', 'task_failed']);
+  assert.ok(some.includes('新漏洞发现') && some.includes('任务失败'));
+  assert.ok(!some.includes('全部事件'), 'an explicit subscription must not read as a wildcard');
+  // 后端新增事件类型时前端不得吞掉
+  assert.ok(fn(['future_kind']).includes('future_kind'));
+});
+
+test('MTX-13: editing without the explicit toggle never sends a URL', () => {
+  const c = notifyCtx();
+  const fn = vm.runInContext('channelFormBody', c);
+  // 编辑但未勾选「修改地址」: 请求体里不得出现 url / change_url —— 否则展示用的
+  // 掩码串会被当成真实地址写回, 渠道从此永久失效。
+  const body = fn({ name: 'renamed', kind: 'feishu', url: CH.url, editing: true, changeURL: false });
+  assert.ok(!('url' in body), 'a rename must not carry any URL');
+  assert.ok(!('change_url' in body), 'change_url must stay absent unless explicitly requested');
+  assert.equal(body.name, 'renamed');
+  // 勾选后才下发, 且必须是真实地址而非掩码
+  const changed = fn({ name: 'renamed', kind: 'feishu', url: 'https://hooks.slack.com/services/T/B/X', editing: true, changeURL: true });
+  assert.equal(changed.change_url, true);
+  assert.equal(changed.url, 'https://hooks.slack.com/services/T/B/X');
+  // 新建必须带地址
+  const created = fn({ name: 'new', kind: 'slack', url: 'https://hooks.slack.com/services/T/B/Y', editing: false });
+  assert.equal(created.url, 'https://hooks.slack.com/services/T/B/Y');
+  assert.ok(!('change_url' in created), 'creation is not an address change');
+});
+
+test('MTX-13: form body keeps subscription, threshold and rate honest', () => {
+  const c = notifyCtx();
+  const fn = vm.runInContext('channelFormBody', c);
+  const body = fn({ name: 'n', kind: 'wecom', events: ['finding'], sev: 'critical', rate: 5, enabled: false, editing: false, url: 'https://qyapi.weixin.qq.com/x' });
+  assert.deepEqual(plain(body.events), ['finding']);
+  assert.equal(body.min_severity, 'critical');
+  assert.equal(body.rate_per_min, 5);
+  assert.equal(body.enabled, false, 'a disabled channel must not be silently re-enabled');
+  // 缺省不得伪造订阅
+  assert.deepEqual(plain(fn({}).events), []);
+  assert.equal(fn({}).min_severity, 'low');
+  assert.equal(fn({}).enabled, true);
+  // 空密钥不下发, 避免把已有加签清空
+  assert.ok(!('secret' in fn({ editing: true })), 'an untouched secret must not be overwritten');
+  assert.equal(fn({ secret: 'SEC123', editing: true }).secret, 'SEC123');
+});
+
+test('MTX-13: SSRF refusal and vendor business error get different diagnoses', () => {
+  const c = notifyCtx();
+  const fn = vm.runInContext('deliveryStateNote', c);
+  // 平台拒绝外发: 后端措辞 "notification egress refused" / "blocked: ..."
+  const refused = fn({ last_error: 'notification egress refused for 127.0.0.1: blocked: loopback address 127.0.0.1' });
+  assert.ok(refused.includes('平台拒绝外发'), 'must be attributed to the platform, not the vendor');
+  assert.ok(refused.includes('SSRF'));
+  assert.ok(refused.includes('地址'), 'the fix is to change the target address');
+  assert.ok(!refused.includes('加签'), 'must not send the user to rotate a signing secret');
+  const redirect = fn({ last_error: 'blocked redirect to a different host: a.test -> 169.254.169.254' });
+  assert.ok(redirect.includes('平台拒绝外发'), 'a blocked redirect is also a platform decision');
+  // 渠道业务错误: HTTP 200 但 errcode/code != 0
+  const vendor = fn({ last_error: 'wecom errcode=93000: invalid webhook url' });
+  assert.ok(vendor.includes('渠道返回业务错误'));
+  assert.ok(vendor.includes('加签') || vendor.includes('核对渠道配置'));
+  assert.ok(!vendor.includes('SSRF'), 'a vendor rejection must not read as an egress block');
+  const feishu = fn({ last_error: 'feishu code=19021: sign match fail' });
+  assert.ok(feishu.includes('渠道返回业务错误'));
+  // 无错误 / 未知错误不得编造归因
+  assert.equal(fn({}), '');
+  assert.equal(fn(null), '');
+  assert.equal(fn({ last_error: 'connection reset by peer' }), '');
+});
+
+test('MTX-13: delivery states are fully labelled, unknown ones stay raw', () => {
+  const c = notifyCtx();
+  const fn = vm.runInContext('deliveryStatusLabel', c);
+  assert.equal(fn('pending'), '待投递');
+  assert.equal(fn('sending'), '投递中');
+  assert.equal(fn('sent'), '已送达');
+  assert.equal(fn('failed'), '失败');
+  assert.equal(fn('quarantined'), 'quarantined', 'backend-added states must still surface');
+  assert.equal(fn(''), '—');
+  const kind = vm.runInContext('channelKindLabel', c);
+  for (const k of ['slack', 'wecom', 'feishu', 'dingtalk', 'discord', 'webhook']) {
+    assert.notEqual(kind(k), '—', `channel kind ${k} must be labelled`);
+  }
+  assert.equal(kind('mattermost'), 'mattermost');
+});
+
+test('MTX-13: channel rows show the masked URL and offer test/edit/delete', () => {
+  const c = notifyCtx();
+  const html = vm.runInContext('renderChannelRows', c)([CH]);
+  assert.ok(html.includes('安全群'));
+  assert.ok(html.includes('飞书'));
+  assert.ok(html.includes('新漏洞发现'), 'subscription must be human-readable');
+  assert.ok(html.includes('high'), 'severity threshold must be visible');
+  assert.ok(html.includes("testChannel('c1')"), 'test action missing');
+  assert.ok(html.includes("openChannelModal('c1')"), 'edit action missing');
+  assert.ok(html.includes("deleteChannel('c1')"), 'delete action missing');
+  // 只展示后端给的掩码串, 不得自行拼接或还原地址
+  assert.ok(html.includes('****'), 'the masked URL from the API must be shown as-is');
+});
+
+test('MTX-13: an empty channel list explains the consequence, not a blank table', () => {
+  const c = notifyCtx();
+  const fn = vm.runInContext('renderChannelRows', c);
+  const html = fn([]);
+  assert.ok(html.includes('只在控制台可见'), 'must state what the user loses without a channel');
+  assert.ok(!html.includes('<table'), 'no phantom rows');
+  assert.ok(fn(null).includes('只在控制台可见'), 'missing payload must not crash');
+});
+
+test('MTX-13: channel names and URLs stay escaped in the table sink', () => {
+  const c = notifyCtx();
+  const html = vm.runInContext('renderChannelRows', c)([
+    { id: 'c2', name: '<img src=x onerror=alert(1)>', kind: 'webhook', url: 'https://x.test/"><script>alert(2)</script>', events: [], enabled: false },
+  ]);
+  assert.ok(!html.includes('<img src=x'), 'name must be escaped');
+  assert.ok(!html.includes('<script>alert(2)'), 'URL must be escaped');
+  assert.ok(html.includes('&lt;img'), 'escaped form must be present');
+});
+
+test('MTX-13: the channel modal gates address editing behind an explicit toggle', () => {
+  // 模态整体依赖 DOM, 这里锁死生产源码中的硬契约(不做脆弱的全量渲染)。
+  assert.ok(/id="ch-changeurl"/.test(inlineScript), 'the explicit change-address toggle must exist');
+  assert.ok(/id="ch-url" value="\$\{esc\(c\.url\|\|''\)\}" disabled/.test(inlineScript),
+    'the URL input must start disabled when editing');
+  assert.ok(/inp\.disabled=!cb\.checked/.test(inlineScript), 'the toggle must control the input');
+  assert.ok(/if\(cb\.checked\) inp\.value=''/.test(inlineScript),
+    'enabling the toggle must clear the masked value so it cannot be submitted as a real URL');
+  // 后端拒绝掩码串, 前端也不得把它当默认值提交
+  assert.ok(/changeURL:!!\(cb&&cb\.checked\)/.test(inlineScript), 'save must read the toggle state');
+});
+
+test('MTX-13: delivery history separates state from cause and offers retry', () => {
+  assert.ok(/deliveryStateNote\(d\)/.test(inlineScript), 'history rows must carry a diagnosis, not just raw error text');
+  assert.ok(/retryDelivery\(\$\{d\.id\}\)/.test(inlineScript), 'failed deliveries must be retryable');
+  const gated = inlineScript.match(/d\.status==='failed'\?`<button[^`]{0,120}retryDelivery/);
+  assert.ok(gated, 'retry must only appear on failed deliveries');
+  assert.ok(/esc\(truncate\(d\.last_error\|\|'',60\)\)/.test(inlineScript), 'error text must be escaped and truncated');
+});

@@ -647,4 +647,63 @@ window.I18N_EN = {
   "删除模型": "Delete model",
   "删除后该模型不再参与故障切换。确认删除？":
     "This model will no longer take part in failover. Delete it?",
+
+  // ---- 通知推送: 六渠道 + 投递历史 ----
+  "通知推送": "Notifications",
+  "添加渠道": "Add channel",
+  "编辑渠道": "Edit channel",
+  "删除渠道": "Delete channel",
+  "渠道": "Channel",
+  "企业微信": "WeCom",
+  "飞书": "Feishu",
+  "钉钉": "DingTalk",
+  "通用 Webhook": "Generic webhook",
+  "订阅事件": "Subscribed events",
+  "全部事件": "All events",
+  "新漏洞发现": "New finding",
+  "任务完成": "Task completed",
+  "任务失败": "Task failed",
+  "待人工审批": "Approval pending",
+  "平台拦截": "Platform block",
+  "门槛": "Threshold",
+  "最低严重度": "Min severity",
+  "每分钟上限": "Rate / min",
+  "测试": "Test",
+  "投递历史": "Delivery history",
+  "事件": "Event",
+  "尝试": "Attempts",
+  "错误": "Error",
+  "重发": "Retry",
+  "待投递": "Pending",
+  "投递中": "Sending",
+  "已送达": "Delivered",
+  "失败": "Failed",
+  "待投递 {n} 条": "{n} pending",
+  "暂无投递记录。": "No deliveries yet.",
+  "已排入重发": "Queued for retry",
+  "重发失败：{msg}": "Retry failed: {msg}",
+  "渠道已保存": "Channel saved",
+  "渠道已删除": "Channel deleted",
+  "正在发送测试消息…": "Sending a test message…",
+  "测试消息已送达": "Test message delivered",
+  "测试失败：{msg}": "Test failed: {msg}",
+  "未知错误": "unknown error",
+  "修改地址（不勾选则保持原地址不变）": "Change address (leave unchecked to keep the current one)",
+  "加签密钥（可选）": "Signing secret (optional)",
+  "钉钉 / 飞书加签用": "Used for DingTalk / Feishu signing",
+  "全不勾选表示订阅全部事件。": "Leave all unchecked to subscribe to every event.",
+  "地址含凭据，展示时已掩码。外发会拒绝环回与云元数据地址。":
+    "The address contains credentials and is shown masked. Outbound requests refuse loopback and cloud metadata addresses.",
+  "任务完成 / 失败与新漏洞发现可推送到 Slack、企业微信、飞书、钉钉、Discord 或通用 webhook。":
+    "Task completion / failure and new findings can be pushed to Slack, WeCom, Feishu, DingTalk, Discord or a generic webhook.",
+  "外发在拨号阶段设防：拒绝环回与云元数据地址，拒绝跨主机重定向；企业内网自建 webhook 正常放行。":
+    "Egress is guarded at dial time: loopback and cloud metadata addresses are refused, cross-host redirects are refused, and self-hosted webhooks on enterprise private networks are allowed.",
+  "尚未配置通知渠道。任务终态与新发现只在控制台可见。":
+    "No notification channels configured. Task outcomes and new findings are only visible in the console.",
+  "删除后该渠道不再接收推送，历史投递记录一并清除。确认删除？":
+    "This channel will stop receiving pushes and its delivery history will be removed. Delete it?",
+  "平台拒绝外发（SSRF 防护）：目标地址或重定向不被允许，请检查渠道地址。":
+    "Egress refused by the platform (SSRF guard): the target address or a redirect is not allowed. Check the channel address.",
+  "渠道返回业务错误：地址或加签可能失效，请核对渠道配置。":
+    "The channel returned a business error: the address or signing secret may be invalid. Verify the channel configuration.",
 };

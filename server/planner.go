@@ -83,6 +83,11 @@ func (s *Server) finishTask(taskID, status, result string) {
 	defer cancel()
 	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status=$2, result=$3, updated_at=now() WHERE id=$1`, taskID, status, result)
 	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "task " + status, "result": result})
+	// ★ P2-7: 任务终态推送。通知失败只记日志, 不影响任务收尾。
+	if status == "done" || status == "failed" {
+		s.emitNotify(ctx, taskID, "task_"+status, "", "任务"+status, truncateStr(result, 800),
+			map[string]any{"status": status})
+	}
 	// ★ 流量佐证(ADR-009): 终态后用 egress 流量留痕对高危发现做服务端佐证(独立于执行面)
 	if status == "done" {
 		s.corroborateFindings(ctx, taskID)

@@ -389,21 +389,63 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
 );
 CREATE INDEX IF NOT EXISTS llm_profiles_priority_idx ON llm_profiles(priority, created_at);
 
--- ============ 迁移: 多模型池 (P2-6) ============
--- 单 provider 时一次 401(密钥失效)/402(余额耗尽) 会让整轮任务直接失败, 而这两类
--- 错误重试永远不会好。池按链序 failover: 硬失败首触熔断 + 冷却, 瞬态退避重试。
--- priority 小者先试(链序即优先级, 不做负载均衡 —— 主模型稳定时不该被随机分流)。
--- api_key 明文存库与 llm.api_key 一致(控制面本就持有密钥); API 出口一律掩码。
-CREATE TABLE IF NOT EXISTS llm_profiles (
+-- ============ 迁移: 通知推送 (P2-7) ============
+-- 三表分离: channels(配置) / events(待投递事实) / deliveries(每渠道投递结果)。
+-- events 与业务写入**同事务**盲插(SAVEPOINT 保护): 通知表出问题不能拖垮业务。
+-- deliveries 用租约(lease_until)领取, 避免多副本重复投递。
+CREATE TABLE IF NOT EXISTS notify_channels (
   id          text PRIMARY KEY DEFAULT gen_random_uuid()::text,
   tenant_id   text NOT NULL DEFAULT 't-default',
   name        text NOT NULL DEFAULT '',
-  base_url    text NOT NULL DEFAULT '',
-  api_key     text NOT NULL DEFAULT '',
-  model       text NOT NULL DEFAULT '',
-  priority    int  NOT NULL DEFAULT 100,
+  kind        text NOT NULL,
+  url         text NOT NULL DEFAULT '',
+  secret      text NOT NULL DEFAULT '',
+  events      text NOT NULL DEFAULT '[]',   -- 订阅的事件类型 JSON 数组
+  min_severity text NOT NULL DEFAULT 'low', -- 漏洞事件的最低严重度
+  mode        text NOT NULL DEFAULT 'realtime', -- realtime|digest
   enabled     boolean NOT NULL DEFAULT true,
+  rate_per_min int NOT NULL DEFAULT 20,
   created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CHECK (kind IN ('slack','wecom','feishu','dingtalk','discord','webhook')),
+  CHECK (mode IN ('realtime','digest'))
+);
+CREATE INDEX IF NOT EXISTS notify_channels_idx ON notify_channels(enabled, kind);
+
+CREATE TABLE IF NOT EXISTS notify_events (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  task_id     text NOT NULL DEFAULT '',
+  kind        text NOT NULL,             -- finding|task_done|task_failed|approval_pending|guard_block
+  severity    text NOT NULL DEFAULT '',
+  title       text NOT NULL DEFAULT '',
+  body        text NOT NULL DEFAULT '',
+  payload     jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notify_events_idx ON notify_events(id);
+CREATE INDEX IF NOT EXISTS notify_events_task_idx ON notify_events(task_id, id);
+
+CREATE TABLE IF NOT EXISTS notify_deliveries (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  event_id    bigint NOT NULL REFERENCES notify_events(id) ON DELETE CASCADE,
+  channel_id  text NOT NULL REFERENCES notify_channels(id) ON DELETE CASCADE,
+  status      text NOT NULL DEFAULT 'pending', -- pending|sending|sent|failed
+  attempts    int  NOT NULL DEFAULT 0,
+  last_error  text NOT NULL DEFAULT '',        -- 已脱敏
+  http_status int  NOT NULL DEFAULT 0,
+  lease_until timestamptz,                     -- 租约: 防多副本重复投递
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(event_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS notify_deliveries_pending_idx ON notify_deliveries(status, lease_until, id);
+CREATE INDEX IF NOT EXISTS notify_deliveries_channel_idx ON notify_deliveries(channel_id, id);
+
+-- 令牌桶: 先取额度再领行, 否则领了行发不出去会把租约耗光。
+CREATE TABLE IF NOT EXISTS notify_rate_buckets (
+  channel_id  text PRIMARY KEY REFERENCES notify_channels(id) ON DELETE CASCADE,
+  tokens      double precision NOT NULL DEFAULT 0,
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS llm_profiles_priority_idx ON llm_profiles(priority, created_at);

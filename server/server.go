@@ -41,6 +41,10 @@ type Server struct {
 
 	sseHub *SSEHub
 
+	// notifyCtx/notifyCancel 控制通知投递后台循环的生命周期。
+	notifyCtx    context.Context
+	notifyCancel context.CancelFunc
+
 	// trafficSearchBroken 是内容检索的故障注入开关(仅测试用)。
 	// 检索不可用时必须显式报错而不是返回空集, 该开关让这条诚实性契约可测。
 	trafficSearchBroken bool
@@ -88,6 +92,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	go s.sseHub.run()
 	s.recoverOnStartup()
+	// ★ P2-7: 通知投递后台循环。随进程生命周期存活, Close 时取消。
+	s.notifyCtx, s.notifyCancel = context.WithCancel(context.Background())
+	go s.runNotifyDispatcher(s.notifyCtx)
 	return s, nil
 }
 
@@ -164,6 +171,9 @@ func (s *Server) Close() {
 	s.mu.Unlock()
 	for _, id := range tasks {
 		s.stopSandbox(id)
+	}
+	if s.notifyCancel != nil {
+		s.notifyCancel()
 	}
 	s.pool.Close()
 }
