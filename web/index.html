@@ -648,6 +648,13 @@ function buildLabel(){ return 'v'+APP_VER + (APP_COMMIT && APP_COMMIT!=='unknown
 const $  = (s,r=document) => r.querySelector(s);
 const $$ = (s,r=document) => Array.from(r.querySelectorAll(s));
 
+/* listItems: 列表响应统一取行入口。api() 会把 {items,total,...} 解包成
+   「带属性的数组」, 消费方再裸读 r.items 恒为 undefined —— 线上事故:
+   搜 admin 命中 38088, 计数正确但表格永远空。形状知识只允许这里知道。 */
+function listItems(r){
+  if(Array.isArray(r)) return r;
+  return (r && Array.isArray(r.items)) ? r.items : [];
+}
 async function api(path, opt={}){
   const headers = Object.assign({'Content-Type':'application/json'}, opt.headers||{});
   if(TOKEN) headers['Authorization'] = 'Bearer '+TOKEN;
@@ -666,6 +673,7 @@ async function api(path, opt={}){
     arr.total = data.total; arr.denied = data.denied; arr.hosts = data.hosts;
     arr.methods = data.methods; arr.codes = data.codes; arr.window = data.window;
     arr.matched = data.matched; arr.has_more = data.has_more; arr.oldest_id = data.oldest_id;
+    arr.items = arr; // 自引用: 对象/数组两种消费形状都成立
     data = arr;
   }
   // P2-10: tasks/findings/approvals 同样升级为 {items,total,...} 对象。
@@ -677,6 +685,7 @@ async function api(path, opt={}){
     for(const k of ['total','window','pending','matched','severity']){
       if(data[k]!==undefined) arr[k]=data[k];
     }
+    arr.items = arr; // 自引用: 对象/数组两种消费形状都成立
     data = arr;
   }
   return data;
@@ -1652,8 +1661,8 @@ async function loadTaskCounts(tid){
     api(`/api/tasks/${tid}/activity`).catch(()=>({items:[]})),
     api(`/api/tasks/${tid}/model`).catch(()=>({has_model:false})),
     api(`/api/tasks/${tid}/plan`).catch(()=>({has_plan:false}))]);
-  const actItems=(acts&&acts.items)||[];
-  CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=(tr&&tr.items)||[]; CUR.cache.tmeta=tr||{};
+  const actItems=listItems(acts);
+  CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=listItems(tr); CUR.cache.tmeta=tr||{};
   CUR.cache.tacts=actItems; CUR.cache.tactMeta=acts||{};
   CUR.cache.tmodel=mdl||{has_model:false}; CUR.cache.tplan=pln||{has_plan:false};
   CUR.cache.tappr=(ap||[]).filter(x=>x.task_id===tid);
@@ -2009,7 +2018,7 @@ async function reloadActivity(){
   let meta;
   try{ meta=await api(`/api/tasks/${tid}/activity?${qs}`); }
   catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
-  const acts=(meta&&meta.items)||[];
+  const acts=listItems(meta);
   CUR.cache.tacts=acts; CUR.cache.tactMeta=meta||{}; CUR.cache.intents=extractIntents(acts);
   CUR.cache.actUnread=0;
   const box=$('#stream'); if(!box) return;
@@ -2032,7 +2041,7 @@ async function loadEarlierActivity(){
   let page;
   try{ page=await api(`/api/tasks/${CUR.taskId}/activity?${qs}`); }
   catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
-  const older=(page&&page.items)||[];
+  const older=listItems(page);
   if(!older.length) return;
   CUR.cache.tacts=older.concat(CUR.cache.tacts||[]);
   // 翻页只移动窗口边界, 命中/全量口径不变
@@ -2370,7 +2379,7 @@ async function loadEvidencePicker(taskID){
     box.innerHTML=`<div class="alert al-err">${ic('alert')}<div>${t('流量检索失败：{msg}',{msg:esc(e.message||String(e))})}</div></div>`;
     hydrateIcons(box); return;
   }
-  const items=(r&&r.items)||[];
+  const items=listItems(r);
   if(!items.length){ box.innerHTML=`<p class="dim">${t('没有匹配的流量记录')}</p>`; return; }
   box.innerHTML=`<div class="dim" style="margin-bottom:var(--sp-2)">${esc(trafficCountLabel(r||{}, !!q))}</div>
     <div class="tw" style="max-height:46vh;overflow:auto"><table class="tb"><tbody>${items.map(x=>{
@@ -2936,7 +2945,7 @@ async function viewTraffic(){
   setTitle(t('流量留痕'));
   setActions(`<button class="btn" onclick="viewTraffic()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>`);
   const [trResp,tasks]=await Promise.all([loadTraffic(), api('/api/tasks').catch(()=>[])]);
-  const tr=(trResp&&trResp.items)||[];
+  const tr=listItems(trResp);
   CUR.cache.allTraffic=tr; CUR.cache.allTrafficMeta=trResp||{}; CUR.cache.tasks=tasks||[];
   const denied=trResp&&trResp.denied!=null?trResp.denied:tr.filter(x=>x.denied).length;
   const hosts=(trResp&&trResp.hosts)||{}; if(!Object.keys(hosts).length) tr.forEach(x=>{hosts[x.host]=(hosts[x.host]||0)+1;});
@@ -3035,7 +3044,7 @@ async function loadTraffic(){
 }
 async function reloadTraffic(){
   const r=await loadTraffic();
-  CUR.cache.allTraffic=(r&&r.items)||[];
+  CUR.cache.allTraffic=listItems(r);
   CUR.cache.allTrafficMeta=r||{};
   renderTrafficRows();
 }
@@ -3057,7 +3066,7 @@ async function loadEarlierTraffic(){
   let page;
   try{ page=await api('/api/traffic'+(qs?'?'+qs:'')); }
   catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
-  const older=(page&&page.items)||[];
+  const older=listItems(page);
   if(!older.length) return;
   CUR.cache.allTraffic=older.concat(CUR.cache.allTraffic||[]);
   CUR.cache.allTrafficMeta=Object.assign({}, meta, {has_more:page.has_more, oldest_id:page.oldest_id, window:(CUR.cache.allTraffic||[]).length});
@@ -3417,7 +3426,7 @@ async function openDeliveryHistory(){
   let r;
   try{ r=await api('/api/notify/deliveries?limit=100'); }
   catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
-  const items=(r&&r.items)||[];
+  const items=listItems(r);
   const rows=items.length?`<div class="tw" style="max-height:56vh;overflow:auto"><table class="tb">
     <thead><tr><th style="width:88px">${t('状态')}</th><th>${t('事件')}</th><th style="width:120px">${t('渠道')}</th>
       <th style="width:60px" class="num">${t('尝试')}</th><th>${t('错误')}</th><th style="width:80px"></th></tr></thead>

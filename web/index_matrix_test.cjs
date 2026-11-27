@@ -71,7 +71,7 @@ function ctxWith(cache, extra = []) {
     if (start !== -1) src.push(constant(n));
   }
   for (const n of names) {
-    const start = lines.findIndex(line => line.startsWith(`function ${n}(`));
+    const start = lines.findIndex(line => line.startsWith(`function ${n}(`) || line.startsWith(`async function ${n}(`));
     if (start !== -1) src.push(declaration(n));
   }
   vm.runInContext(src.join('\n'), context);
@@ -1439,4 +1439,62 @@ test('MTX-18: traffic load-earlier wires the server cursor and keeps viewport', 
   // 翻页只移动窗口边界, matched/total 口径不变
   assert.ok(/has_more:.*oldest_id:|oldest_id:.*has_more:/.test(fn),
     'paging must only update cursor fields, not matched/total');
+});
+
+// ---------- 19. 列表解包契约(P2-11) ----------
+// api() 把 {items,total,...} 解包成「带属性的数组」后, 消费方再读 r.items
+// 恒为 undefined —— 线上事故: 搜 admin 命中 38088, 计数正确但表格永远空。
+// 契约: 解包数组必须自带 .items 自引用(两种消费形状都成立), 且全部
+// 列表消费点走 listItems() 统一入口, 不允许再裸读 .items。
+
+test('MTX-19: listItems accepts both raw objects and unwrapped arrays', () => {
+  const c = ctxWith({});
+  vm.runInContext(declaration('listItems'), c);
+  const fn = vm.runInContext('listItems', c);
+  const raw = { items: [{ id: 1 }, { id: 2 }], total: 9 };
+  assert.equal(fn(raw).length, 2, 'raw object shape must work');
+  const arr = [{ id: 1 }]; arr.items = arr; arr.total = 9;
+  assert.equal(fn(arr).length, 1, 'unwrapped array shape must work');
+  assert.deepEqual(plain(fn(null)), [], 'null must yield empty array');
+  assert.deepEqual(plain(fn({})), [], 'object without items must yield empty array');
+  assert.deepEqual(plain(fn([])), [], 'plain array must yield itself');
+});
+
+test('MTX-19: api() unwrap keeps .items self-reference on the array', () => {
+  const src = declaration('api');
+  // 两处解包(traffic 与 tasks/findings/approvals)都必须补自引用
+  const selfRefs = (src.match(/arr\.items\s*=\s*arr/g) || []).length;
+  assert.ok(selfRefs >= 2, `both unwrap branches must set arr.items=arr, found ${selfRefs}`);
+});
+
+test('MTX-19: every list consumer goes through listItems, never raw .items', () => {
+  // 消费点契约: 生产源码里不得再出现 (x&&x.items)||[] 这类裸解包 ——
+  // api() 返回形状(对象/数组)只允许 listItems 一个地方知道。
+  const offenders = [];
+  const re = /\((\w+)&&\1\.items\)\|\|\[\]/g;
+  let m;
+  while ((m = re.exec(inlineScript)) !== null) offenders.push(m[0]);
+  assert.deepEqual(offenders, [], `raw .items consumers must use listItems(): ${offenders.join(', ')}`);
+});
+
+test('MTX-19: admin-style search renders rows when matched > window', () => {
+  // 端到端回归: api 解包后的数组喂给 reloadTraffic 消费路径, 行必须出来。
+  const c = trafficPaneCtx(['renderTrafficRows', 'trafficCountLabel', 'trafficFilterActive', 'trafficSearchError', 'listItems', 'trafficQuery', 'loadTraffic', 'reloadTraffic']);
+  const rows300 = Array.from({ length: 300 }, (_, i) => ({
+    id: 243197 - i, task_id: 't1', host: 'a.test', method: 'POST',
+    url: 'http://a.test/api/admin/withdrawals', status_code: 200, denied: false,
+    duration_ms: 5, created_at: 1764200000000, resp_len: 100,
+  }));
+  // 模拟 api() 解包产物: 数组 + 属性(含 items 自引用)
+  const unwrapped = rows300; unwrapped.items = rows300;
+  unwrapped.total = 243569; unwrapped.matched = 38088; unwrapped.window = 300; unwrapped.has_more = true;
+  c.api = async () => unwrapped;
+  c.CUR.cache.trafficTask = '';
+  let captured = '';
+  c.$ = (sel) => (sel === '#tr-rows' ? { set innerHTML(v) { captured = v; }, get innerHTML() { return captured; } } : null);
+  return vm.runInContext('reloadTraffic', c)().then(() => {
+    assert.ok(captured.includes('openTrafficDetail(243197)'), 'rows must render from the unwrapped array');
+    assert.equal((captured.match(/openTrafficDetail\(/g) || []).length, 300, 'all 300 window rows must render');
+    assert.ok(!captured.includes('没有匹配'), 'must not fall into the empty state');
+  });
 });
