@@ -410,6 +410,7 @@ window.I18N_EN = {
   "{n} 条越界请求被网络层拦截": "{n} out-of-scope requests blocked at the network layer",
   "沙箱物理隔离在生效，所有拦截均已留痕可审计。": "Sandbox isolation is enforced; every denial is logged and auditable.",
   "请求明细（最近 {n} 条）": "Request detail (latest {n})",
+  "点击行查看原始请求/响应": "Click a row for raw request/response",
 
   // ---- approvals ----
   "{n} 项待处理": "{n} pending",

@@ -2475,19 +2475,20 @@ function paneTraffic(){
     </div>
     ${deniedN?`<div class="alert al-err">${ic('shield')}<div>
       <b>${t('{n} 条越界请求被网络层拦截',{n:deniedN})}</b> —— ${t('沙箱物理隔离在生效，所有拦截均已留痕可审计。')}</div></div>`:''}
-    <div class="sec-t">${t('请求明细（最近 {n} 条）',{n:Math.min(tr.length,200)})}</div>
+    <div class="sec-t">${t('请求明细（最近 {n} 条）',{n:Math.min(tr.length,200)})} <span class="dim" style="font-weight:400">· ${t('点击行查看原始请求/响应')}</span></div>
     <div class="tw" style="max-height:440px;overflow-y:auto"><table class="tb">
       <thead><tr><th style="width:76px">${t('结果')}</th><th style="width:66px">${t('方法')}</th><th style="width:150px">${t('主机')}</th>
-        <th>${t('路径')}</th><th style="width:56px" class="num">${t('码')}</th><th style="width:70px" class="num">${t('耗时')}</th><th style="width:96px">${t('时间')}</th></tr></thead>
+        <th>${t('路径')}</th><th style="width:56px" class="num">${t('码')}</th><th style="width:78px" class="num">${t('响应长度')}</th><th style="width:70px" class="num">${t('耗时')}</th><th style="width:96px">${t('时间')}</th></tr></thead>
       <tbody>${tr.slice(0,200).map(x=>{
         const path=(x.url||'').replace(/^[a-z]+:\/\/[^/]+/i,'');
-        return `<tr ${x.denied?'style="background:var(--err-bg)"':''}>
+        return `<tr class="rowlink" onclick="openTrafficDetail(${Number(x.id)||0})" ${x.denied?'style="background:var(--err-bg)"':''}>
           <td>${x.denied?`<span class="bdg b-err">${ic('shield','ic ic-sm')}${t('拦截')}</span>`:`<span class="bdg b-ok">${t('放行')}</span>`}</td>
           <td class="mono">${esc(x.method||'')}</td>
           <td class="mono trunc" style="max-width:150px" title="${esc(x.host)}">${esc(x.host||'')}</td>
           <td class="mono trunc" style="max-width:340px" title="${esc(x.url)}">${esc(truncate(path||x.url||'',90))}
             ${x.denied&&x.deny_reason?`<div class="dim">⛔ ${esc(x.deny_reason)}</div>`:''}</td>
           <td class="num">${x.status_code||'—'}</td>
+          <td class="num dim">${x.resp_len==null?'—':num(x.resp_len)}</td>
           <td class="num">${x.duration_ms||0}ms</td>
           <td class="dim">${fmtTime(x.created_at)}</td></tr>`;}).join('')}</tbody></table></div>
   </div>`;
@@ -2907,7 +2908,7 @@ async function viewTraffic(){
     </div>
     <div class="card">
       <div class="card-h">
-        <h3>${ic('list','ic ic-sm')}${t('请求明细')}</h3><div class="sp"></div>
+        <h3>${ic('list','ic ic-sm')}${t('请求明细')} <span class="dim" style="font-weight:400;font-size:var(--fs-sm)">· ${t('点击行查看原始请求/响应')}</span></h3><div class="sp"></div>
         <div class="filters">
           <div class="btn-group">
             <button class="btn btn-sm ${TR_FILTER.denied===''?'on':''}" onclick="TR_FILTER.denied='';renderTrafficRows()">${t('全部')}</button>
@@ -3028,13 +3029,13 @@ function renderTrafficRows(){
       <th style="width:70px" class="num">${t('耗时')}</th><th style="width:96px">${t('时间')}</th></tr></thead>
     <tbody>${rows.map(x=>{
       const path=(x.url||'').replace(/^[a-z]+:\/\/[^/]+/i,'');
-      return `<tr ${x.denied?'style="background:var(--err-bg)"':''}>
+      return `<tr class="rowlink" onclick="openTrafficDetail(${Number(x.id)||0})" ${x.denied?'style="background:var(--err-bg)"':''}>
         <td>${x.denied?`<span class="bdg b-err">${ic('shield','ic ic-sm')}${t('拦截')}</span>`:`<span class="bdg b-ok">${t('放行')}</span>`}</td>
         <td class="mono">${esc(x.method||'')}</td>
         <td class="mono trunc" style="max-width:150px" title="${esc(x.host)}">${esc(x.host||'')}</td>
         <td class="mono trunc" style="max-width:320px" title="${esc(x.url)}">${esc(truncate(path||x.url||'',88))}
           ${x.denied&&x.deny_reason?`<div class="dim">⛔ ${esc(x.deny_reason)}</div>`:''}</td>
-        <td class="dim trunc" style="max-width:150px">${x.task_id?`<a onclick="openTask('${x.task_id}')" style="cursor:pointer">${esc(truncate(tmap[x.task_id]||x.task_id.slice(0,8),20))}</a>`:'—'}</td>
+        <td class="dim trunc" style="max-width:150px">${x.task_id?`<a onclick="event.stopPropagation();openTask('${esc(x.task_id)}')" style="cursor:pointer">${esc(truncate(tmap[x.task_id]||x.task_id.slice(0,8),20))}</a>`:'—'}</td>
         <td class="num">${x.status_code||'—'}</td>
         <td class="num dim">${x.resp_len==null?'—':num(x.resp_len)}</td>
         <td class="num">${x.duration_ms||0}ms</td>

@@ -1288,3 +1288,76 @@ test('MTX-16: empty graph is honest, and the pane wires loading to the server', 
   // 标签页已注册
   assert.ok(/\{id:'graph', label:'攻击链图'/.test(inlineScript), 'graph tab must be registered');
 });
+
+// ---------- 17. 流量明细必须能看内容(P2-9) ----------
+// 详情端点 /api/traffic/{id} 一直存在且返回完整 req/resp 正文, 但两处流量
+// 明细表(任务详情 paneTraffic / 全局 renderTrafficRows)的行都没有点击入口 ——
+// openTrafficDetail 只能从证据链和攻击链图进入, 用户在流量页永远看不到报文。
+// 「能力存在但无入口」等同能力不存在。本组锁死: 每行都必须路由到真实 id 的
+// 详情弹层, 且响应长度列不得缺失(后端一直返回 resp_len)。
+
+function trafficPaneCtx(extra = []) {
+  const c = ctxWith({}, ['esc', 'truncate', 'num', 'fmtTime', 'objBars', ...extra]);
+  // TR_FILTER 是 IIFE 常量(从 localStorage 恢复排序), constant() 只认字面量,
+  // 这里按声明边界整段提取执行 —— 夹具补依赖, 不放宽断言。
+  const start = lines.findIndex(l => l.startsWith('const TR_FILTER='));
+  assert.notEqual(start, -1, 'missing production constant TR_FILTER');
+  const end = lines.findIndex((l, i) => i > start && /^\}\)\(\);$/.test(l));
+  assert.ok(end > start, 'missing TR_FILTER IIFE end');
+  vm.runInContext(lines.slice(start, end + 1).join('\n'), c);
+  return c;
+}
+
+const TR_ROWS = [
+  { id: 901, task_id: 't1', host: 'a.test', method: 'GET', url: 'http://a.test/api/orders/2', status_code: 200, denied: false, duration_ms: 12, created_at: 1764200000000, resp_len: 451 },
+  { id: 902, task_id: 't1', host: 'evil.test', method: 'POST', url: 'http://evil.test/x', status_code: 0, denied: true, deny_reason: 'egress ACL: host not in scope', duration_ms: 0, created_at: 1764200001000, resp_len: 0 },
+  { id: 903, task_id: 't2', host: 'b.test', method: 'GET', url: 'http://b.test/', status_code: 404, denied: false, duration_ms: 3, created_at: 1764200002000 },
+];
+
+test('MTX-17: task traffic rows route every record to its own detail drawer', () => {
+  const c = trafficPaneCtx(['paneTraffic']);
+  c.CUR.cache.tt = TR_ROWS; c.CUR.cache.tmeta = { total: 3, denied: 1 };
+  const out = vm.runInContext('paneTraffic', c)();
+  for (const r of TR_ROWS) {
+    assert.ok(out.includes(`openTrafficDetail(${r.id})`), `row ${r.id} must open its own detail`);
+  }
+  assert.equal((out.match(/openTrafficDetail\(/g) || []).length, TR_ROWS.length, 'exactly one entry per row, no dead or duplicated handlers');
+  assert.ok(out.includes('rowlink'), 'rows must be visibly clickable');
+});
+
+test('MTX-17: task traffic table keeps resp_len visible (backend always returns it)', () => {
+  const c = trafficPaneCtx(['paneTraffic']);
+  c.CUR.cache.tt = TR_ROWS; c.CUR.cache.tmeta = { total: 3, denied: 1 };
+  const out = vm.runInContext('paneTraffic', c)();
+  assert.ok(out.includes('响应长度'), 'resp_len column header missing in task traffic table');
+  assert.ok(out.includes('451'), 'actual resp_len value must be rendered');
+});
+
+test('MTX-17: global traffic rows route every record; task link must not hijack the row', () => {
+  const c = trafficPaneCtx(['renderTrafficRows', 'trafficCountLabel', 'trafficFilterActive', 'trafficSearchError']);
+  c.CUR.cache.allTraffic = TR_ROWS;
+  c.CUR.cache.allTrafficMeta = { total: 3, window: 3 };
+  c.CUR.cache.tasks = [{ id: 't1', title: 'Task One' }];
+  let captured = '';
+  c.$ = (sel) => (sel === '#tr-rows' ? { set innerHTML(v) { captured = v; }, get innerHTML() { return captured; } } : null);
+  vm.runInContext('renderTrafficRows', c)();
+  for (const r of TR_ROWS) {
+    assert.ok(captured.includes(`openTrafficDetail(${r.id})`), `row ${r.id} must open its own detail`);
+  }
+  assert.equal((captured.match(/openTrafficDetail\(/g) || []).length, TR_ROWS.length);
+  assert.ok(captured.includes('rowlink'), 'rows must be visibly clickable');
+  // 任务列的跳转链接不得冒泡触发整行的报文弹层
+  assert.ok(/openTask\('[^']*'\)[^>]*stopPropagation|stopPropagation[^>]*openTask\(/.test(captured) ||
+    /onclick="event\.stopPropagation\(\);openTask\(/.test(captured),
+    'task link must stopPropagation so it does not also open the traffic drawer');
+});
+
+test('MTX-17: detail entries carry real numeric ids and hostile text stays escaped', () => {
+  const c = trafficPaneCtx(['paneTraffic']);
+  c.CUR.cache.tt = [{ id: 7, task_id: 't1', host: '<img src=x onerror=alert(1)>', method: 'GET', url: 'http://h.test/"><script>alert(2)</script>', status_code: 200, denied: false, duration_ms: 1, created_at: 1764200000000, resp_len: 9 }];
+  c.CUR.cache.tmeta = { total: 1 };
+  const out = vm.runInContext('paneTraffic', c)();
+  assert.ok(out.includes('openTrafficDetail(7)'), 'entry must use the real traffic id');
+  assert.ok(!out.includes('<img src=x'), 'host payload must stay escaped');
+  assert.ok(!out.includes('<script>alert(2)'), 'url payload must stay escaped');
+});
