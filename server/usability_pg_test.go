@@ -241,3 +241,55 @@ func TestTrafficHasMoreRespectsContentFilter(t *testing.T) {
 		t.Fatalf("matched must not shrink while paginating, got %v", out2["matched"])
 	}
 }
+
+// ---------- 4. 删除任务必须级联清理无外键表(P2-12) ----------
+//
+// traffic/activity/approvals/llm_usage/notify_events 的 task_id 无外键
+// (egress 直写/历史原因), DELETE tasks 只级联有外键的表 —— UI 承诺
+// 「永久删除该任务及其全部…活动与流量记录」但实际留下孤儿行:
+// 流量页/统计里永远混着已删任务的数据。契约: 删任务后这些表零残留。
+
+func TestDeleteTaskCascadesUnfkTables(t *testing.T) {
+	s, ctx := usabilityFixture(t)
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO traffic(id,task_id,host,method,url) VALUES(9001,'u-task','t.test','GET','http://t.test/x');
+		INSERT INTO activity(task_id,kind,payload) VALUES('u-task','system','{}');
+		INSERT INTO approvals(id,task_id,command,status) VALUES('u-ap','u-task','cmd','approved');
+		INSERT INTO llm_usage(task_id,role,model,prompt_tokens,completion_tokens) VALUES('u-task','worker','m',1,1);
+		INSERT INTO notify_events(task_id,kind,payload) VALUES('u-task','finding','{}');
+		INSERT INTO findings(id,task_id,title) VALUES('u-fk','u-task','fk cascade probe')`); err != nil {
+		t.Fatal(err)
+	}
+	// 别的任务的数据必须原样保留
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO tasks(id,title,status) VALUES('u-keep','keep','done');
+		INSERT INTO traffic(id,task_id,host,method,url) VALUES(9002,'u-keep','t.test','GET','http://t.test/y');
+		INSERT INTO activity(task_id,kind,payload) VALUES('u-keep','system','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	s.sseHub = NewSSEHub() // stopPlanner 会 logActivity → publish, 夹具须补
+	req := httptest.NewRequest("DELETE", "/api/tasks/u-task", nil)
+	req.SetPathValue("id", "u-task")
+	rec := httptest.NewRecorder()
+	s.deleteTask(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("deleteTask: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, tbl := range []string{"traffic", "activity", "approvals", "llm_usage", "notify_events", "findings"} {
+		var n int
+		if err := s.pool.QueryRow(ctx,
+			`SELECT count(*) FROM `+tbl+` WHERE task_id='u-task'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Errorf("%s must be cascaded on task delete, %d orphan rows remain", tbl, n)
+		}
+	}
+	var keep int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic WHERE task_id='u-keep'`).Scan(&keep); err != nil {
+		t.Fatal(err)
+	}
+	if keep != 1 {
+		t.Errorf("other task's traffic must survive, got %d", keep)
+	}
+}

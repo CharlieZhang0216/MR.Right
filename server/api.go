@@ -220,7 +220,28 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.stopPlanner(id)
 	s.stopSandbox(id)
-	if _, err := s.pool.Exec(r.Context(), `DELETE FROM tasks WHERE id=$1`, id); err != nil {
+	// ★ P2-12: traffic/activity/approvals/llm_usage/notify_events 的 task_id
+	// 无外键(egress 直写/历史原因), DELETE tasks 不会级联它们 —— UI 承诺
+	// 「删除任务及其全部活动与流量」, 不清理就留下永久孤儿行混进全局统计。
+	// 同一事务: 先删无外键子表, 再删 tasks(有外键的表由 FK 级联)。
+	ctx := r.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer tx.Rollback(ctx)
+	for _, tbl := range []string{"traffic", "activity", "approvals", "llm_usage", "notify_events"} {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+tbl+` WHERE task_id=$1`, id); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM tasks WHERE id=$1`, id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
