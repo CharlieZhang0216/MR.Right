@@ -743,6 +743,8 @@ const EVIDENCE_ROLE = {
 };
 const EVIDENCE_ROLE_ORDER = ['baseline','proof','verification','supporting'];
 const EVIDENCE_ROLE_CLASS = {baseline:'b-plain', proof:'b-err', verification:'b-ok', supporting:'b-acc'};
+// 证据角色 → 图边颜色(与徽章语义一致: 证明=红/复验=绿/基线=灰/辅助=蓝)
+const EVIDENCE_ROLE_COLOR = {baseline:'var(--tx-3)', proof:'var(--err)', verification:'var(--ok)', supporting:'var(--acc)'};
 const SEV_LABEL = {critical:'Critical', high:'High', medium:'Medium', low:'Low', info:'Info'};
 const SEV_CLASS = {critical:'b-critical', high:'b-high', medium:'b-medium', low:'b-low', info:'b-info'};
 const SEV_COLOR = {critical:'var(--crit)', high:'var(--high)', medium:'var(--med)', low:'var(--low)', info:'var(--info)'};
@@ -1552,6 +1554,7 @@ const TASK_TABS = [
   {id:'traffic', label:'流量', icon:'globe'},
   {id:'approvals', label:'审批', icon:'hand'},
   {id:'intents', label:'意图', icon:'layers'},
+  {id:'graph', label:'攻击链图', icon:'layers'},
   {id:'model', label:'应用模型', icon:'box'},
 ];
 async function viewTaskDetail(id){
@@ -1650,7 +1653,7 @@ function renderTaskPane(){
   const pane=$('#task-pane'); if(!pane) return;
   const tk=CUR.cache.task; if(!tk) return;
   const R={overview:paneOverview, activity:paneActivity, findings:paneFindings, assets:paneAssets,
-    traffic:paneTraffic, approvals:paneApprovals, intents:paneIntents, model:paneModel};
+    traffic:paneTraffic, approvals:paneApprovals, intents:paneIntents, graph:paneGraph, model:paneModel};
   // 防御: 单个 pane 渲染异常不允许白屏整个任务详情(滚动升级/脏数据兜底)
   try{
     pane.innerHTML=(R[CUR.taskTab]||paneOverview)(tk);
@@ -1661,6 +1664,7 @@ function renderTaskPane(){
   }
   hydrateIcons(pane);
   if(CUR.taskTab==='activity') bindStreamPane();
+  if(CUR.taskTab==='graph') loadGraphPane();
 }
 function paneOverview(tk){
   const f=CUR.cache.tf||[];
@@ -2547,6 +2551,144 @@ function paneIntents(){
           <div>${esc(i.objective||'')}</div></div>`).join('')}
       </div>`).join('')}
   </div>`;
+}
+
+/* ============================================================
+   攻击链图(借鉴 ARTEX exploration-graph 机制, 零依赖 SVG 实现)
+   ★ 每条边都来自后端真实外键(spawns/yields/executes/proves),
+     前端只做布局与着色, 绝不补画后端没给的边 —— 图是数据的投影,
+     不是想象力的投影。
+   ★ 布局纯函数(graphLayout), 可单测; 渲染只消费布局结果。
+   ============================================================ */
+const GRAPH_REL_LABEL = {spawns:'派发', yields:'产出', executes:'执行', proves:'证据'};
+const GRAPH_REL_COLOR = {spawns:'var(--acc)', yields:'var(--warn)', executes:'var(--tx-3)', proves:'var(--err)'};
+const GRAPH_STATE_LABEL = {pending:'待执行', claimed:'已领取', running:'执行中', done:'已完成', failed:'失败', blocked:'被拦截',
+  open:'待复核', confirmed:'已确认', fixed:'已修复', rejected:'已否决', denied:'被拦截', allowed:'放行',
+  created:'待启动', stopped:'已停止'};
+function graphStateLabel(s){ return GRAPH_STATE_LABEL[s]?t(GRAPH_STATE_LABEL[s]):(s||'—'); }
+/* graphLayout: 分层布局。列 = 任务根 | 各轮意图(含流量聚合) | 发现 | 证据流量。
+   同列内按输入顺序排布; 返回 {nodes:[{...n,x,y,w,h}], edges, width, height, cols}。
+   纯函数: 不碰 DOM, 不猜数据 —— 未知类型节点归入发现列右侧, 不吞。 */
+function graphLayout(nodes, edges){
+  const list=Array.isArray(nodes)?nodes:[];
+  const es=Array.isArray(edges)?edges:[];
+  const W=176, H=44, GX=96, GY=18, PAD=24;
+  const rounds=Array.from(new Set(list.filter(n=>n.type==='intent'||n.type==='traffic_group').map(n=>Number(n.round)||0))).sort((a,b)=>a-b);
+  // 列序: task | round1..N(intent+traffic_group 同列) | finding | traffic(证据)
+  const colOf=n=>{
+    if(n.type==='task') return 0;
+    if(n.type==='intent'||n.type==='traffic_group') return 1+rounds.indexOf(Number(n.round)||0);
+    if(n.type==='finding') return 1+rounds.length;
+    return 2+rounds.length; // traffic 及未来新增类型: 最右列, 不吞
+  };
+  const nCols=3+rounds.length;
+  const cols=Array.from({length:nCols},()=>[]);
+  list.forEach(n=>cols[colOf(n)].push(n));
+  const maxRows=Math.max(1,...cols.map(c=>Math.ceil(c.length/1)));
+  const height=PAD*2+maxRows*(H+GY);
+  const out=[];
+  cols.forEach((col,ci)=>{
+    // 列内垂直居中, 视觉重心对齐
+    const colH=col.length*(H+GY)-GY;
+    const y0=PAD+Math.max(0,(height-PAD*2-colH)/2);
+    col.forEach((n,ri)=>{
+      out.push(Object.assign({},n,{x:PAD+ci*(W+GX), y:y0+ri*(H+GY), w:W, h:H}));
+    });
+  });
+  const width=PAD*2+nCols*W+(nCols-1)*GX;
+  return {nodes:out, edges:es, width, height, cols:nCols};
+}
+/* graphEdgePath: 两节点间的三次贝塞尔(左出右进), 纯函数。 */
+function graphEdgePath(a, b){
+  const x1=a.x+a.w, y1=a.y+a.h/2, x2=b.x, y2=b.y+b.h/2;
+  const dx=Math.max(32,(x2-x1)/2);
+  return `M ${x1} ${y1} C ${x1+dx} ${y1}, ${x2-dx} ${y2}, ${x2} ${y2}`;
+}
+function graphNodeColor(n){
+  if(n.type==='finding') return SEV_COLOR[String(n.severity||'info').toLowerCase()]||'var(--info)';
+  if(n.type==='intent') return n.state==='failed'?'var(--err)':n.state==='blocked'?'var(--warn)':n.state==='done'?'var(--ok)':'var(--acc)';
+  if(n.type==='traffic') return n.state==='denied'?'var(--err)':'var(--tx-3)';
+  if(n.type==='traffic_group') return 'var(--tx-3)';
+  return 'var(--pur)';
+}
+function graphNodeSub(n){
+  if(n.type==='intent') return `R${n.round||0} · ${graphStateLabel(n.state)}`;
+  if(n.type==='finding') return `${String(n.severity||'info').toUpperCase()} · ${graphStateLabel(n.state)}${n.verified?' · ✓':''}`;
+  if(n.type==='traffic_group') return t('{n} 条请求 · {d} 拦截',{n:num(n.total||0),d:num(n.denied||0)});
+  if(n.type==='traffic') return `${n.method||''} ${n.status_code||'—'}${n.state==='denied'?' · '+t('拦截'):''}`;
+  return graphStateLabel(n.state);
+}
+function graphNodeTitle(n){
+  if(n.type==='traffic') return n.url||n.label||'';
+  return n.label||'';
+}
+function graphNodeClick(n){
+  if(n.type==='finding') return `openFindingDrawer('${String(n.id).slice(8)}')`;
+  if(n.type==='traffic') return `openTrafficDetail(${Number(String(n.id).slice(8))||0})`;
+  if(n.type==='intent') return `switchTaskTab('intents')`;
+  if(n.type==='traffic_group') return `switchTaskTab('traffic')`;
+  return '';
+}
+/* renderGraphSVG: 只消费 layout 结果。所有文本 esc, 所有 id 经白名单化。 */
+function renderGraphSVG(layout){
+  const byId={}; layout.nodes.forEach(n=>{ byId[n.id]=n; });
+  const edgeSvg=layout.edges.map(e=>{
+    const a=byId[e.from], b=byId[e.to];
+    if(!a||!b) return ''; // 后端保证边两端存在; 防御性跳过不画假边
+    const color=e.rel==='proves'?(EVIDENCE_ROLE_COLOR[e.role]||GRAPH_REL_COLOR.proves):(GRAPH_REL_COLOR[e.rel]||'var(--tx-3)');
+    const dash=e.rel==='executes'?'stroke-dasharray="4 3"':'';
+    return `<path d="${graphEdgePath(a,b)}" fill="none" stroke="${color}" stroke-width="1.4" ${dash} opacity="0.75">
+      <title>${esc(GRAPH_REL_LABEL[e.rel]||e.rel)}${e.role?' · '+esc(evidenceRoleLabel(e.role)):''}</title></path>`;
+  }).join('');
+  const nodeSvg=layout.nodes.map(n=>{
+    const color=graphNodeColor(n);
+    const click=graphNodeClick(n);
+    const label=truncate(graphNodeTitle(n),22);
+    return `<g class="gnode" ${click?`onclick="${click}" style="cursor:pointer"`:''} role="button" tabindex="0">
+      <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="8" fill="var(--bg-2)" stroke="${color}" stroke-width="1.4"/>
+      <rect x="${n.x}" y="${n.y}" width="4" height="${n.h}" rx="2" fill="${color}"/>
+      <text x="${n.x+12}" y="${n.y+18}" font-size="11.5" fill="var(--tx-1)" font-weight="600">${esc(label)}</text>
+      <text x="${n.x+12}" y="${n.y+34}" font-size="10" fill="var(--tx-3)">${esc(truncate(graphNodeSub(n),26))}</text>
+      <title>${esc(graphNodeTitle(n))}\n${esc(graphNodeSub(n))}</title></g>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}"
+    xmlns="http://www.w3.org/2000/svg" style="max-width:none;font-family:var(--sans)">${edgeSvg}${nodeSvg}</svg>`;
+}
+function graphLegend(){
+  const rels=Object.keys(GRAPH_REL_LABEL).map(r=>
+    `<span class="row" style="gap:4px"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="${GRAPH_REL_COLOR[r]}" stroke-width="2" ${r==='executes'?'stroke-dasharray="4 3"':''}/></svg>${esc(t(GRAPH_REL_LABEL[r]))}</span>`).join('');
+  const roles=EVIDENCE_ROLE_ORDER.map(r=>
+    `<span class="row" style="gap:4px"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="${EVIDENCE_ROLE_COLOR[r]}" stroke-width="2"/></svg>${esc(evidenceRoleLabel(r))}</span>`).join('');
+  return `<div class="row wrap" style="gap:var(--sp-3);font-size:var(--fs-xs);color:var(--tx-2)">
+    ${rels}<span style="color:var(--tx-3)">|</span>${roles}</div>`;
+}
+function paneGraph(){
+  const g=CUR.cache.tgraph;
+  if(!g) return `<div class="card-b" id="graph-box"><p class="dim">${t('加载中…')}</p></div>`;
+  const nodes=g.nodes||[];
+  if(nodes.length<=1) return `<div class="card-b">${emptyState('layers', t('暂无攻击链'),
+    t('planner 派发意图后，这里会展示「任务 → 意图 → 发现 → 证据」的真实链路。'))}</div>`;
+  const layout=graphLayout(nodes, g.edges||[]);
+  return `<div class="card-b">
+    <div class="row wrap sb" style="gap:var(--sp-2);margin-bottom:var(--sp-2)">
+      ${graphLegend()}
+      <span class="dim">${t('{n} 节点 · {m} 条关系（全部来自真实数据）',{n:num(nodes.length),m:num((g.edges||[]).length)})}</span>
+    </div>
+    <div class="dim" style="margin-bottom:var(--sp-2)">${t('点击漏洞节点打开证据抽屉；点击证据节点查看原始请求响应。')}</div>
+    <div id="graph-box" style="overflow:auto;max-height:62vh;border:1px solid var(--bd);border-radius:var(--r-md);background:var(--bg)">
+      ${renderGraphSVG(layout)}
+    </div></div>`;
+}
+async function loadGraphPane(){
+  const box=$('#graph-box'); if(!box) return;
+  if(CUR.cache.tgraph && CUR.cache.tgraphTask===CUR.taskId) return;
+  try{
+    const g=await api(`/api/tasks/${CUR.taskId}/graph`);
+    CUR.cache.tgraph=g||{nodes:[],edges:[]}; CUR.cache.tgraphTask=CUR.taskId;
+    if(CUR.taskTab==='graph') renderTaskPane();
+  }catch(e){
+    box.innerHTML=`<div class="alert al-err">${ic('alert')}<div>${t('加载失败：{msg}',{msg:e.message||String(e)})}</div></div>`;
+  }
 }
 
 /* ============================================================

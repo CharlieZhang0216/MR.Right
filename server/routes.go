@@ -44,6 +44,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/activity", s.requireAuth(s.taskActivity))
 	mux.HandleFunc("GET /api/tasks/{id}/assets", s.requireAuth(s.taskAssets))
 	mux.HandleFunc("GET /api/tasks/{id}/findings", s.requireAuth(s.taskFindings))
+	mux.HandleFunc("GET /api/tasks/{id}/graph", s.requireAuth(s.taskGraph))
 	mux.HandleFunc("GET /api/tasks/{id}/report", s.requireAuth(s.exportReport))
 	mux.HandleFunc("GET /api/tasks/{id}/model", s.requireAuth(s.getAppModel))
 	mux.HandleFunc("GET /api/tasks/{id}/plan", s.requireAuth(s.getTestPlan))

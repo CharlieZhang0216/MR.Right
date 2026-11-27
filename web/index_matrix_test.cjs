@@ -1149,3 +1149,142 @@ test('MTX-15: build label is always visible in the sidebar, keyed by commit', ()
   const shell = html.slice(0, html.indexOf('<script>'));
   assert.ok(/id="sb-ver"/.test(shell), 'version node must live in the static shell, not a rendered view');
 });
+
+// ---------- 16. 攻击链图: 数据投影, 不是想象力投影 ----------
+//
+// 借鉴 ARTEX exploration-graph 的机制(分层图+类型着色+点击联动), 但每条边
+// 都必须来自后端真实外键。前端契约三条红线:
+//   1. 布局是纯函数, 未知节点类型不吞(归最右列);
+//   2. 渲染只消费后端给的边, 绝不补画; 边两端缺失时防御性跳过;
+//   3. proves 边按证据角色着色, 与证据抽屉徽章语义一致(证明=红/复验=绿)。
+
+function graphCtx() {
+  const c = ctxWith({}, ['esc', 'truncate', 'num']);
+  for (const n of ['SEV_COLOR', 'EVIDENCE_ROLE', 'EVIDENCE_ROLE_ORDER', 'EVIDENCE_ROLE_COLOR',
+    'GRAPH_REL_LABEL', 'GRAPH_REL_COLOR', 'GRAPH_STATE_LABEL']) {
+    vm.runInContext(constant(n), c);
+  }
+  for (const n of ['evidenceRoleLabel', 'graphStateLabel', 'graphLayout', 'graphEdgePath',
+    'graphNodeColor', 'graphNodeSub', 'graphNodeTitle', 'graphNodeClick', 'renderGraphSVG', 'graphLegend']) {
+    vm.runInContext(declaration(n), c);
+  }
+  return c;
+}
+
+const G_NODES = [
+  { id: 'task:t1', type: 'task', label: 'demo task', state: 'done' },
+  { id: 'intent:i1', type: 'intent', label: 'probe orders', state: 'done', round: 1 },
+  { id: 'intent:i2', type: 'intent', label: 'deep chain', state: 'failed', round: 2 },
+  { id: 'traffic_group:i1', type: 'traffic_group', label: 't.test', round: 1, total: 32, denied: 1 },
+  { id: 'finding:f1', type: 'finding', label: 'IDOR', severity: 'high', state: 'open', verified: true },
+  { id: 'traffic:901', type: 'traffic', label: 'http://t.test/api/orders/1', method: 'GET', status_code: 200, state: 'allowed' },
+];
+const G_EDGES = [
+  { from: 'task:t1', to: 'intent:i1', rel: 'spawns' },
+  { from: 'task:t1', to: 'intent:i2', rel: 'spawns' },
+  { from: 'intent:i1', to: 'traffic_group:i1', rel: 'executes' },
+  { from: 'intent:i1', to: 'finding:f1', rel: 'yields' },
+  { from: 'finding:f1', to: 'traffic:901', rel: 'proves', role: 'proof' },
+];
+
+test('MTX-16: layout is layered by round and keeps unknown node types visible', () => {
+  const c = graphCtx();
+  const lay = plain(vm.runInContext('graphLayout', c)(G_NODES, G_EDGES));
+  const byId = {}; lay.nodes.forEach(n => { byId[n.id] = n; });
+  // 列序: task < round1 < round2 < finding < traffic
+  assert.ok(byId['task:t1'].x < byId['intent:i1'].x, 'task must be leftmost');
+  assert.ok(byId['intent:i1'].x < byId['intent:i2'].x, 'rounds must order left to right');
+  assert.equal(byId['intent:i1'].x, byId['traffic_group:i1'].x, 'traffic group shares its intent column');
+  assert.ok(byId['intent:i2'].x < byId['finding:f1'].x, 'findings right of all intents');
+  assert.ok(byId['finding:f1'].x < byId['traffic:901'].x, 'evidence rightmost');
+  // 未知类型不吞: 归最右列且保留全部字段
+  const lay2 = plain(vm.runInContext('graphLayout', c)(
+    G_NODES.concat([{ id: 'future:x', type: 'future_kind', label: 'new' }]), G_EDGES));
+  const fx = lay2.nodes.find(n => n.id === 'future:x');
+  assert.ok(fx, 'backend-added node types must survive layout');
+  assert.ok(fx.x >= byId['traffic:901'].x, 'unknown types go to the rightmost column');
+  // 空/null 安全
+  assert.deepEqual(plain(vm.runInContext('graphLayout', c)(null, null).nodes), []);
+  assert.equal(plain(vm.runInContext('graphLayout', c)([], [])).edges.length, 0);
+});
+
+test('MTX-16: every rendered edge comes from the payload, never invented', () => {
+  const c = graphCtx();
+  const lay = vm.runInContext('graphLayout', c)(G_NODES, G_EDGES);
+  const svg = vm.runInContext('renderGraphSVG', c)(lay);
+  const paths = (svg.match(/<path /g) || []).length;
+  assert.equal(paths, G_EDGES.length, 'rendered edge count must equal payload edge count');
+  // 边两端缺失 → 防御性跳过, 不画假边
+  const broken = { nodes: lay.nodes, edges: G_EDGES.concat([{ from: 'finding:f1', to: 'traffic:999', rel: 'proves' }]), width: lay.width, height: lay.height };
+  const svg2 = vm.runInContext('renderGraphSVG', c)(broken);
+  assert.equal((svg2.match(/<path /g) || []).length, G_EDGES.length, 'an edge to a missing node must be skipped');
+  // 渲染层不得自行生成边(源码契约: renderGraphSVG 只 map layout.edges)
+  const src = declaration('renderGraphSVG');
+  assert.ok(/layout\.edges\.map/.test(src), 'edges must come from the layout payload');
+  assert.ok(!/edges\.push/.test(src), 'rendering must never append edges');
+});
+
+test('MTX-16: proves edges carry evidence-role colors consistent with the drawer', () => {
+  const c = graphCtx();
+  const lay = vm.runInContext('graphLayout', c)(G_NODES, [
+    { from: 'finding:f1', to: 'traffic:901', rel: 'proves', role: 'proof' },
+  ]);
+  const svg = vm.runInContext('renderGraphSVG', c)(lay);
+  assert.ok(svg.includes('var(--err)'), 'proof edge must be red, matching the proof badge');
+  const lay2 = vm.runInContext('graphLayout', c)(G_NODES, [
+    { from: 'finding:f1', to: 'traffic:901', rel: 'proves', role: 'verification' },
+  ]);
+  assert.ok(vm.runInContext('renderGraphSVG', c)(lay2).includes('var(--ok)'), 'verification edge must be green');
+  // 未知角色回落通用证据色, 不崩
+  const lay3 = vm.runInContext('graphLayout', c)(G_NODES, [
+    { from: 'finding:f1', to: 'traffic:901', rel: 'proves', role: 'future_role' },
+  ]);
+  assert.ok(vm.runInContext('renderGraphSVG', c)(lay3).includes('<path'), 'unknown roles must still render');
+});
+
+test('MTX-16: node colors and subtitles are factual, severity and denial stay visible', () => {
+  const c = graphCtx();
+  const color = vm.runInContext('graphNodeColor', c);
+  const sub = vm.runInContext('graphNodeSub', c);
+  assert.equal(color({ type: 'finding', severity: 'critical' }), 'var(--crit)');
+  assert.equal(color({ type: 'finding', severity: 'weird' }), 'var(--info)', 'unknown severity falls back, never crashes');
+  assert.equal(color({ type: 'intent', state: 'failed' }), 'var(--err)');
+  assert.equal(color({ type: 'traffic', state: 'denied' }), 'var(--err)', 'a blocked request must read as blocked');
+  const tg = sub({ type: 'traffic_group', total: 32, denied: 1 });
+  assert.ok(tg.includes('32') && tg.includes('1'), 'aggregate counts must be shown');
+  const it = sub({ type: 'intent', round: 2, state: 'failed' });
+  assert.ok(it.includes('R2') && it.includes('失败'));
+  const tr = sub({ type: 'traffic', method: 'GET', status_code: 200, state: 'denied' });
+  assert.ok(tr.includes('GET') && tr.includes('200') && tr.includes('拦截'));
+});
+
+test('MTX-16: node clicks route to existing drawers, never to dead ends', () => {
+  const c = graphCtx();
+  const click = vm.runInContext('graphNodeClick', c);
+  assert.equal(click({ type: 'finding', id: 'finding:f1' }), "openFindingDrawer('f1')");
+  assert.equal(click({ type: 'traffic', id: 'traffic:901' }), 'openTrafficDetail(901)');
+  assert.equal(click({ type: 'intent', id: 'intent:i1' }), "switchTaskTab('intents')");
+  assert.equal(click({ type: 'traffic_group', id: 'traffic_group:i1' }), "switchTaskTab('traffic')");
+  assert.equal(click({ type: 'task', id: 'task:t1' }), '', 'root has no drawer; no fake action');
+});
+
+test('MTX-16: graph text sinks stay escaped', () => {
+  const c = graphCtx();
+  const evil = [{ id: 'finding:x', type: 'finding', label: '<img src=x onerror=alert(1)>', severity: 'high', state: 'open' }];
+  const svg = vm.runInContext('renderGraphSVG', c)(vm.runInContext('graphLayout', c)(evil, []));
+  assert.ok(!svg.includes('<img src=x'), 'node label must be escaped inside SVG text');
+  assert.ok(svg.includes('&lt;img'), 'escaped form must be present');
+});
+
+test('MTX-16: empty graph is honest, and the pane wires loading to the server', () => {
+  // 空态契约在生产源码里(paneGraph 依赖 DOM, 锁源码不锁全量渲染)
+  const pane = declaration('paneGraph');
+  assert.ok(/暂无攻击链/.test(pane), 'empty graph must say so');
+  assert.ok(/nodes\.length<=1/.test(pane), 'a lone root node is still an empty chain');
+  assert.ok(/全部来自真实数据/.test(pane), 'the legend must state the data provenance');
+  const loader = declaration('loadGraphPane');
+  assert.ok(/api\(`\/api\/tasks\/\$\{CUR\.taskId\}\/graph`\)/.test(loader), 'graph must load from the server endpoint');
+  assert.ok(/tgraphTask===CUR\.taskId/.test(loader), 'cache must be task-scoped, never leak across tasks');
+  // 标签页已注册
+  assert.ok(/\{id:'graph', label:'攻击链图'/.test(inlineScript), 'graph tab must be registered');
+});

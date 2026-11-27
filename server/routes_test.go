@@ -48,6 +48,7 @@ func TestEvidenceAndRetestRoutesAreWired(t *testing.T) {
 		{"POST", "/api/notify/channels/c1/test"},
 		{"GET", "/api/notify/deliveries"},
 		{"POST", "/api/notify/deliveries/1/retry"},
+		{"GET", "/api/tasks/t-1/graph"},
 	} {
 		req := httptest.NewRequest(c.method, c.path, nil)
 		rec := httptest.NewRecorder()

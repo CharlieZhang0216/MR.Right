@@ -722,4 +722,27 @@ window.I18N_EN = {
   "昨天": "Yesterday",
   "加载更早": "Load earlier",
   "{n} 条新播报 · 回到最新": "{n} new events · Jump to latest",
+
+  // ---- 攻击链图: 关系/状态语义 + 图例 ----
+  "攻击链图": "Attack chain",
+  "派发": "Spawns",
+  "产出": "Yields",
+  "执行": "Executes",
+  "证据": "Evidence",
+  "待执行": "Pending",
+  "已领取": "Claimed",
+  "执行中": "Running",
+  "被拦截": "Blocked",
+  "待复核": "Open",
+  "已确认": "Confirmed",
+  "已修复": "Fixed",
+  "已否决": "Rejected",
+  "放行": "Allowed",
+  "暂无攻击链": "No attack chain yet",
+  "planner 派发意图后，这里会展示「任务 → 意图 → 发现 → 证据」的真实链路。":
+    "Once the planner dispatches intents, the real chain “task → intent → finding → evidence” appears here.",
+  "{n} 条请求 · {d} 拦截": "{n} requests · {d} blocked",
+  "{n} 节点 · {m} 条关系（全部来自真实数据）": "{n} nodes · {m} relations (all derived from real data)",
+  "点击漏洞节点打开证据抽屉；点击证据节点查看原始请求响应。":
+    "Click a finding node to open its evidence drawer; click an evidence node to view the raw request/response.",
 };
