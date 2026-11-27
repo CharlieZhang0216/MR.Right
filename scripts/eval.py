@@ -79,7 +79,9 @@ def auto_approve_loop(tid, max_loops=140):
         t = curl("GET", f"/api/tasks/{tid}") or {}
         status = t.get("status")
         # 自动批准
-        appr = curl("GET", "/api/approvals") or []
+        # P2-10: /api/approvals 返回 {items,total,pending,...}; pending 优先入窗。
+        appr_resp = curl("GET", "/api/approvals?status=pending&limit=200") or {}
+        appr = appr_resp.get("items", []) if isinstance(appr_resp, dict) else appr_resp
         for a in appr:
             if a.get("status") == "pending":
                 curl("POST", f"/api/approvals/{a['id']}/decision", {"decision": "approved"})

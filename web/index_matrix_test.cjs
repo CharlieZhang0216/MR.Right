@@ -1361,3 +1361,82 @@ test('MTX-17: detail entries carry real numeric ids and hostile text stays escap
   assert.ok(!out.includes('<img src=x'), 'host payload must stay escaped');
   assert.ok(!out.includes('<script>alert(2)'), 'url payload must stay escaped');
 });
+
+// ---------- 18. 全应用可用性走查(P2-10) ----------
+// 三条契约:
+//  a) 任务切换不得泄漏上一个任务的缓存面板(流量/发现/活动/图闪现旧数据);
+//  b) 列表窗口(LIMIT)不得冒充全量 —— findings/tasks/approvals 的 KPI 与
+//     计数必须用服务端 total, 截断时显式告知;
+//  c) 流量「加载更早」必须接服务端游标(has_more/oldest_id), 不得只做样子。
+
+test('MTX-18: switching tasks clears task-scoped caches before rendering', () => {
+  const src = declaration('viewTaskDetail');
+  // 切换任务时必须先清任务级缓存, 再渲染 —— 否则 pane 先画旧任务数据
+  assert.ok(/CUR\.taskId!==tid/.test(src) || /tid!==CUR\.taskId/.test(src),
+    'must detect task switch');
+  assert.ok(/clearTaskCache|CUR\.cache\.tt=\[\]|delete CUR\.cache\.tt/.test(src),
+    'task-scoped caches must be cleared on switch');
+  // 清缓存必须发生在 CUR.taskId 赋值之后、renderTaskPane 之前
+  const clearAt = src.search(/clearTaskCache\(/);
+  const renderAt = src.search(/renderTaskPane\(\)/);
+  assert.ok(clearAt !== -1 && renderAt !== -1 && clearAt < renderAt,
+    'cache clear must precede first pane render');
+});
+
+test('MTX-18: clearTaskCache wipes every task-scoped key, keeps global lists', () => {
+  const c = ctxWith({});
+  vm.runInContext(declaration('clearTaskCache'), c);
+  c.CUR.cache = {
+    task: { id: 'old' }, tf: [1], ta: [1], tt: [1], tmeta: { total: 9 },
+    tacts: [1], tactMeta: { total: 9 }, tmodel: { has_model: true }, tplan: {},
+    tappr: [1], intents: [1], tgraph: { nodes: [] }, tgraphTask: 'old',
+    actUnread: 5, actFilter: { kind: 'x' }, evDetailResp: 'old-body',
+    tasks: [{ id: 'g' }], allFindings: [1], allTraffic: [1], approvals: [1],
+  };
+  vm.runInContext('clearTaskCache', c)();
+  const gone = ['task', 'tf', 'ta', 'tt', 'tmeta', 'tacts', 'tactMeta', 'tmodel',
+    'tplan', 'tappr', 'intents', 'tgraph', 'tgraphTask', 'actUnread', 'actFilter', 'evDetailResp'];
+  for (const k of gone) {
+    assert.ok(!(k in c.CUR.cache), `task-scoped key ${k} must be cleared`);
+  }
+  for (const k of ['tasks', 'allFindings', 'allTraffic', 'approvals']) {
+    assert.ok(k in c.CUR.cache, `global key ${k} must survive`);
+  }
+});
+
+test('MTX-18: findings KPI uses server total, window truncation is disclosed', () => {
+  const src = declaration('viewFindings');
+  // 断言落在真实取值表达式上: fmeta.total 必须读服务端 fs.total,
+  // fmeta.severity 必须读 fs.severity —— 注释里出现这些词不算数。
+  assert.ok(/total:Number\(fs&&fs\.total\)/.test(src),
+    'KPI total must read the server full-table count');
+  assert.ok(/severity:\(fs&&fs\.severity\)/.test(src),
+    'severity breakdown must read the server full-table aggregate');
+  const rows = declaration('renderFindingRows');
+  assert.ok(/truncat|窗口|仅显示|最近/.test(rows) || /truncat|窗口|仅显示|最近/.test(src),
+    'window truncation must be disclosed to the user');
+});
+
+test('MTX-18: approvals badge and KPI use server pending count, not window rows', () => {
+  const rc = declaration('refreshCounts');
+  // 断言必须落在真实 api 调用上, 注释里出现 status=pending 不算数
+  assert.ok(/api\('\/api\/approvals\?status=pending/.test(rc),
+    'badge must query pending server-side, never count a truncated window');
+  assert.ok(/\.matched/.test(rc), 'badge must use the filtered matched count');
+  const va = declaration('viewApprovals');
+  assert.ok(/\.pending/.test(va) && /meta|resp|apprMeta/.test(va),
+    'approvals view must surface the full pending count from the response');
+});
+
+test('MTX-18: traffic load-earlier wires the server cursor and keeps viewport', () => {
+  const rows = declaration('renderTrafficRows');
+  assert.ok(/has_more/.test(rows) && /loadEarlierTraffic\(\)/.test(rows),
+    'load-earlier button must be driven by server has_more');
+  const fn = declaration('loadEarlierTraffic');
+  assert.ok(/before_id|oldest_id/.test(fn), 'must page with the server cursor');
+  assert.ok(/trafficQuery\(/.test(fn), 'must reuse the same filter when paging');
+  assert.ok(/scrollTop/.test(fn), 'prepending older rows must preserve the viewport');
+  // 翻页只移动窗口边界, matched/total 口径不变
+  assert.ok(/has_more:.*oldest_id:|oldest_id:.*has_more:/.test(fn),
+    'paging must only update cursor fields, not matched/total');
+});

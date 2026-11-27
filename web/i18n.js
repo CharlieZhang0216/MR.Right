@@ -411,6 +411,8 @@ window.I18N_EN = {
   "沙箱物理隔离在生效，所有拦截均已留痕可审计。": "Sandbox isolation is enforced; every denial is logged and auditable.",
   "请求明细（最近 {n} 条）": "Request detail (latest {n})",
   "点击行查看原始请求/响应": "Click a row for raw request/response",
+  "仅显示最近 {w} 条 / 全量 {n} 条（待处理审批始终优先展示）": "Showing latest {w} of {n} total (pending approvals always shown first)",
+  "仅显示最近 {w} 条 / 全量 {n} 条，筛选作用于当前窗口": "Showing latest {w} of {n} total; filters apply to this window",
 
   // ---- approvals ----
   "{n} 项待处理": "{n} pending",

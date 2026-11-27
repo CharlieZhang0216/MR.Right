@@ -57,10 +57,15 @@ func TestListTasksExposesSeverityCountsPostgresOptional(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("listTasks: %d %s", rec.Code, rec.Body.String())
 	}
-	var list []map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+	// P2-10 起响应为 {items,total,window}: 解包 items, 断言不放宽。
+	var resp struct {
+		Items []map[string]any `json:"items"`
+		Total int              `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
+	list := resp.Items
 	byID := map[string]map[string]any{}
 	for _, tk := range list {
 		byID[tk["id"].(string)] = tk

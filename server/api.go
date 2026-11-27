@@ -53,7 +53,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	}
-	writeJSON(w, 200, out)
+	// ★ P2-10: 窗口(LIMIT 100)必须自报全量口径, 否则前端拿窗口行数冒充总数。
+	var total int
+	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM tasks`).Scan(&total)
+	writeJSON(w, 200, map[string]any{"items": out, "total": total, "window": len(out)})
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -377,6 +380,25 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 // ---------- findings ----------
 
 func (s *Server) listFindings(w http.ResponseWriter, r *http.Request) {
+	// ★ P2-10: 窗口(LIMIT 200)与全量口径分离 —— total/severity 基于全库,
+	// 前端 KPI 不再拿窗口行数冒充「全部发现」。
+	var total int
+	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM findings`).Scan(&total)
+	sevAll := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+	if rows, err := s.pool.Query(r.Context(),
+		`SELECT lower(severity), count(*) FROM findings GROUP BY lower(severity)`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var k string
+			var n int
+			if rows.Scan(&k, &n) == nil {
+				if _, ok := sevAll[k]; !ok {
+					k = "info" // 未知严重度归 info, 与前端 sevBadge 兜底一致
+				}
+				sevAll[k] += n
+			}
+		}
+	}
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT f.id, f.task_id, t.title, f.title, f.severity, f.status, f.created_at
 		FROM findings f JOIN tasks t ON t.id=f.task_id ORDER BY f.created_at DESC LIMIT 200`)
@@ -394,7 +416,7 @@ func (s *Server) listFindings(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, map[string]any{"id": fid, "task_id": tid, "task_title": ttitle, "title": ftitle, "severity": sev, "status": status, "created_at": ts})
 	}
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, map[string]any{"items": out, "total": total, "window": len(out), "severity": sevAll})
 }
 
 func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
@@ -433,10 +455,22 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	if l := atoi64(q.Get("limit")); l > 0 && l <= 1000 {
 		limit = int(l)
 	}
+	// ★ P2-10: 全量口径与窗口分离。total/pending 基于全库(不受 status 筛选),
+	// matched 是筛选后的命中数 —— 前端角标/KPI 不再拿窗口行数冒充。
+	var total, pending, matched int
+	_ = s.pool.QueryRow(r.Context(),
+		`SELECT count(*), count(*) FILTER (WHERE status='pending') FROM approvals`).Scan(&total, &pending)
+	matched = total
+	if where != "WHERE 1=1" {
+		_ = s.pool.QueryRow(r.Context(),
+			`SELECT count(*) FROM approvals `+where, args...).Scan(&matched)
+	}
 	args = append(args, limit)
+	// pending 永远排在最前: 待决策审批被历史窗截断 = worker 挂起而用户
+	// 看不到待办(线上曾出现 2260/2460 条落在窗口外)。已决策的按时间倒序。
 	rows, err := s.pool.Query(r.Context(), fmt.Sprintf(`
 		SELECT id, task_id, intent_id, tool, command, rule_name, status, coalesce(decided_by,''), created_at, decided_at
-		FROM approvals %s ORDER BY created_at DESC LIMIT $%d`, where, len(args)), args...)
+		FROM approvals %s ORDER BY (status='pending') DESC, created_at DESC LIMIT $%d`, where, len(args)), args...)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -456,7 +490,9 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 			"created_at": created, "decided_at": decided,
 		})
 	}
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, map[string]any{
+		"items": out, "total": total, "pending": pending, "matched": matched, "window": len(out),
+	})
 }
 
 func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
@@ -622,14 +658,22 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 			`SELECT count(*) FROM traffic`+matchWhere, append(append([]any{}, args...), filterArgs...)...).Scan(&matched)
 	}
 
-	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at, source, length(resp_body) AS resp_len FROM traffic`
-	q += matchWhere
-	queryArgs := append(append([]any{}, args...), filterArgs...)
+	// ★ P2-10: before_id 是翻页边界, 与内容筛选同口径 —— has_more 用
+	// 「同一筛选子句 + id < oldest」判定, 否则筛后一页仍显示「加载更早」。
+	var beforeID int64
 	if v := r.URL.Query().Get("before_id"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			q += fmt.Sprintf(` AND id < %d`, n)
+			beforeID = n
 		}
 	}
+	pageWhere := matchWhere
+	pageArgs := append(append([]any{}, args...), filterArgs...)
+	if beforeID > 0 {
+		pageWhere += fmt.Sprintf(` AND id < %d`, beforeID)
+	}
+	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at, source, length(resp_body) AS resp_len FROM traffic`
+	q += pageWhere
+	queryArgs := pageArgs
 	q += trafficOrderBy(filter) + fmt.Sprintf(` LIMIT %d`, limit)
 	rows, err := s.pool.Query(r.Context(), q, queryArgs...)
 	if err != nil {
@@ -654,11 +698,32 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 			"duration_ms": dur, "created_at": ts, "source": source, "resp_len": respLen,
 		})
 	}
+	// 游标翻页: oldest_id 是本页最旧行, has_more 判定「同一筛选口径下
+	// 是否还有更旧命中」。排序非时间序时 id 边界只是近似(与活动流一致)。
+	var oldest int64
+	if len(out) > 0 {
+		oldest = out[0]["id"].(int64)
+		for _, it := range out {
+			if v := it["id"].(int64); v < oldest {
+				oldest = v
+			}
+		}
+	}
+	hasMore := false
+	if oldest > 0 {
+		var n int
+		olderWhere := matchWhere + fmt.Sprintf(` AND id < %d`, oldest)
+		if err := s.pool.QueryRow(r.Context(),
+			`SELECT count(*) FROM traffic`+olderWhere, queryArgs...).Scan(&n); err == nil {
+			hasMore = n > 0
+		}
+	}
 	writeJSON(w, 200, map[string]any{
 		"items": out, "total": total, "denied": denied, "matched": matched,
 		"hosts": hosts, "methods": methods, "codes": codes,
 		"window": len(out), "limit": limit,
 		"sort": filter.Sort, "order": filter.Order,
+		"has_more": hasMore, "oldest_id": oldest,
 	})
 }
 

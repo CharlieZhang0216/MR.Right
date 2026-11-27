@@ -665,6 +665,18 @@ async function api(path, opt={}){
     const arr = data.items;
     arr.total = data.total; arr.denied = data.denied; arr.hosts = data.hosts;
     arr.methods = data.methods; arr.codes = data.codes; arr.window = data.window;
+    arr.matched = data.matched; arr.has_more = data.has_more; arr.oldest_id = data.oldest_id;
+    data = arr;
+  }
+  // P2-10: tasks/findings/approvals 同样升级为 {items,total,...} 对象。
+  // 统一解包成数组并把全量口径挂到数组属性上 —— 既有 .length/.filter 消费
+  // 不崩溃, 新代码可读 .total/.pending/.severity 拿全量口径。
+  if(!Array.isArray(data) && data && Array.isArray(data.items) &&
+     (/^\/api\/tasks(\?|$)/.test(path) || /^\/api\/findings(\?|$)/.test(path) || /^\/api\/approvals(\?|$)/.test(path))){
+    const arr = data.items;
+    for(const k of ['total','window','pending','matched','severity']){
+      if(data[k]!==undefined) arr[k]=data[k];
+    }
     data = arr;
   }
   return data;
@@ -1079,8 +1091,10 @@ function setActions(html){ $('#tb-actions').innerHTML = html||''; hydrateIcons($
 async function refreshCounts(){
   if(!TOKEN || $('#app').classList.contains('hidden')) return;
   try{
-    const apps = await api('/api/approvals');
-    const n = (apps||[]).filter(a=>a.status==='pending').length;
+    // ★ P2-10: pending 计数走服务端全量(?status=pending), 不数窗口行 ——
+    // 历史审批多于窗口容量时, 窗口内 pending 数会漏报, worker 挂起无人知。
+    const apps = await api('/api/approvals?status=pending&limit=1');
+    const n = Number(apps&&apps.matched)||0;
     const el = $('.cnt[data-cnt="approvals"]');
     if(el){ el.textContent = n; el.classList.toggle('hidden', n===0); }
   }catch(e){}
@@ -1100,7 +1114,10 @@ async function viewDashboard(){
     api('/api/tasks').catch(()=>[]), api('/api/findings').catch(()=>[]),
     api('/api/metrics').catch(()=>null)]);
   const sev = {critical:0,high:0,medium:0,low:0,info:0};
-  findings.forEach(f=>{ const k=String(f.severity||'info').toLowerCase(); if(k in sev) sev[k]++; });
+  // ★ P2-10: 严重度分布优先用服务端全量聚合(findings.severity), 窗口只有 200 条。
+  if(findings && findings.severity){ for(const k in sev) sev[k]=Number(findings.severity[k])||0; }
+  else findings.forEach(f=>{ const k=String(f.severity||'info').toLowerCase(); if(k in sev) sev[k]++; });
+  const findTotal = Number(findings && findings.total) || findings.length;
   const recent = tasks.slice(0,6);
 
   $('#content').innerHTML = `
@@ -1198,7 +1215,7 @@ async function viewDashboard(){
         <div class="card">
           <div class="card-h"><h3>${ic('chart','ic ic-sm')}${t('严重度分布')}</h3></div>
           <div class="card-b">
-            ${findings.length ? donutChart(sev, findings.length) : `<div class="t-empty" style="padding:var(--sp-6)">${ic('chart')}<p>${t('暂无发现')}</p></div>`}
+            ${findTotal ? donutChart(sev, findTotal) : `<div class="t-empty" style="padding:var(--sp-6)">${ic('chart')}<p>${t('暂无发现')}</p></div>`}
           </div>
         </div>
         <div class="card">
@@ -1215,9 +1232,10 @@ async function viewDashboard(){
       </div>
     </div>`;
   hydrateIcons($('#content'));
-  Promise.all([api('/api/approvals').catch(()=>[]), api('/api/rules').catch(()=>[])])
+  Promise.all([api('/api/approvals?status=pending&limit=1').catch(()=>[]), api('/api/rules').catch(()=>[])])
     .then(([apps, rules])=>{
-      const pend = (apps||[]).filter(a=>a.status==='pending').length;
+      // pending 用服务端筛选后命中数, 不数窗口行
+      const pend = Number(apps&&apps.matched)||0;
       const el=$('#dash-appr'); if(el){ el.textContent = pend?t('{n} 项',{n:pend}):t('无'); el.className='bdg '+(pend?'b-err':'b-ok'); }
       const r2=$('#dash-rules'); if(r2) r2.textContent = `${(rules||[]).filter(r=>r.enabled).length}/${(rules||[]).length} ${t('启用')}`;
     });
@@ -1320,6 +1338,7 @@ async function viewTasks(){
     <button class="btn btn-primary" onclick="openNewTaskModal()">${ic('plus','ic ic-sm')}${t('新建任务')}</button>`);
   let tasks; try{ tasks = await api('/api/tasks'); }catch(e){ tasks=[]; }
   CUR.cache.tasks = tasks||[];
+  CUR.cache.tasksMeta={total:Number(tasks&&tasks.total)||(tasks||[]).length, window:(tasks||[]).length};
   $('#content').innerHTML = `
     <div class="card">
       <div class="card-h">
@@ -1348,14 +1367,16 @@ function renderTaskRows(){
     if(q){ const hay=(tk.title+' '+(tk.goal||'')+' '+(tk.scope||[]).join(' ')+' '+tk.id).toLowerCase(); if(!hay.includes(q)) return false; }
     return true;
   });
-  const cnt=$('#task-count'); if(cnt) cnt.textContent=`· ${filtered.length}/${tasks.length}`;
+  const tmeta=CUR.cache.tasksMeta||{total:tasks.length,window:tasks.length};
+  const cnt=$('#task-count'); if(cnt) cnt.textContent=`· ${filtered.length}/${tmeta.total}`;
   const box=$('#task-rows'); if(!box) return;
   if(!filtered.length){
     box.innerHTML = tasks.length ? emptyState('search', t('没有匹配的任务'), t('调整搜索关键词或状态筛选条件。'))
       : emptyState('target', t('还没有任务'), t('点击右上角「新建任务」开始第一次自主渗透验证。'));
     hydrateIcons(box); return;
   }
-  box.innerHTML = `<div class="tw"><table class="tb">
+  const truncNote=(tmeta.total>tmeta.window)?`<div class="dim" style="padding:var(--sp-2) var(--sp-3)">${t('仅显示最近 {w} 条 / 全量 {n} 条，筛选作用于当前窗口',{w:num(tmeta.window),n:num(tmeta.total)})}</div>`:'';
+  box.innerHTML = truncNote+`<div class="tw"><table class="tb">
     <thead><tr><th>${t('任务')}</th><th style="width:200px">${t('范围')}</th><th style="width:104px">${t('状态')}</th>
       <th style="width:132px" class="text-r">${t('发现（按严重度）')}</th><th style="width:70px" class="text-r">${t('意图')}</th>
       <th style="width:96px">${t('创建')}</th><th style="width:130px" class="text-r">${t('操作')}</th></tr></thead><tbody>
@@ -1557,9 +1578,19 @@ const TASK_TABS = [
   {id:'graph', label:'攻击链图', icon:'layers'},
   {id:'model', label:'应用模型', icon:'box'},
 ];
+/* clearTaskCache: 任务级缓存一次性清空。切任务不清缓存 = 新任务详情先闪现
+   上一个任务的流量/发现/活动/图 —— 数据泄漏到错误的任务上下文里。 */
+function clearTaskCache(){
+  for(const k of ['task','tf','ta','tt','tmeta','tacts','tactMeta','tmodel','tplan',
+    'tappr','intents','tgraph','tgraphTask','actUnread','actFilter','evDetailResp',
+    'lastRetestIntent']){
+    delete CUR.cache[k];
+  }
+}
 async function viewTaskDetail(id){
   const tid = id || CUR.taskId;
   if(!tid){ nav('tasks'); return; }
+  if(CUR.taskId!==tid) clearTaskCache();
   CUR.taskId = tid;
   let tk;
   try{ tk = await api(`/api/tasks/${tid}`); }
@@ -2702,14 +2733,17 @@ async function viewApprovals(){
     <button class="btn btn-ok" id="appr-all" onclick="decideAllPending('approved')">${ic('check','ic ic-sm')}${t('全部放行')}</button>`);
   let apps; try{ apps=await api('/api/approvals'); }catch(e){ apps=[]; }
   CUR.cache.approvals=apps||[];
+  CUR.cache.apprMeta={total:Number(apps&&apps.total)||0, pending:Number(apps&&apps.pending)||0, window:(apps||[]).length};
   const tasks=CUR.cache.tasks||await api('/api/tasks').catch(()=>[]);
   CUR.cache.tasks=tasks;
   const tmap={}; (tasks||[]).forEach(tk=>tmap[tk.id]=tk.title);
   CUR.cache.taskMap=tmap;
+  // ★ P2-10: pending 用服务端全量计数, 不数窗口行(历史多于窗口时漏报)。
+  const pendN=CUR.cache.apprMeta.pending;
   const pend=(apps||[]).filter(a=>a.status==='pending');
   $('#content').innerHTML=`
-    ${pend.length?`<div class="alert al-warn">${ic('hand')}<div>
-      <b>${t('{n} 项等待你的决策',{n:pend.length})}</b> —— ${t('worker 已挂起。批准后同任务同规则后续动作将自动放行（审批记忆），可在「设置」中关闭该行为。')}</div></div>`
+    ${pendN?`<div class="alert al-warn">${ic('hand')}<div>
+      <b>${t('{n} 项等待你的决策',{n:pendN})}</b> —— ${t('worker 已挂起。批准后同任务同规则后续动作将自动放行（审批记忆），可在「设置」中关闭该行为。')}</div></div>`
     :`<div class="alert al-ok">${ic('check')}<div>${t('审批队列已清空。任务运行中触发高危命令时会实时出现在这里。')}</div></div>`}
     <div class="card">
       <div class="card-h">
@@ -2729,9 +2763,11 @@ function renderApprRows(){
   const tmap=CUR.cache.taskMap||{};
   const rows=apps.filter(a=>!APPR_FILTER.status||a.status===APPR_FILTER.status);
   const box=$('#appr-rows'); if(!box) return;
-  const al=$('#appr-all'); if(al) al.style.display=apps.some(a=>a.status==='pending')?'':'none';
+  const meta=CUR.cache.apprMeta||{};
+  const al=$('#appr-all'); if(al) al.style.display=(meta.pending||apps.some(a=>a.status==='pending'))?'':'none';
   if(!rows.length){ box.innerHTML=emptyState('inbox', t('没有符合条件的审批记录'),''); hydrateIcons(box); return; }
-  box.innerHTML=`<div class="tw"><table class="tb">
+  const truncNote=(meta.total>apps.length)?`<div class="dim" style="padding:var(--sp-2) var(--sp-3)">${t('仅显示最近 {w} 条 / 全量 {n} 条（待处理审批始终优先展示）',{w:num(apps.length),n:num(meta.total)})}</div>`:'';
+  box.innerHTML=truncNote+`<div class="tw"><table class="tb">
     <thead><tr><th>${t('命令')}</th><th style="width:160px">${t('任务')}</th><th style="width:150px">${t('规则')}</th>
       <th style="width:104px">${t('决策')}</th><th style="width:110px">${t('决策人')}</th><th style="width:96px">${t('时间')}</th>
       <th style="width:158px" class="text-r">${t('操作')}</th></tr></thead>
@@ -2782,11 +2818,17 @@ async function viewFindings(){
   setActions(`<button class="btn" onclick="viewFindings()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>`);
   const [fs,tasks]=await Promise.all([api('/api/findings').catch(()=>[]), api('/api/tasks').catch(()=>[])]);
   CUR.cache.allFindings=fs||[]; CUR.cache.tasks=tasks||[];
+  // ★ P2-10: KPI/严重度分布用服务端全量口径(resp.total/resp.severity),
+  // 窗口只有最近 200 条 —— 拿窗口行数冒充「全部发现」是口径 bug。
+  const fmeta={total:Number(fs&&fs.total)||(fs||[]).length,
+    severity:(fs&&fs.severity)||null, window:(fs||[]).length};
+  CUR.cache.findingsMeta=fmeta;
   const sev={critical:0,high:0,medium:0,low:0,info:0};
-  (fs||[]).forEach(f=>{const k=String(f.severity||'info').toLowerCase(); if(k in sev) sev[k]++;});
+  if(fmeta.severity){ for(const k in sev) sev[k]=Number(fmeta.severity[k])||0; }
+  else (fs||[]).forEach(f=>{const k=String(f.severity||'info').toLowerCase(); if(k in sev) sev[k]++;});
   $('#content').innerHTML=`
     <div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
-      <div class="kpi" style="--kc:var(--tx)"><div class="l">${t('全部')}</div><div class="v">${(fs||[]).length}</div></div>
+      <div class="kpi" style="--kc:var(--tx)"><div class="l">${t('全部')}</div><div class="v">${num(fmeta.total)}</div></div>
       ${['critical','high','medium','low','info'].map(k=>`
         <div class="kpi" style="--kc:${SEV_COLOR[k]};cursor:pointer" onclick="FIND_FILTER.sev='${k}';renderFindingRows()">
           <div class="l">${SEV_LABEL[k]}</div><div class="v">${sev[k]}</div></div>`).join('')}
@@ -2823,10 +2865,13 @@ function renderFindingRows(){
     if(q&&!(f.title+' '+(tmap[f.task_id]||'')).toLowerCase().includes(q)) return false;
     return true;
   });
-  const c=$('#find-count'); if(c) c.textContent=`· ${rows.length}/${fs.length}`;
+  const fmeta=CUR.cache.findingsMeta||{total:fs.length,window:fs.length};
+  const c=$('#find-count'); if(c) c.textContent=`· ${rows.length}/${fmeta.total}`;
   const box=$('#find-rows'); if(!box) return;
   if(!rows.length){ box.innerHTML=emptyState('bug', t('没有符合条件的发现'), t('调整筛选条件试试。')); hydrateIcons(box); return; }
-  box.innerHTML=`<div class="tw" style="max-height:min(64vh,720px);overflow-y:auto"><table class="tb">
+  // 窗口截断必须显式披露: 筛选只作用于最近窗口, 窗口外命中不在此页。
+  const truncNote=(fmeta.total>fmeta.window)?`<div class="dim" style="padding:var(--sp-2) var(--sp-3)">${t('仅显示最近 {w} 条 / 全量 {n} 条，筛选作用于当前窗口',{w:num(fmeta.window),n:num(fmeta.total)})}</div>`:'';
+  box.innerHTML=truncNote+`<div class="tw" style="max-height:min(64vh,720px);overflow-y:auto"><table class="tb">
     <thead><tr><th style="width:96px">${t('严重度')}</th><th>${t('标题')}</th><th style="width:200px">${t('任务')}</th>
       <th style="width:88px">${t('状态')}</th><th style="width:96px">${t('时间')}</th><th style="width:52px"></th></tr></thead>
     <tbody>${rows.map(f=>`<tr class="rowlink" onclick="openFindingDrawer('${f.id}')">
@@ -3003,6 +3048,26 @@ function resetTrafficFilters(){
 function trafficFilterActive(){
   return !!(TR_FILTER.q||TR_FILTER.path||TR_FILTER.status||TR_FILTER.min_len!==''||TR_FILTER.max_len!=='');
 }
+/* loadEarlierTraffic: 向旧翻页(prepend), 复用当前筛选, 保持视口不跳动。
+   翻页只移动窗口边界(has_more/oldest_id), matched/total 口径不变。 */
+async function loadEarlierTraffic(){
+  const meta=CUR.cache.allTrafficMeta||{};
+  if(!meta.has_more||!meta.oldest_id) return;
+  const qs=trafficQuery(TR_FILTER, CUR.cache.trafficTask||'', 300, meta.oldest_id);
+  let page;
+  try{ page=await api('/api/traffic'+(qs?'?'+qs:'')); }
+  catch(e){ toast(t('加载失败：{msg}',{msg:e.message||String(e)}),'err'); return; }
+  const older=(page&&page.items)||[];
+  if(!older.length) return;
+  CUR.cache.allTraffic=older.concat(CUR.cache.allTraffic||[]);
+  CUR.cache.allTrafficMeta=Object.assign({}, meta, {has_more:page.has_more, oldest_id:page.oldest_id, window:(CUR.cache.allTraffic||[]).length});
+  const box=$('#tr-rows');
+  const sc=box&&box.querySelector('.tw');
+  const prevH=sc?sc.scrollHeight:0, prevTop=sc?sc.scrollTop:0;
+  renderTrafficRows();
+  const sc2=box&&box.querySelector('.tw');
+  if(sc2) sc2.scrollTop=prevTop+(sc2.scrollHeight-prevH);
+}
 function renderTrafficRows(){
   const tr=CUR.cache.allTraffic||[];
   const tmap={}; (CUR.cache.tasks||[]).forEach(tk=>tmap[tk.id]=tk.title);
@@ -3039,7 +3104,8 @@ function renderTrafficRows(){
         <td class="num">${x.status_code||'—'}</td>
         <td class="num dim">${x.resp_len==null?'—':num(x.resp_len)}</td>
         <td class="num">${x.duration_ms||0}ms</td>
-        <td class="dim">${fmtTime(x.created_at)}</td></tr>`;}).join('')}</tbody></table></div>`;
+        <td class="dim">${fmtTime(x.created_at)}</td></tr>`;}).join('')}</tbody></table></div>
+    ${(CUR.cache.allTrafficMeta||{}).has_more?`<div style="padding:var(--sp-2) var(--sp-3)"><button class="btn btn-sm" onclick="loadEarlierTraffic()">${t('加载更早')}</button></div>`:''}`;
   hydrateIcons(box);
 }
 
