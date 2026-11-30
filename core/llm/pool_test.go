@@ -319,3 +319,102 @@ func TestReasoningEffortIsSentPerProfile(t *testing.T) {
 		t.Errorf("direct provider must send its configured effort, got %q", direct)
 	}
 }
+
+// ★ 2026-11-30 内容级 failover: 池的 Complete 只认传输层成功(HTTP 200 +
+// 合法响应), 但"成功响应里内容不合格"是另一类失败 —— 报告翻译实测: 主模型
+// 把 JSON 值内的中文当取证字面量逐字保留, 换备模型同一批立刻干净译出。
+// 这类失败传输层看不见, 必须由调用方给内容判据, 池据此换下一家。
+//
+// 契约:
+//   - accept 判不合格 → 换链序下一家(不在本 profile 内重试: 同样的提示词
+//     再问一遍通常还是同样的答案, 白烧 token);
+//   - 内容不合格**不熔断**: profile 传输层是健康的, 拉黑它会连累渗透主链路;
+//   - 全部 profile 都不合格 → 返回错误(调用方据此诚实降级);
+//   - ctx 取消/超时: 立刻返回不切换(与 Complete 同一硬边界);
+//   - accept=nil 时行为与 Complete 完全一致(既有调用方零影响)。
+func TestPoolCompleteAcceptFailsOverOnRejectedContent(t *testing.T) {
+	mk := func(text string, hits *int32) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(hits, 1)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":3,"completion_tokens":2},"model":"m"}`, text)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	var lazyHits, cleanHits int32
+	lazy := mk("灰盒渗透", &lazyHits)
+	clean := mk("grey-box pentest", &cleanHits)
+	p := NewPool([]Profile{profileOf("lazy", lazy.URL), profileOf("clean", clean.URL)}, PoolOptions{})
+	accept := func(r *Response) bool { return !strings.Contains(r.Text, "灰") }
+	resp, err := p.CompleteAccept(context.Background(), "sys", []Message{{Role: "user", Content: "hi"}}, 100, accept)
+	if err != nil {
+		t.Fatalf("rejected content must fail over to the next profile: %v", err)
+	}
+	if resp.Text != "grey-box pentest" || resp.ProfileID != "clean" {
+		t.Errorf("response must come from the accepting profile, got %q / %q", resp.Text, resp.ProfileID)
+	}
+	if lazyHits != 1 {
+		t.Errorf("content rejection must NOT retry the same profile, hits=%d", lazyHits)
+	}
+	if cleanHits != 1 {
+		t.Errorf("accepting profile should be tried once, hits=%d", cleanHits)
+	}
+	// ★ 关键: 内容不合格不熔断 —— 否则一次翻译偷懒会把渗透主链路的模型拉黑。
+	st := p.Health()
+	if st["lazy"].Open {
+		t.Error("content rejection must NOT open the breaker (transport was healthy)")
+	}
+	if st["lazy"].Calls != 0 {
+		t.Errorf("rejected response must not count as a successful call, calls=%d", st["lazy"].Calls)
+	}
+	if st["clean"].Calls != 1 {
+		t.Errorf("accepted response must count as success, calls=%d", st["clean"].Calls)
+	}
+}
+
+// 全部 profile 内容都不合格 → 报错, 不静默返回不合格内容。
+func TestPoolCompleteAcceptAllRejectedErrors(t *testing.T) {
+	var hits int32
+	srv := poolServer(t, nil, &hits) // 恒返回 "ok"
+	p := NewPool([]Profile{profileOf("a", srv.URL)}, PoolOptions{})
+	_, err := p.CompleteAccept(context.Background(), "", []Message{{Role: "user", Content: "hi"}}, 100,
+		func(*Response) bool { return false })
+	if err == nil {
+		t.Fatal("all-rejected content must error so the caller can degrade honestly")
+	}
+	if hits != 1 {
+		t.Errorf("single profile must be tried once, hits=%d", hits)
+	}
+	if p.Health()["a"].Open {
+		t.Error("content rejection must not open the breaker")
+	}
+}
+
+// accept=nil 等价 Complete: 既有调用方行为零变化。
+func TestPoolCompleteAcceptNilMatchesComplete(t *testing.T) {
+	var hits int32
+	srv := poolServer(t, nil, &hits)
+	p := NewPool([]Profile{profileOf("a", srv.URL)}, PoolOptions{})
+	resp, err := p.CompleteAccept(context.Background(), "", []Message{{Role: "user", Content: "hi"}}, 100, nil)
+	if err != nil || resp.Text != "ok" {
+		t.Fatalf("nil accept must behave exactly like Complete: %v %v", resp, err)
+	}
+}
+
+// ctx 取消在内容判据环节同样立刻返回, 不切换(不烧下一家的钱)。
+func TestPoolCompleteAcceptHonorsCancellation(t *testing.T) {
+	var aHits, bHits int32
+	a := poolServer(t, nil, &aHits)
+	b := poolServer(t, nil, &bHits)
+	p := NewPool([]Profile{profileOf("a", a.URL), profileOf("b", b.URL)}, PoolOptions{})
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := p.CompleteAccept(ctx, "", []Message{{Role: "user", Content: "hi"}}, 100,
+		func(*Response) bool { cancel(); return false })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation must propagate, got %v", err)
+	}
+	if bHits != 0 {
+		t.Errorf("cancelled run must not fail over, bHits=%d", bHits)
+	}
+}

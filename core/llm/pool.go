@@ -293,6 +293,23 @@ type PoolResponse struct {
 
 // Complete 按链序尝试, 直到成功或全部不可用。
 func (p *Pool) Complete(ctx context.Context, system string, msgs []Message, maxTokens int) (*PoolResponse, error) {
+	return p.CompleteAccept(ctx, system, msgs, maxTokens, nil)
+}
+
+// CompleteAccept 在 Complete 之上加**内容判据**: 传输层成功但 accept 判不合格
+// (译文仍含源语言、JSON 结构不符、决策字段缺失…)时, 换链序下一家再试。
+//
+// 为什么需要: 池原本只认传输层成功, 而"HTTP 200 但内容不合格"是另一类失败 ——
+// 报告翻译线上实测: 主模型把 JSON 字符串值里的中文当取证字面量逐字保留,
+// 同一批换备模型立刻干净译出。这类失败传输层看不见, 判据只能由调用方给
+// (池不该懂业务语义), 因此做成可选回调而不是内建规则。
+//
+// 三条硬边界(与既有失败分类一致):
+//   - 内容不合格**不熔断**: profile 传输层健康, 拉黑它会连累渗透主链路;
+//   - 不在本 profile 内重试内容不合格: 同样提示词再问一遍通常同样答案, 白烧 token;
+//   - ctx 取消/超时立刻返回不切换; accept=nil 时与 Complete 完全等价。
+func (p *Pool) CompleteAccept(ctx context.Context, system string, msgs []Message, maxTokens int,
+	accept func(*Response) bool) (*PoolResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -316,6 +333,16 @@ func (p *Pool) Complete(ctx context.Context, system string, msgs []Message, maxT
 		resp, kind, err := p.tryProfile(ctx, st, system, msgs, maxTokens, opts)
 		switch kind {
 		case failureNone:
+			if accept != nil && !accept(resp) {
+				// 内容不合格: 传输层健康 → 不熔断、不本家重试, 直接换下一家。
+				// 计入 lastErr 便于控制台看见"为什么换了模型"(不含凭据)。
+				p.noteContentRejection(st)
+				errs = append(errs, fmt.Sprintf("%s(content): response rejected by caller", st.profile.Name))
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
 			p.markSuccess(st)
 			return &PoolResponse{Response: resp, ProfileID: st.profile.ID, Model: resp.Model}, nil
 		case failureCanceled:
@@ -333,6 +360,15 @@ func (p *Pool) Complete(ctx context.Context, system string, msgs []Message, maxT
 		}
 	}
 	return nil, fmt.Errorf("all llm profiles failed: %s", strings.Join(errs, "; "))
+}
+
+// noteContentRejection 记录内容级拒绝(可观测), 但**不动熔断与成功计数** ——
+// 传输层是健康的, 这次调用也不该算成功。
+func (p *Pool) noteContentRejection(st *profileState) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st.lastErr = "response rejected by caller (content check)"
+	st.reason = "content"
 }
 
 // tryProfile 在单个 profile 内做瞬态退避重试; 硬失败/请求错误立即返回。

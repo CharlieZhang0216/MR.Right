@@ -314,11 +314,19 @@ func splitTranslateBatches(texts []string) [][]string {
 	return batches
 }
 
+// ★ 2026-11-30 线上实证校准: 旧提示词只说"JSON keys 逐字保留", 主模型把
+// JSON **字符串值**里的中文(如 {"message":"模拟验证码已生成"})与人名也当成
+// 取证字面量原样留下 —— 3 条证据/详情反复未译, 换模型才干净。契约必须把
+// "结构/标识符逐字" 与 "值内自然语言必译" 分开写清, 并明确人名音译。
+// 这是通用语言规则, 不含任何靶机词表。
 const translateSystemPrompt = `You are a professional penetration-test report translator. Translate Chinese text into concise, idiomatic English used in security reports (industry terms: IDOR, race condition, account takeover, privilege escalation, etc.).
 STRICT RULES:
 1. Input is a JSON array of strings. Output ONLY a JSON array of strings with EXACTLY the same length and order. No prose, no markdown fences.
-2. Preserve verbatim: URLs, paths, IP:port, HTTP methods, parameter names, JSON keys, code snippets, credentials, numbers. Translate only the Chinese narrative around them.
-3. Keep each translation roughly the same length as the source; do not add commentary.
+2. Preserve verbatim ONLY these: URLs, paths, IP:port, HTTP methods, parameter names, JSON keys, identifiers, code, credentials/tokens, numbers.
+3. Natural-language text MUST be translated even when it sits inside JSON string values or an HTTP response body. Example: {"message":"模拟验证码已生成"} becomes {"message":"mock verification code generated"} — the key stays, the value is translated. Never treat Chinese prose inside a payload as a literal to keep.
+4. Transliterate person names, organisation names and place names into Latin script (pinyin or the established English name); never leave them in Chinese characters.
+5. NO Chinese characters may remain anywhere in your output. If a fragment looks untranslatable, render its meaning in English rather than copying it.
+6. Keep each translation roughly the same length as the source; do not add commentary.
 OUTPUT BUDGET: your entire reply must be the JSON array only. A truncated array kills the batch — brevity is mandatory.`
 
 // translateBatch: 单批翻译。坏 JSON/截断 → 对半拆分重试(深度受限);
@@ -329,20 +337,27 @@ func (s *Server) translateBatch(ctx context.Context, prov *llm.Pool, taskID stri
 		return out
 	}
 	payload, _ := json.Marshal(batch)
-	resp, err := prov.Complete(ctx, translateSystemPrompt,
-		[]llm.Message{{Role: "user", Content: string(payload)}}, translateMaxTokens)
-	if err != nil {
-		return out
+	// ★ 内容判据交给池: 结构合法但**任一条仍含汉字** → 整批换下一家模型。
+	// 线上实证: 主模型把 JSON 值内中文/人名当字面量保留, 备模型同批干净译出;
+	// 传输层看不出这种失败, 只有内容判据能触发 failover(不熔断、不本家重试)。
+	accept := func(resp *llm.Response) bool {
+		arr, ok := parseTranslateArray(resp.Text, len(batch))
+		if !ok {
+			return false
+		}
+		for _, tr := range arr {
+			if strings.TrimSpace(tr) == "" || hasHan(tr) {
+				return false
+			}
+		}
+		return true
 	}
-	s.recordLLMUsage(ctx, taskID, reportTranslatorRole, resp.Model, resp.Usage)
-	var arr []string
-	raw := strings.TrimSpace(resp.Text)
-	// 容忍模型包 markdown 围栏(契约禁止, 但兜底不丢数据)。
-	raw = strings.TrimPrefix(raw, "```json")
-	raw = strings.TrimPrefix(raw, "```")
-	raw = strings.TrimSuffix(raw, "```")
-	if json.Unmarshal([]byte(raw), &arr) != nil || len(arr) != len(batch) {
-		if depth < translateMaxDepth && len(batch) > 1 {
+	resp, err := prov.CompleteAccept(ctx, translateSystemPrompt,
+		[]llm.Message{{Role: "user", Content: string(payload)}}, translateMaxTokens, accept)
+	if err != nil {
+		// 全链都不合格/不可用: 对半拆分再试一次(截断形态下小批更容易成功),
+		// 深度受限; 仍不行则该批降级为保留原文 + 未译计数。
+		if depth < translateMaxDepth && len(batch) > 1 && ctx.Err() == nil {
 			mid := len(batch) / 2
 			for k, v := range s.translateBatch(ctx, prov, taskID, batch[:mid], depth+1) {
 				out[k] = v
@@ -353,14 +368,33 @@ func (s *Server) translateBatch(ctx context.Context, prov *llm.Pool, taskID stri
 		}
 		return out
 	}
+	s.recordLLMUsage(ctx, taskID, reportTranslatorRole, resp.Model, resp.Usage)
+	arr, ok := parseTranslateArray(resp.Text, len(batch))
+	if !ok {
+		return out
+	}
 	for i, tr := range arr {
 		tr = strings.TrimSpace(tr)
-		// 译文仍含汉字 = 未译成功(模型偷懒/截断后凑数), 不入缓存。
+		// 判据已保证无汉字; 这里再挡一次, 绝不把不合格译文入缓存。
 		if tr != "" && !hasHan(tr) {
 			out[batch[i]] = tr
 		}
 	}
 	return out
+}
+
+// parseTranslateArray: 解析翻译输出(容忍 markdown 围栏), 长度必须与输入一致。
+// 长度不符 = 截断/偷懒凑数, 整批不可信。
+func parseTranslateArray(raw string, want int) ([]string, bool) {
+	raw = strings.TrimSpace(raw)
+	raw = strings.TrimPrefix(raw, "```json")
+	raw = strings.TrimPrefix(raw, "```")
+	raw = strings.TrimSuffix(raw, "```")
+	var arr []string
+	if json.Unmarshal([]byte(raw), &arr) != nil || len(arr) != want {
+		return nil, false
+	}
+	return arr, true
 }
 
 // applyReportTranslations: 把译文写回数据层(含三分区值拷贝)。

@@ -52,6 +52,18 @@ func fakeTranslateLLM(t *testing.T, calls *atomic.Int64, mode string) *httptest.
 			out, _ := json.Marshal(input)
 			fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":10,"completion_tokens":10},"model":"fake"}`, string(out))
 			return
+		case "jsonvalues":
+			// ★ 线上实证形态(2026-11-30): 主模型把 JSON **字符串值**里的中文
+			// 与人名当成"取证字面量"逐字保留, 叙述部分却译了 —— 整条仍含汉字,
+			// 判不合格。备模型同批干净译出。这里用通用规则复现该形态:
+			// 双引号内的汉字保留, 引号外的汉字译掉(不针对任何具体靶机词表)。
+			out := make([]string, len(input))
+			for i, src := range input {
+				out[i] = fakeTranslateKeepQuotedHan(src)
+			}
+			b, _ := json.Marshal(out)
+			fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":10,"completion_tokens":10},"model":"fake"}`, string(b))
+			return
 		}
 		out := make([]string, len(input))
 		for i, s := range input {
@@ -69,6 +81,35 @@ func fakeTranslateOne(s string) string {
 	inHan := false
 	for _, r := range s {
 		if r >= 0x4E00 && r <= 0x9FFF {
+			if !inHan {
+				b.WriteString("zh-text")
+				inHan = true
+			}
+			continue
+		}
+		inHan = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// fakeTranslateKeepQuotedHan: 复现"JSON 值内中文被当字面量保留"的模型行为
+// (测试替身, 通用规则: 引号内汉字保留, 引号外汉字译掉)。产品实现不依赖它。
+func fakeTranslateKeepQuotedHan(s string) string {
+	var b strings.Builder
+	inQuote, inHan := false, false
+	for _, r := range s {
+		if r == '"' {
+			inQuote = !inQuote
+			inHan = false
+			b.WriteRune(r)
+			continue
+		}
+		if r >= 0x4E00 && r <= 0x9FFF {
+			if inQuote {
+				b.WriteRune(r)
+				continue
+			}
 			if !inHan {
 				b.WriteString("zh-text")
 				inHan = true
@@ -101,6 +142,16 @@ func seedChineseReportTask(t *testing.T, s *Server, ctx context.Context) string 
 		id, "资金赎回竞态条件导致双重入账",
 		"两个并发赎回请求双双返回 200，余额翻倍。",
 		"POST /api/holdings/1/redeem -> 200 {\"ok\":true}\n响应：{\"msg\":\"赎回成功\"}")
+	// ★ 第二条发现: JSON 字符串值内中文 + 人名(线上顽固未译的通用形态)。
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO findings(task_id, title, severity, detail, evidence, status, verified)
+		VALUES($1,$2,'high',$3,$4,'open',true)`,
+		id, "越权上下文切换",
+		"product 角色账号（演示用户，13800000002）经 admin-login 登录获得会话后，使用 X-Admin-Context 切换到其他租户。",
+		"POST /api/auth/send-code -> 200 {\"code\":\"403244\",\"message\":\"模拟验证码已生成\"}")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,6 +350,127 @@ func TestReportTranslationTruncatedBatchSplitsPostgresOptional(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "not translated") {
 		t.Error("unrecoverable truncation must surface the untranslated banner")
+	}
+}
+
+// TestReportTranslationResidualFailsOverPostgresOptional: ★ 内容级 failover。
+// 主模型把 JSON 字符串值里的中文当取证字面量保留(线上实证形态), 整条译文仍含
+// 汉字 → 必须换链序下一家重试, 而不是直接判未译。备模型干净译出后:
+// 零未译、干净译文入缓存、主模型的不合格输出不得入缓存。
+func TestReportTranslationResidualFailsOverPostgresOptional(t *testing.T) {
+	s, ctx := llmPoolFixture(t)
+	var primaryCalls, backupCalls atomic.Int64
+	primary := fakeTranslateLLM(t, &primaryCalls, "jsonvalues")
+	defer primary.Close()
+	backup := fakeTranslateLLM(t, &backupCalls, "ok")
+	defer backup.Close()
+	// 链序: 主(priority 10) 先试, 备(priority 20) 兜底。
+	addProfile(t, s, fmt.Sprintf(`{"name":"primary","base_url":%q,"api_key":"k","model":"m-pro","priority":10}`, primary.URL))
+	addProfile(t, s, fmt.Sprintf(`{"name":"backup","base_url":%q,"api_key":"k","model":"m-flash","priority":20}`, backup.URL))
+	id := seedChineseReportTask(t, s, ctx)
+
+	var rd map[string]any
+	if err := json.Unmarshal(exportEN(t, s, id, "json", false).Body.Bytes(), &rd); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := rd["untranslated"].(float64); n != 0 {
+		t.Errorf("residual Chinese must fail over to the next profile, untranslated=%v", rd["untranslated"])
+	}
+	if backupCalls.Load() == 0 {
+		t.Error("backup profile must be tried when the primary leaves Chinese in JSON values")
+	}
+	h := exportEN(t, s, id, "html", false).Body.String()
+	if strings.Contains(h, "not translated") {
+		t.Error("fully recovered report must not carry the untranslated banner")
+	}
+	if loc := cjkReportRe.FindStringIndex(stripOriginalEvidenceNotes(h)); loc != nil {
+		t.Errorf("EN html still has CJK near ...%s...", h[max(0, loc[0]-50):loc[1]+30])
+	}
+	// 缓存里只能是干净译文(主模型的不合格输出不得落库)。
+	var dirty int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM report_translations WHERE translated ~ '[\u4e00-\u9fff]'`).Scan(&dirty); err != nil {
+		t.Fatal(err)
+	}
+	if dirty != 0 {
+		t.Errorf("rejected translations must not be cached, dirty rows=%d", dirty)
+	}
+	var total int
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM report_translations`).Scan(&total)
+	if total == 0 {
+		t.Error("clean translations must be cached")
+	}
+	// ★ 内容不合格不得熔断主模型 —— 它传输层健康, 渗透主链路还要用它。
+	prov, err := s.llmProvider(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ph := range prov.OrderedHealth() {
+		if ph.Open {
+			t.Errorf("content rejection must not open the breaker: %s open (reason=%s)", ph.Name, ph.Reason)
+		}
+	}
+}
+
+// TestReportTranslationResidualAllProfilesDegradePostgresOptional: 全部模型
+// 都留汉字 → 诚实降级(保留原文 + 未译标注), 不得把不合格译文当成功入缓存。
+func TestReportTranslationResidualAllProfilesDegradePostgresOptional(t *testing.T) {
+	s, ctx := llmPoolFixture(t)
+	var aCalls, bCalls atomic.Int64
+	a := fakeTranslateLLM(t, &aCalls, "jsonvalues")
+	defer a.Close()
+	b := fakeTranslateLLM(t, &bCalls, "lazy")
+	defer b.Close()
+	addProfile(t, s, fmt.Sprintf(`{"name":"primary","base_url":%q,"api_key":"k","model":"m-pro","priority":10}`, a.URL))
+	addProfile(t, s, fmt.Sprintf(`{"name":"backup","base_url":%q,"api_key":"k","model":"m-flash","priority":20}`, b.URL))
+	id := seedChineseReportTask(t, s, ctx)
+	h := exportEN(t, s, id, "html", false).Body.String()
+	if !strings.Contains(h, "not translated") {
+		t.Error("unrecoverable residual must surface the untranslated banner")
+	}
+	if !strings.Contains(h, "模拟验证码已生成") {
+		t.Error("original text must be preserved verbatim when no profile can translate it")
+	}
+	var n int
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM report_translations WHERE translated ~ '[\u4e00-\u9fff]'`).Scan(&n)
+	if n != 0 {
+		t.Errorf("no Chinese-bearing translation may be cached, rows=%d", n)
+	}
+}
+
+// TestReportTranslationCacheHitSkipsLLMPostgresOptional: 缓存命中路径零 LLM
+// 调用 —— 内容判据只作用于新翻译, 不得让已缓存文本重新烧 token。
+func TestReportTranslationCacheHitSkipsLLMPostgresOptional(t *testing.T) {
+	s, ctx := llmPoolFixture(t)
+	var calls atomic.Int64
+	srv := fakeTranslateLLM(t, &calls, "ok")
+	defer srv.Close()
+	addProfile(t, s, fmt.Sprintf(`{"name":"tr","base_url":%q,"api_key":"k","model":"fake"}`, srv.URL))
+	id := seedChineseReportTask(t, s, ctx)
+	exportEN(t, s, id, "json", false)
+	first := calls.Load()
+	if first == 0 {
+		t.Fatal("first export must translate")
+	}
+	var rd map[string]any
+	_ = json.Unmarshal(exportEN(t, s, id, "json", false).Body.Bytes(), &rd)
+	if n, _ := rd["untranslated"].(float64); n != 0 {
+		t.Errorf("cached export must stay fully translated, untranslated=%v", rd["untranslated"])
+	}
+	if calls.Load() != first {
+		t.Errorf("cache hit must not call the LLM: %d -> %d", first, calls.Load())
+	}
+}
+
+// TestTranslateSystemPromptCoversJSONValues: 提示词契约必须区分"JSON key/标识符
+// 逐字保留"与"JSON 字符串值里的自然语言必须翻译" —— 线上 3 条顽固未译正是
+// 模型把值内中文与人名当字面量保留造成的。人名/机构名要音译, 不得原样留汉字。
+func TestTranslateSystemPromptCoversJSONValues(t *testing.T) {
+	p := strings.ToLower(translateSystemPrompt)
+	for _, want := range []string{"json keys", "string values", "transliterate", "no chinese"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("translate system prompt must state the %q contract", want)
+		}
 	}
 }
 
