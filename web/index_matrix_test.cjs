@@ -1543,3 +1543,27 @@ test('MTX-20: single-model settings expose effort and saveLLM persists it via se
   assert.ok(/api\('\/api\/settings'/.test(save), 'effort must go through the settings whitelist channel');
   assert.ok(/#s-effort/.test(save), 'saveLLM must read the effort select');
 });
+
+// ============================================================
+// MTX-21: 新建任务默认预算按 pro 校准 (5/2/14)
+// 后端 createTask 缺省已对齐 5/2/14; 前端表单默认与 submitTask 的
+// `||fallback` 兜底若还是旧值, 空输入/异常输入会把预算悄悄降回 3/2/8。
+// ============================================================
+
+test('MTX-21: new-task modal budget defaults match pro calibration', () => {
+  const c = ctxWith({}, ['openNewTaskModal']);
+  c.PRESET_SCOPES = [];
+  let body = '';
+  c.openModal = (o) => { body = o.body; };
+  vm.runInContext('openNewTaskModal', c)();
+  assert.ok(/id="nt-rounds"[^>]*value="5"/.test(body), 'rounds default must be 5');
+  assert.ok(/id="nt-workers"[^>]*value="2"/.test(body), 'workers default must be 2');
+  assert.ok(/id="nt-turns"[^>]*value="14"/.test(body), 'turns default must be 14');
+});
+
+test('MTX-21: submitTask fallback budget matches the modal defaults', () => {
+  const src = declaration('submitTask');
+  assert.ok(/#nt-rounds'\)\.value\|\|5\b/.test(src), 'rounds fallback must be 5, not the old 3-era value');
+  assert.ok(/#nt-workers'\)\.value\|\|2\b/.test(src), 'workers fallback must be 2');
+  assert.ok(/#nt-turns'\)\.value\|\|14\b/.test(src), 'turns fallback must be 14');
+});

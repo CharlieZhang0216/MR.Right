@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   goal       text NOT NULL DEFAULT '',
   scope      jsonb NOT NULL DEFAULT '[]',   -- ["mr-range", "10.0.0.5"]
   status     text NOT NULL DEFAULT 'created', -- created|running|done|failed|stopped
-  budget     jsonb NOT NULL DEFAULT '{}',   -- {"max_rounds":3,"workers":2,"max_turns":8}
+  budget     jsonb NOT NULL DEFAULT '{}',   -- {"max_rounds":5,"workers":2,"max_turns":14}
   result     text NOT NULL DEFAULT '',
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()

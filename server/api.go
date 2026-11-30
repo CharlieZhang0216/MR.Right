@@ -101,14 +101,17 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "preauth_writes requires the written-authorization acknowledgement")
 		return
 	}
+	// ★ 缺省预算按长思考主模型(deepseek-v4-pro)校准为 5/2/14, 与控制台
+	// 新建任务表单同口径。旧默认 3/2/8 在 pro 下深链验证轮次不足
+	// (多步业务逻辑漏检多为预算深度问题, ADR-010)。只改缺省, 显式值原样尊重。
 	if req.Budget.MaxRounds == 0 {
-		req.Budget.MaxRounds = 3
+		req.Budget.MaxRounds = 5
 	}
 	if req.Budget.Workers == 0 {
 		req.Budget.Workers = 2
 	}
 	if req.Budget.MaxTurns == 0 {
-		req.Budget.MaxTurns = 8
+		req.Budget.MaxTurns = 14
 	}
 	scopeB, _ := json.Marshal(req.Scope)
 	budgetB, _ := json.Marshal(req.Budget)
