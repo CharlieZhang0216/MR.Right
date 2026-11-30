@@ -228,11 +228,28 @@ func runPlannerRounds(ctx context.Context, startRound, baseRounds, extend, ceili
 		if round > baseRounds && len(ops.gaps()) == 0 {
 			return "done", fmt.Sprintf("coverage frontier closed after %d rounds", round-1)
 		}
-		decision, err := ops.decide(round, limit, notice)
-		if ctx.Err() != nil {
-			return "", ""
+		// ★ P2-13 长思考模型空决策容错(2026-11-30 冒烟实测): v4-pro 偶发
+		// 把输出额度全花在 reasoning 上, content 为空 → "returned no JSON"。
+		// 这是瞬态异常不是任务失败 —— worker 已验证的 critical 发现不该
+		// 被第二轮的一次空响应打成 failed。空响应在**同一轮内**有界重试一次
+		// (不烧轮次预算), 连续两次仍空则按预算耗尽口径收尾(已有发现保留)。
+		// 非空错误(401/网络硬失败)仍然立即 failed, 不吞错。
+		var decision *plannerDecision
+		var err error
+		for attempt := 0; ; attempt++ {
+			decision, err = ops.decide(round, limit, notice)
+			if ctx.Err() != nil {
+				return "", ""
+			}
+			if err == nil || !isEmptyDecisionError(err) || attempt >= 1 {
+				break
+			}
+			notice = "\nSYSTEM: your previous response was empty (all output budget spent on thinking, no JSON emitted). Respond NOW with the JSON decision object only — keep reasoning minimal."
 		}
 		if err != nil {
+			if isEmptyDecisionError(err) {
+				return "stopped", partialCoverageResult("planner produced empty decisions twice", ops.gaps())
+			}
 			return "failed", "planner llm error: " + err.Error()
 		}
 		if decision == nil {
@@ -382,6 +399,18 @@ Respond with ONLY a JSON object:
 or when finished:
 {"done": true, "reasoning": "<short>", "intents": [], "summary": "<what was achieved, key findings>"}`
 
+// isEmptyDecisionError: 识别「模型响应了但 content 为空/无 JSON」的瞬态异常。
+// 只匹配空输出两种形态(no JSON 且正文为空 / JSON invalid 且 raw 为空),
+// 有正文但格式坏的错误不在此列 —— 那是提示词/模型能力问题, 重试同样结果。
+func isEmptyDecisionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasSuffix(msg, "planner returned no JSON: ") ||
+		strings.Contains(msg, "planner returned no JSON: \"\"")
+}
+
 func (s *Server) askPlanner(ctx context.Context, prov *llm.Pool, title, goal string, scope []string, situation string, round, maxRounds int) (*plannerDecision, error) {
 	user := fmt.Sprintf(`Task: %s
 Goal: %s
@@ -390,10 +419,11 @@ Round: %d/%d
 
 %s`, title, goal, strings.Join(scope, ", "), round, maxRounds, situation)
 
-	// 3000: qwen4-max 等长思考模型的 reasoning 会占用输出预算, 1500 曾把
-	// JSON 拦腰截断导致任务 failed(2026-11-17 灰盒实测)。决策 JSON 本身很小,
-	// 上限放宽只是给思考留余量, 不改变输出契约。
-	resp, err := prov.Complete(ctx, plannerSystem, []llm.Message{{Role: "user", Content: user}}, 3000)
+	// 6000: qwen4-max 等长思考模型的 reasoning 会占用输出预算, 1500 曾把
+	// JSON 拦腰截断导致任务 failed(2026-11-17 灰盒实测)。deepseek-v4-pro
+	// 默认 effort=high 时 situation 越长思考越多(2026-11-30 实测), 3000 不够。
+	// 决策 JSON 本身很小, 上限放宽只是给思考留余量, 不改变输出契约。
+	resp, err := prov.Complete(ctx, plannerSystem, []llm.Message{{Role: "user", Content: user}}, 6000)
 	if err != nil {
 		return nil, err
 	}

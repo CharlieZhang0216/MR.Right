@@ -628,7 +628,9 @@ Authorized scope (ONLY these may be targeted): %s
 Modeling round: %d
 
 %s`, title, goal, strings.Join(scope, ", "), round, situation)
-	resp, err := prov.Complete(ctx, modelerSystem, []llm.Message{{Role: "user", Content: user}}, 4000)
+	// 8000: 建模 JSON(模块/角色/流程/缺口)是最大的决策输出, 长思考模型的
+	// reasoning 又占输出额度 —— 4000 在 v4-pro 默认档下有截断风险(2026-11-30)。
+	resp, err := prov.Complete(ctx, modelerSystem, []llm.Message{{Role: "user", Content: user}}, 8000)
 	if err != nil {
 		return nil, err
 	}

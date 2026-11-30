@@ -214,10 +214,11 @@ func setTokenCookie(w http.ResponseWriter, tok string) {
 
 func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	masked := map[string]any{
-		"base_url": s.setting(r.Context(), "llm.base_url", "https://api.deepseek.com/v1"),
-		"model":    s.setting(r.Context(), "llm.model", "deepseek-chat"),
-		"api_key":  mask(s.setting(r.Context(), "llm.api_key", "")),
-		"enabled":  s.setting(r.Context(), "llm.api_key", "") != "",
+		"base_url":         s.setting(r.Context(), "llm.base_url", "https://api.deepseek.com/v1"),
+		"model":            s.setting(r.Context(), "llm.model", "deepseek-chat"),
+		"api_key":          mask(s.setting(r.Context(), "llm.api_key", "")),
+		"enabled":          s.setting(r.Context(), "llm.api_key", "") != "",
+		"reasoning_effort": s.setting(r.Context(), "llm.reasoning_effort", ""),
 	}
 	writeJSON(w, 200, masked)
 }

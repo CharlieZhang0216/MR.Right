@@ -277,3 +277,162 @@ func TestLLMProfileMigrationIsIdempotent(t *testing.T) {
 		t.Fatalf("migration must not drop profiles, got %d", n)
 	}
 }
+
+// ★ 2026-11-30 推理档位接线契约(长思考模型预算修复):
+//  1. profile 的 reasoning_effort 必须落库、进池、随 API 返回;
+//  2. 非法档位必须 400(静默透传会让 provider 400 且用户无从知道写错);
+//  3. PATCH 不带该字段不得清掉已存档位(与掩码密钥同一条「不误伤」原则);
+//  4. 档位变化必须触发池重建(指纹含档位), 否则旧档继续生效;
+//  5. 单模型回落路径读 llm.reasoning_effort 设置。
+func TestLLMProfileReasoningEffortRoundTrip(t *testing.T) {
+	s, ctx := llmPoolFixture(t)
+	code, out := addProfile(t, s, `{"name":"pro","base_url":"http://a.test/v1","api_key":"k","model":"deepseek-v4-pro","reasoning_effort":"low"}`)
+	if code != 200 {
+		t.Fatalf("create with effort=low: %d", code)
+	}
+	id, _ := out["id"].(string)
+	var effort string
+	if err := s.pool.QueryRow(ctx, `SELECT reasoning_effort FROM llm_profiles WHERE id=$1`, id).Scan(&effort); err != nil || effort != "low" {
+		t.Fatalf("effort must persist, got %q err=%v", effort, err)
+	}
+	// 进池: 池内 profile 携带档位。
+	ps := s.loadLLMProfiles(ctx)
+	if len(ps) != 1 || ps[0].ReasoningEffort != "low" {
+		t.Fatalf("loaded profile must carry effort, got %#v", ps)
+	}
+	// API 返回档位。
+	req := httptest.NewRequest("GET", "/api/llm/profiles", nil)
+	rec := httptest.NewRecorder()
+	s.listLLMProfiles(rec, req)
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if len(list.Items) != 1 || list.Items[0]["reasoning_effort"] != "low" {
+		t.Fatalf("list must expose effort, got %#v", list.Items)
+	}
+	// PATCH 只改名字: 档位不得被清掉。
+	preq := httptest.NewRequest("PATCH", "/api/llm/profiles/"+id, strings.NewReader(`{"name":"renamed"}`))
+	preq.SetPathValue("id", id)
+	prec := httptest.NewRecorder()
+	s.updateLLMProfile(prec, preq)
+	if prec.Code != 200 {
+		t.Fatalf("rename: %d", prec.Code)
+	}
+	_ = s.pool.QueryRow(ctx, `SELECT reasoning_effort FROM llm_profiles WHERE id=$1`, id).Scan(&effort)
+	if effort != "low" {
+		t.Errorf("PATCH without effort must keep the stored value, got %q", effort)
+	}
+	// 显式空串 = 清除(用 provider 默认)。
+	preq2 := httptest.NewRequest("PATCH", "/api/llm/profiles/"+id, strings.NewReader(`{"reasoning_effort":""}`))
+	preq2.SetPathValue("id", id)
+	prec2 := httptest.NewRecorder()
+	s.updateLLMProfile(prec2, preq2)
+	_ = s.pool.QueryRow(ctx, `SELECT reasoning_effort FROM llm_profiles WHERE id=$1`, id).Scan(&effort)
+	if prec2.Code != 200 || effort != "" {
+		t.Errorf("explicit empty effort must clear, code=%d got %q", prec2.Code, effort)
+	}
+}
+
+func TestLLMProfileReasoningEffortValidation(t *testing.T) {
+	s, _ := llmPoolFixture(t)
+	if code, _ := addProfile(t, s, `{"name":"x","base_url":"http://a.test/v1","api_key":"k","model":"m","reasoning_effort":"turbo"}`); code != 400 {
+		t.Errorf("invalid effort on create must be 400, got %d", code)
+	}
+	_, out := addProfile(t, s, `{"name":"x","base_url":"http://a.test/v1","api_key":"k","model":"m"}`)
+	id, _ := out["id"].(string)
+	req := httptest.NewRequest("PATCH", "/api/llm/profiles/"+id, strings.NewReader(`{"reasoning_effort":"ultra"}`))
+	req.SetPathValue("id", id)
+	rec := httptest.NewRecorder()
+	s.updateLLMProfile(rec, req)
+	if rec.Code != 400 {
+		t.Errorf("invalid effort on update must be 400, got %d", rec.Code)
+	}
+}
+
+func TestLLMPoolFingerprintIncludesReasoningEffort(t *testing.T) {
+	a := llm.Profile{ID: "p", Name: "p", BaseURL: "http://a/v1", APIKey: "k", Model: "m"}
+	b := a
+	b.ReasoningEffort = "low"
+	if profilesFingerprint([]llm.Profile{a}) == profilesFingerprint([]llm.Profile{b}) {
+		t.Error("effort change must invalidate the pool cache, otherwise the old effort keeps serving")
+	}
+}
+
+func TestLLMFallbackCarriesReasoningEffortSetting(t *testing.T) {
+	s, ctx := llmPoolFixture(t)
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO settings(key,value) VALUES('llm.api_key','k'),('llm.base_url','http://legacy.test/v1'),('llm.model','legacy-m'),('llm.reasoning_effort','low')
+		ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`); err != nil {
+		t.Fatal(err)
+	}
+	invalidateLLMPool()
+	ps := s.loadLLMProfiles(ctx)
+	if len(ps) != 0 {
+		t.Fatal("fixture must have no profiles for the fallback path")
+	}
+	p, err := s.llmPool(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 池行为验证: 假 provider 断言收到 reasoning_effort=low。
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got = body.ReasoningEffort
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1},"model":"m"}`)
+	}))
+	defer srv.Close()
+	if _, err := s.pool.Exec(ctx, `UPDATE settings SET value=$1 WHERE key='llm.base_url'`, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	invalidateLLMPool()
+	p, err = s.llmPool(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Complete(ctx, "", []llm.Message{{Role: "user", Content: "hi"}}, 50); err != nil {
+		t.Fatal(err)
+	}
+	if got != "low" {
+		t.Errorf("fallback path must send the configured effort, got %q", got)
+	}
+}
+
+// internalLLM 默认输出预算: 长思考模型 reasoning 占额度, 1200 会把 content
+// 吃空(2026-11-30 v4-pro 实测)。默认值必须 ≥4000, 且显式传值优先。
+func TestInternalLLMDefaultBudgetFitsReasoningModels(t *testing.T) {
+	s, _ := llmPoolFixture(t)
+	var gotMax int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotMax = body.MaxTokens
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1},"model":"m"}`)
+	}))
+	defer srv.Close()
+	addProfile(t, s, fmt.Sprintf(`{"name":"m","base_url":%q,"api_key":"k","model":"m"}`, srv.URL))
+	req := httptest.NewRequest("POST", "/api/internal/llm", strings.NewReader(`{"task_id":"t1","role":"worker","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	s.internalLLM(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("internal llm: %d %s", rec.Code, rec.Body.String())
+	}
+	if gotMax < 4000 {
+		t.Errorf("default max_tokens must fit reasoning models (>=4000), got %d", gotMax)
+	}
+	// 显式传值优先。
+	req2 := httptest.NewRequest("POST", "/api/internal/llm", strings.NewReader(`{"task_id":"t1","role":"worker","messages":[{"role":"user","content":"hi"}],"max_tokens":9000}`))
+	rec2 := httptest.NewRecorder()
+	s.internalLLM(rec2, req2)
+	if gotMax != 9000 {
+		t.Errorf("explicit max_tokens must win, got %d", gotMax)
+	}
+}

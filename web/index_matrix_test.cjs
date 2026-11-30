@@ -1498,3 +1498,48 @@ test('MTX-19: admin-style search renders rows when matched > window', () => {
     assert.ok(!captured.includes('没有匹配'), 'must not fall into the empty state');
   });
 });
+
+// ============================================================
+// MTX-20: 推理档位(reasoning_effort)配置面契约
+// 长思考模型默认档会把输出额度吃空(2026-11-30 v4-pro 实测)。后端加了
+// 每 profile 档位 + 单模型回落档位, 前端若没有入口/不回传, 能力等于没做。
+// ============================================================
+
+test('MTX-20: profile modal exposes effort select and echoes the stored value', () => {
+  const c = ctxWith({ llmProfiles: { items: [{ id: 'p1', name: 'pro', base_url: 'http://a/v1', model: 'deepseek-v4-pro', priority: 10, enabled: true, reasoning_effort: 'low' }] } },
+    ['openProfileModal']);
+  let modalBody = '';
+  c.openModal = (o) => { modalBody = o.body; };
+  vm.runInContext('openProfileModal', c)('p1');
+  assert.ok(modalBody.includes('id="pf-effort"'), 'effort select must exist in the profile modal');
+  assert.ok(/value="low"[^>]*selected/.test(modalBody), 'stored effort=low must be selected');
+  assert.ok(modalBody.includes('推理档位'), 'effort field must be labelled');
+  // 新建(无 id)默认选「默认」档, 不得预选 low 替用户做决定。
+  let createBody = '';
+  c.openModal = (o) => { createBody = o.body; };
+  vm.runInContext('openProfileModal', c)('');
+  assert.ok(/value=""[^>]*selected/.test(createBody), 'new profile must default to the provider-default level');
+});
+
+test('MTX-20: saveProfile sends reasoning_effort to the API', () => {
+  const c = ctxWith({}, ['saveProfile']);
+  const fields = { '#pf-name': 'pro', '#pf-url': 'http://a/v1', '#pf-model': 'deepseek-v4-pro', '#pf-key': '', '#pf-prio': '10', '#pf-enabled': '1', '#pf-effort': 'low' };
+  c.$ = (sel) => (sel in fields ? { value: fields[sel] } : null);
+  let sent = null;
+  c.api = async (path, opts) => { sent = { path, body: JSON.parse(opts.body) }; return { ok: true }; };
+  c.closeModal = () => {}; c.toast = () => {}; c.hydrateIcons = () => {};
+  c.CUR.cache.llmProfiles = { items: [], health: [] };
+  return vm.runInContext('saveProfile', c)('p1').then(() => {
+    assert.ok(sent && sent.path.includes('/api/llm/profiles/p1'), 'must PATCH the profile');
+    assert.equal(sent.body.reasoning_effort, 'low', 'effort must be sent, otherwise the select is decoration');
+  });
+});
+
+test('MTX-20: single-model settings expose effort and saveLLM persists it via settings channel', () => {
+  // 设置页源码契约: s-effort 选择器存在, saveLLM 把档位走 /api/settings 白名单通道。
+  assert.ok(/id="s-effort"/.test(inlineScript), 'single-model effort select must exist in settings view');
+  const save = declaration('saveLLM');
+  assert.ok(/llm\.reasoning_effort/.test(save), 'saveLLM must persist the effort setting');
+  assert.ok(/api\('\/api\/settings'/.test(save), 'effort must go through the settings whitelist channel');
+  assert.ok(/#s-effort/.test(save), 'saveLLM must read the effort select');
+});

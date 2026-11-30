@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -470,5 +471,66 @@ func TestPlannerExtensionClosedFrontierP0(t *testing.T) {
 	})
 	if status != "done" || calls != 1 {
 		t.Fatalf("closed coverage should not burn extension rounds: status=%s calls=%d", status, calls)
+	}
+}
+
+// ★ 2026-11-30 长思考模型空决策容错(P2-13)。
+// v4-pro low 档偶发把全部输出额度花在 reasoning 上, content 为空 →
+// askPlanner "returned no JSON"。旧行为一次空响应直接判任务 failed ——
+// 冒烟实测: worker 已验证 critical RCE 并回写, 第二轮 planner 空响应把
+// 整个任务打成 failed。空响应是瞬态异常, 不是任务失败:
+//   - 单次空决策 → 有界重试(带确定性提醒), 重试成功则任务继续;
+//   - 连续两次空决策 → 按预算耗尽口径收尾(stopped/partial), 已有发现保留;
+//   - 非空错误(配置/网络硬失败)仍然立即 failed, 不吞错。
+func TestPlannerEmptyDecisionRetriesThenRecovers(t *testing.T) {
+	calls, executed := 0, 0
+	status, _ := runPlannerRounds(context.Background(), 1, 1, 0, 1, plannerRoundOps{
+		refresh: func() int { return 1 }, gaps: func() []string { return nil },
+		decide: func(round, limit int, notice string) (*plannerDecision, error) {
+			calls++
+			if calls == 1 {
+				return nil, fmt.Errorf("planner returned no JSON: ")
+			}
+			if calls == 2 { // 重试必须紧跟首次空响应, 且携带确定性提醒
+				if !strings.Contains(notice, "empty") && !strings.Contains(notice, "previous response") {
+					t.Fatalf("retry must carry an explicit empty-output notice, calls=%d round=%d notice=%q", calls, round, notice)
+				}
+			}
+			return &plannerDecision{intents: []plannerIntent{{Objective: "verify rce", Target: "a.test"}}}, nil
+		},
+		execute: func(int, *plannerDecision) error { executed++; return nil },
+	})
+	// 1 轮预算: 空响应重试不烧轮次 → 恰好 2 次 decide + 1 次执行, 任务 done。
+	if status != "done" || calls != 2 || executed != 1 {
+		t.Fatalf("one empty decision must not kill the task or burn a round: status=%s calls=%d executed=%d", status, calls, executed)
+	}
+}
+
+func TestPlannerRepeatedEmptyDecisionsDegradeNotFail(t *testing.T) {
+	gaps := []string{"injection"}
+	status, result := runPlannerRounds(context.Background(), 1, 3, 0, 3, plannerRoundOps{
+		refresh: func() int { return 3 }, gaps: func() []string { return gaps },
+		decide: func(int, int, string) (*plannerDecision, error) {
+			return nil, fmt.Errorf("planner returned no JSON: ")
+		},
+		execute: func(int, *plannerDecision) error { t.Fatal("nothing to execute"); return nil },
+	})
+	if status != "stopped" || !strings.Contains(result, "partial coverage") || !strings.Contains(result, "injection") {
+		t.Fatalf("repeated empty output must degrade to partial coverage, not failed: %s %s", status, result)
+	}
+}
+
+func TestPlannerHardErrorStillFailsFast(t *testing.T) {
+	calls := 0
+	status, result := runPlannerRounds(context.Background(), 1, 3, 0, 3, plannerRoundOps{
+		refresh: func() int { return 3 }, gaps: func() []string { return nil },
+		decide: func(int, int, string) (*plannerDecision, error) {
+			calls++
+			return nil, fmt.Errorf("all llm profiles failed: pro-main(fatal): http 401")
+		},
+		execute: func(int, *plannerDecision) error { t.Fatal("no work"); return nil },
+	})
+	if status != "failed" || calls != 1 || !strings.Contains(result, "401") {
+		t.Fatalf("hard errors must fail fast without retry: %s %s calls=%d", status, result, calls)
 	}
 }

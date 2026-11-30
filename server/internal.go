@@ -633,7 +633,10 @@ func (s *Server) internalLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.MaxTokens == 0 {
-		req.MaxTokens = 1200
+		// 4000: 与 runner.llm 同口径 —— 长思考模型 reasoning 占输出额度,
+		// 1200 会把 content 吃空(2026-11-30 v4-pro 实测)。老 runner 显式传
+		// 1200 的兼容问题由 profile 级 reasoning_effort=low 缓解。
+		req.MaxTokens = 4000
 	}
 	resp, err := prov.Complete(ctx, req.System, req.Messages, req.MaxTokens)
 	if err != nil {

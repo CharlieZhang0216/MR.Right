@@ -17,6 +17,11 @@ var settingsWhitelist = map[string]string{
 	//   approve    = 降为逐条人工审批(客户自有靶场、明确要做删除测试时的逃生口)。
 	// 单对象删除始终至少 approve, 本设置不影响它。
 	"guard.hard_destruction": "deny",
+	// llm.reasoning_effort: 单模型回落路径的推理档位(池路径按 profile 各自设置)。
+	//   ""(默认) = 不发送字段, provider 默认档; low|high|max = 显式档位。
+	// 长思考模型默认档会把 worker 输出额度吃光(实测 content 为空), low 是
+	// 工具调用密集场景的推荐档。仅影响回落路径, 已配池时此值不参与。
+	"llm.reasoning_effort": "",
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
@@ -49,9 +54,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "guard.hard_destruction must be 'deny' or 'approve'")
 			return
 		}
+		if k == "llm.reasoning_effort" && !validReasoningEffort(v) {
+			writeErr(w, 400, "llm.reasoning_effort must be '', 'low', 'high' or 'max'")
+			return
+		}
 		if err := s.setSetting(ctx, k, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+		if k == "llm.reasoning_effort" {
+			invalidateLLMPool() // 回落路径的档位变化必须重建池, 否则旧档继续生效
 		}
 		updated = append(updated, k)
 	}

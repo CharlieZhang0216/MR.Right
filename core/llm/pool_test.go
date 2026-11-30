@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -268,5 +269,53 @@ func TestPoolHealthNeverLeaksCredentials(t *testing.T) {
 	dump := fmt.Sprintf("%+v", p.Health())
 	if strings.Contains(dump, "super-secret") {
 		t.Error("health snapshot must never expose the API key")
+	}
+}
+
+// ★ 2026-11-30 推理档位契约: 长思考模型默认 effort 会把输出额度全部吃掉
+// (v4-pro 实测 worker 提示词 reasoning 2 万字符, content 为空 finish=length)。
+// 档位必须逐请求透传到 provider(reasoning_effort 字段), 且每 profile 独立 ——
+// 主/备模型可以不同档。空档不发送字段(provider 默认), 不认识该字段的网关
+// 忽略即可, 无兼容风险。
+func TestReasoningEffortIsSentPerProfile(t *testing.T) {
+	var gotLow, gotHigh, gotAbsent string
+	mk := func(dst *string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				ReasoningEffort string `json:"reasoning_effort"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			*dst = body.ReasoningEffort
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1},"model":"m"}`)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	low := mk(&gotLow)
+	plain := mk(&gotAbsent)
+	pLow := Profile{ID: "low", Name: "low", BaseURL: low.URL, APIKey: "k", Model: "m", ReasoningEffort: "low"}
+	pPlain := Profile{ID: "plain", Name: "plain", BaseURL: plain.URL, APIKey: "k", Model: "m"}
+	// 池内两个 profile 档位不同: 各自请求必须带各自的档位。
+	p := NewPool([]Profile{pLow, pPlain}, PoolOptions{})
+	if _, err := p.Complete(context.Background(), "", []Message{{Role: "user", Content: "hi"}}, 50); err != nil {
+		t.Fatal(err)
+	}
+	if gotLow != "low" {
+		t.Errorf("profile with effort=low must send reasoning_effort=low, got %q", gotLow)
+	}
+	if gotAbsent != "" {
+		t.Errorf("profile without effort must NOT send the field, got %q", gotAbsent)
+	}
+	_ = gotHigh
+	// 单 provider 路径同样透传。
+	var direct string
+	srv := mk(&direct)
+	prov := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "m", ReasoningEffort: "high"})
+	if _, err := prov.Complete(context.Background(), "", []Message{{Role: "user", Content: "hi"}}, 50); err != nil {
+		t.Fatal(err)
+	}
+	if direct != "high" {
+		t.Errorf("direct provider must send its configured effort, got %q", direct)
 	}
 }

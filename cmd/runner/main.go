@@ -848,7 +848,9 @@ func (c *Client) salvageReport(intentID string, msgs []map[string]string) *agent
 		"Respond NOW with {\"action\":\"report\",...} containing EVERY finding you already verified with real output in this session " +
 		"(quote the actual response bodies as evidence), plus useful assets (credentials/endpoints/state). " +
 		"If nothing was verified, report an empty findings list with a summary of what was attempted. Do NOT respond with bash."})
-	text, err := c.llmWithTokens(intentID, final, 3000)
+	// 6000: salvage 输入含全量真实步骤输出(≤60KB), 是 worker 最重的提示词,
+	// 思考开销最大; 3000 曾在长思考模型上把 salvage JSON 截断(见 llmWithTokens 注释)。
+	text, err := c.llmWithTokens(intentID, final, 6000)
 	if err != nil {
 		return nil
 	}
@@ -1040,7 +1042,12 @@ func (c *Client) finish(intentID string, res *agentResult) {
 }
 
 func (c *Client) llm(intentID string, msgs []map[string]string) (string, error) {
-	return c.llmWithTokens(intentID, msgs, 1200)
+	// 4000: 长思考模型(deepseek-v4-pro/flash 默认 effort=high)的 reasoning
+	// 占用输出额度 —— 2026-11-30 实测 worker 级提示词 reasoning 2 万字符,
+	// 1200/6000 上限 content 全空(finish=length), worker 拿到空串走 invalid
+	// 循环烧光轮次。配合 profile 级 reasoning_effort=low(思考压到 ~1/3),
+	// 4000 给决策 JSON 留足余量。上限只是天花板, 不强迫模型多输出。
+	return c.llmWithTokens(intentID, msgs, 4000)
 }
 
 // llmWithTokens: 可指定输出预算。兜底 report 需要更大预算 —— 长思考模型

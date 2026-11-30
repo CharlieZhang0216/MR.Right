@@ -17,6 +17,12 @@ type Config struct {
 	BaseURL string // e.g. https://api.deepseek.com/v1
 	APIKey  string
 	Model   string
+	// ReasoningEffort: 推理力度档位(如 "low")。空 = 不发送该字段(provider 默认)。
+	// ★ 2026-11-30 实测: deepseek-v4-pro/flash 默认 effort=high, worker 级
+	// 复杂提示词的 reasoning 可达 2 万+ 字符 —— 1200/6000 输出上限全部被
+	// 思考吃光, content 为空(finish=length)。low 档把思考压到 ~1/3 且
+	// 决策质量足够; 这是 provider 侧参数, 不认识它的网关会忽略, 无兼容风险。
+	ReasoningEffort string
 }
 
 type Message struct {
@@ -46,16 +52,20 @@ func New(cfg Config) *Provider {
 	// 在容器/无代理环境下必然 connection refused。控制面出网本就与宿主权限
 	// 等价(ADR-015c), 无需也不应经任何中间代理。
 	return &Provider{cfg: cfg, http: &http.Client{
-		Timeout:   120 * time.Second,
+		// 180s: 长思考模型(deepseek-v4-pro)复杂提示词默认档实测 70s+,
+		// 120s 会把慢而正常的响应误杀成瞬态错误触发无谓重试/熔断。
+		// runner 侧 HTTP 超时 200s > 此值, 链路预算仍然收敛。
+		Timeout:   180 * time.Second,
 		Transport: &http.Transport{Proxy: nil},
 	}}
 }
 
 type chatReq struct {
-	Model       string    `json:"model"`
-	Messages    []Message `json:"messages"`
-	Temperature float64   `json:"temperature"`
-	MaxTokens   int       `json:"max_tokens,omitempty"`
+	Model           string    `json:"model"`
+	Messages        []Message `json:"messages"`
+	Temperature     float64   `json:"temperature"`
+	MaxTokens       int       `json:"max_tokens,omitempty"`
+	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
 }
 
 type chatResp struct {
@@ -109,7 +119,7 @@ func (p *Provider) completeOnce(ctx context.Context, system string, msgs []Messa
 		all = append(all, Message{Role: "system", Content: system})
 	}
 	all = append(all, msgs...)
-	body, _ := json.Marshal(chatReq{Model: p.cfg.Model, Messages: all, Temperature: 0.3, MaxTokens: maxTokens})
+	body, _ := json.Marshal(chatReq{Model: p.cfg.Model, Messages: all, Temperature: 0.3, MaxTokens: maxTokens, ReasoningEffort: p.cfg.ReasoningEffort})
 
 	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
 	if err != nil {

@@ -107,6 +107,9 @@ type Profile struct {
 	APIKey  string `json:"-"` // 永不序列化: 健康快照/日志都可能被导出
 	Model   string `json:"model"`
 	Enabled bool   `json:"enabled"`
+	// ReasoningEffort: 每 profile 独立的推理档位(空=provider 默认)。
+	// 主/备模型可以不同档 —— 备份求快求稳, 主力可以更深思考。
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // PoolOptions 是池行为参数(零值走默认)。
@@ -180,6 +183,7 @@ func NewPool(profiles []Profile, opts PoolOptions) *Pool {
 			profile: pr,
 			prov: New(Config{
 				BaseURL: pr.BaseURL, APIKey: pr.APIKey, Model: pr.Model,
+				ReasoningEffort: pr.ReasoningEffort,
 			}),
 		})
 	}

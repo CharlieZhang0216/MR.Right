@@ -615,6 +615,13 @@ window.I18N_EN = {
 
   // ---- 模型池: 链序 failover + 熔断 ----
   "模型池": "Model pool",
+  "推理档位": "Reasoning effort",
+  "默认（模型自带档位）": "Default (model's own level)",
+  "轻思考（推荐：工具调用密集场景）": "Low (recommended for tool-heavy runs)",
+  "深思考": "High",
+  "最深思考": "Max",
+  "长思考模型（如 deepseek-v4 系列）默认档的思考会占用输出额度，可能把回答挤空；工具调用密集场景建议 low。不支持该参数的端点会忽略此项。": "Reasoning models (e.g. deepseek-v4) spend output budget on thinking at their default level, which can squeeze the answer to empty. Use low for tool-heavy runs. Endpoints without this parameter ignore it.",
+  "仅作用于上方单模型配置；已添加模型池条目时，按各条目自己的档位生效。": "Applies to the single-model config above only; with pool entries configured, each entry's own level takes effect.",
   "添加模型": "Add model",
   "编辑模型": "Edit model",
   "编辑": "Edit",

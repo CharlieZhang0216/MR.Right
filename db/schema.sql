@@ -388,6 +388,10 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS llm_profiles_priority_idx ON llm_profiles(priority, created_at);
+-- 推理档位(2026-11-30): 长思考模型默认 effort 会把 worker 输出额度全部吃掉
+-- (v4-pro 实测 reasoning 2 万字符, content 为空)。每 profile 可独立设档。
+-- 空 = 不发送 reasoning_effort 字段(provider 默认); 取值 low|high|max。
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS reasoning_effort text NOT NULL DEFAULT '';
 
 -- ============ 迁移: 通知推送 (P2-7) ============
 -- 三表分离: channels(配置) / events(待投递事实) / deliveries(每渠道投递结果)。
