@@ -55,6 +55,10 @@ const (
 // translateReportData: EN 导出的数据层翻译入口。返回未译字符串条数。
 // 任何失败都降级为"保留原文 + 计数", 不阻断导出。
 func (s *Server) translateReportData(ctx context.Context, rd *reportData) int {
+	// ★ 静态映射先行: 内置审批规则名(DB 存中文)已有确定性英文映射, 零 token
+	// 且不该被模型改写。必须在数据层落地 —— 否则只有 HTML/MD 渲染层翻译,
+	// JSON 契约的消费者仍拿到中文(三种格式口径必须一致)。
+	applyStaticReportLabels(rd)
 	texts := collectReportTexts(rd)
 	if len(texts) == 0 {
 		return 0
@@ -168,6 +172,17 @@ func normalizeReportPunct(rd *reportData, tr map[string]string) {
 			nr[norm(rsn)] += n
 		}
 		rd.Traffic.DenyReason = nr
+	}
+}
+
+// applyStaticReportLabels: 把已有确定性英文映射的字段在数据层就地替换。
+// 目前只有内置审批规则名(RuleMap); 未来新增静态映射在此扩展。
+// 映射是幂等的(英文值不在 map 的 key 里), 重复导出不会二次改写。
+func applyStaticReportLabels(rd *reportData) {
+	for i := range rd.Approvals {
+		if v, ok := labelsEN.RuleMap[rd.Approvals[i].Rule]; ok {
+			rd.Approvals[i].Rule = v
+		}
 	}
 }
 

@@ -462,6 +462,61 @@ func TestReportTranslationCacheHitSkipsLLMPostgresOptional(t *testing.T) {
 	}
 }
 
+// TestReportEnglishJSONBuiltinRuleLabelsPostgresOptional: JSON 是外部契约,
+// 必须与 HTML/MD 同口径 —— 内置审批规则名(DB 存中文)在 EN JSON 里也要走
+// 静态 RuleMap 映射, 不得只在渲染层翻译而让 JSON 消费者拿到中文。
+// 静态映射零 token, 且优先于 LLM(确定性译文不该被模型改写)。
+func TestReportEnglishJSONBuiltinRuleLabelsPostgresOptional(t *testing.T) {
+	s, ctx := llmPoolFixture(t)
+	var calls atomic.Int64
+	srv := fakeTranslateLLM(t, &calls, "ok")
+	defer srv.Close()
+	addProfile(t, s, fmt.Sprintf(`{"name":"tr","base_url":%q,"api_key":"k","model":"fake"}`, srv.URL))
+	id := seedChineseReportTask(t, s, ctx)
+	// 追加一条内置规则审批(DB 原文中文, 已有静态英文映射)。
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO approvals(task_id, command, rule_name, status, decided_by)
+		VALUES($1,'curl -X POST http://x/api','[内置] 写类 HTTP 请求','approved','qa-user')`, id); err != nil {
+		t.Fatal(err)
+	}
+	var rd struct {
+		Approvals []struct {
+			Rule string `json:"rule"`
+		} `json:"approvals"`
+	}
+	if err := json.Unmarshal(exportEN(t, s, id, "json", false).Body.Bytes(), &rd); err != nil {
+		t.Fatal(err)
+	}
+	if len(rd.Approvals) == 0 {
+		t.Fatal("seed approvals missing")
+	}
+	for _, a := range rd.Approvals {
+		if cjkReportRe.MatchString(a.Rule) {
+			t.Errorf("EN JSON approval rule must be English, got %q", a.Rule)
+		}
+	}
+	// 中文导出仍保留 DB 原文(不得反向污染 zh 口径)。
+	var zh struct {
+		Approvals []struct {
+			Rule string `json:"rule"`
+		} `json:"approvals"`
+	}
+	req := httptest.NewRequest("GET", "/api/tasks/"+id+"/report?lang=zh&format=json", nil)
+	req.SetPathValue("id", id)
+	rec := httptest.NewRecorder()
+	s.exportReport(rec, req)
+	_ = json.Unmarshal(rec.Body.Bytes(), &zh)
+	found := false
+	for _, a := range zh.Approvals {
+		if a.Rule == "[内置] 写类 HTTP 请求" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("zh JSON must keep the original builtin rule name")
+	}
+}
+
 // TestTranslateSystemPromptCoversJSONValues: 提示词契约必须区分"JSON key/标识符
 // 逐字保留"与"JSON 字符串值里的自然语言必须翻译" —— 线上 3 条顽固未译正是
 // 模型把值内中文与人名当字面量保留造成的。人名/机构名要音译, 不得原样留汉字。
