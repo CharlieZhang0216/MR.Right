@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charliezhang0216/mr.right/core/llm"
@@ -38,9 +39,12 @@ const evidenceOriginalMarker = "[Original target response / evidence text, verba
 const reportTranslatorRole = "report_translator"
 
 // 翻译批次参数: 输入字节预算控制单批规模; 输出上限给长思考模型留足额度。
+// ★ 2026-11-30 线上实证: pro 在 8000 额度下首批 reasoning 6756 + JSON 4727
+// 被拦腰截断(P2-14 形态), 16000 额度同批 64s 完成。翻译是机械任务, 输出
+// 上限按"输入×2 + 思考余量"给足; 批字节预算收紧到 4000 控制单批时延。
 const (
-	translateBatchBytes = 6000
-	translateMaxTokens  = 8000
+	translateBatchBytes = 4000
+	translateMaxTokens  = 16000
 	translateMaxDepth   = 2 // 坏输出对半拆分重试的深度上限
 )
 
@@ -259,18 +263,34 @@ func (s *Server) reportTranslations(ctx context.Context, taskID string, texts []
 	if err != nil {
 		return out
 	}
+	// ★ 并发受限的批次翻译: 串行 4 批 × pro 60-100s 会把首次导出拖到
+	// 6min+; 3 路并发把墙钟压到 ~2 批时延。并发上限克制(翻译是导出路径
+	// 的附加负载, 不能挤占渗透任务的模型额度/触发供应商限流)。
+	const translateConcurrency = 3
+	sem := make(chan struct{}, translateConcurrency)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for _, batch := range splitTranslateBatches(miss) {
-		got := s.translateBatch(ctx, prov, taskID, batch, 0)
-		for src, tr := range got {
-			out[src] = tr
-			h := sha256.Sum256([]byte(src))
-			_, _ = s.pool.Exec(ctx, `
-				INSERT INTO report_translations(source_hash, source, translated, model)
-				VALUES($1,$2,$3,$4)
-				ON CONFLICT (source_hash) DO UPDATE SET translated=EXCLUDED.translated, model=EXCLUDED.model, updated_at=now()`,
-				hex.EncodeToString(h[:]), src, tr, reportTranslatorRole)
-		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(batch []string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			got := s.translateBatch(ctx, prov, taskID, batch, 0)
+			mu.Lock()
+			defer mu.Unlock()
+			for src, tr := range got {
+				out[src] = tr
+				h := sha256.Sum256([]byte(src))
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO report_translations(source_hash, source, translated, model)
+					VALUES($1,$2,$3,$4)
+					ON CONFLICT (source_hash) DO UPDATE SET translated=EXCLUDED.translated, model=EXCLUDED.model, updated_at=now()`,
+					hex.EncodeToString(h[:]), src, tr, reportTranslatorRole)
+			}
+		}(batch)
 	}
+	wg.Wait()
 	return out
 }
 
@@ -419,8 +439,11 @@ func untranslatedNote(n int) string {
 	return fmt.Sprintf("⚠ %d text segment(s) are not translated (translation service unavailable or incomplete); the original Chinese is preserved verbatim in place. Re-export later to retry — translations are cached.", n)
 }
 
-// translateTimeout: 翻译独立于请求 ctx 的总预算(大报告多批串行)。
+// translateContext: 翻译独立于请求 ctx 的总预算(大报告多批串行)。
 // 请求断开不中断已烧 token 的批次落缓存; 上限防失控。
+// ★ 线上实证: pro 单批 ~60-100s, 4 批串行 + 拆分重试可达 6-8min;
+// 120s 总预算会在第 2 批中途掐断(首批成功落缓存、其余全降级)。
+// 放宽到 8min; 缓存让后续导出秒回, 首次慢是翻译的固有成本。
 func translateContext(parent context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(parent), 120*time.Second)
+	return context.WithTimeout(context.WithoutCancel(parent), 8*time.Minute)
 }
