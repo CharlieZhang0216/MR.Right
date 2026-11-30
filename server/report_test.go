@@ -6,6 +6,7 @@ package server
 // 本测试固化修正后的行为, 防止回退。
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -445,6 +446,105 @@ func TestRedactReportDataMasksLoadedAssets(t *testing.T) {
 	redactReportData(rd, secrets)
 	if rd.Assets[0].Value != before {
 		t.Errorf("redact not idempotent: %q -> %q", before, rd.Assets[0].Value)
+	}
+}
+
+// ---------- 英文报告数据层双语(2026-11-30) ----------
+//
+// 背景: ?lang=en 此前只切换标签结构体, 数据层(标题/目标/发现/证据/资产/覆盖)
+// 原样输出 DB 中文 —— 客户拿到的"英文报告"121 处中文片段。修复契约:
+//  1. 数据层已译时, EN 渲染输出不得残留任何 CJK(含模板硬编码全角标点);
+//  2. 翻译不可用时不得静默混排: 保留原文 + 显式未译标注;
+//  3. 证据块里的靶机原文响应是取证事实, 允许保留但必须标注。
+
+// cjkReportRe: 汉字 + 全角/中文标点。·—…“”‘’ 是合法英文排版符号, 不算残留。
+var cjkReportRe = regexp.MustCompile(`[\x{4E00}-\x{9FFF}\x{3000}-\x{303F}\x{FF01}-\x{FF60}]`)
+
+// enPunctCleanRD: 数据层全英文(含技术字面量)的报告 —— 用于锁定渲染器
+// 自身不得在 EN 模式输出中文标点(（）：，等旧硬编码)。
+func enPunctCleanRD() *reportData {
+	now := time.Now()
+	f := reportFinding{
+		ID: "f1", Title: "Race condition double-credits redemption", Severity: "critical",
+		Detail:   "Two parallel redeem requests both returned 200; balance doubled.",
+		Evidence: "POST /api/holdings/1/redeem -> 200 {\"ok\":true}\nGET /api/me -> balance 4068510",
+		Status:   "open", Verified: true, CreatedAt: now,
+	}
+	rd := &reportData{
+		TaskID: "t-en", Title: "demo-wealth grey-box pentest", Scope: []string{"192.0.2.10:3000"},
+		Goal:   "Full grey-box assessment with customer and admin accounts.",
+		Status: "done", Result: "22 confirmed findings; overall risk critical.",
+		AuthzNote: "Internal lab target, ticket QA-1.",
+		CreatedAt: now, UpdatedAt: now, Generated: now,
+		SevCount: map[string]int{"critical": 1}, ConfirmedSev: map[string]int{"critical": 1},
+		Findings: []reportFinding{f}, Confirmed: []reportFinding{f},
+		Assets: []reportAsset{
+			{Kind: "endpoint", Value: "/api/holdings/{id}/redeem"},
+			{Kind: "gate", Value: "POST /api/x", Meta: `{"class":"tier","status":403,"resolved":true}`},
+		},
+		Approvals: []reportApproval{{Command: "curl -X POST http://x/api", Rule: "[内置] 写类 HTTP 请求", Status: "approved", Decided: "approval-memory", Created: now}},
+		Traffic:   reportTrafficStat{Total: 10, Denied: 1, Hosts: map[string]int{"192.0.2.10:3000": 10}, DenyReason: map[string]int{"out-of-scope (not in task scope: 1.2.3.4)": 1}},
+		Coverage: reportCoverage{
+			Covered:        []string{"authentication", "race-condition"},
+			Blocked:        []string{"upload-content (BLOCKED by precondition gate — satisfy the gate through normal business flows, then re-test; NOT covered)"},
+			Unexplored:     []string{"csrf (cross-site request forgery probes)"},
+			ModulesTouched: []string{"holdings"}, ModulesUntouched: []string{"risk"},
+		},
+	}
+	return rd
+}
+
+// TestEnglishRenderNoCJKWhenDataTranslated: 数据层已译时, EN 的 HTML/MD
+// 输出必须零 CJK —— 旧渲染器在 EN 模式仍硬编码 （）：， 等全角标点, 此测试先红。
+func TestEnglishRenderNoCJKWhenDataTranslated(t *testing.T) {
+	rd := enPunctCleanRD()
+	for _, tc := range []struct {
+		name string
+		out  string
+	}{
+		{"html", renderReportHTML(rd, labelsEN, "en")},
+		{"md", renderMarkdown(rd, labelsEN, "en")},
+	} {
+		if loc := cjkReportRe.FindStringIndex(tc.out); loc != nil {
+			start := loc[0] - 60
+			if start < 0 {
+				start = 0
+			}
+			t.Errorf("%s EN output contains CJK %q near: ...%s...", tc.name,
+				tc.out[loc[0]:loc[1]], tc.out[start:loc[1]+40])
+		}
+	}
+	// 中文报告不受影响: 全角标点照常。
+	zh := renderReportHTML(rd, labelsZH, "zh")
+	if !strings.Contains(zh, "（") {
+		t.Error("zh report should keep fullwidth punctuation")
+	}
+}
+
+// TestEnglishRenderUntranslatedDataIsFlagged: 翻译管线不可用(空 map)时,
+// EN 报告不得静默混排 —— 必须出现显式未译标注, 且原文保留(不丢数据)。
+// 先走真实管线的降级路径: 空翻译 map 应用后按管线口径计未译条数。
+func TestEnglishRenderUntranslatedDataIsFlagged(t *testing.T) {
+	rd := enPunctCleanRD()
+	rd.Title = "demo-wealth 灰盒渗透（客户+管理员双账号）"
+	rd.Goal = "对目标做全面灰盒渗透测试。"
+	rd.Findings[0].Title = "资金赎回竞态条件导致双重入账"
+	rd.Confirmed[0].Title = rd.Findings[0].Title
+	applyReportTranslations(rd, map[string]string{})
+	for _, txt := range collectReportTexts(rd) {
+		_ = txt
+		rd.Untranslated++
+	}
+	h := renderReportHTML(rd, labelsEN, "en")
+	if !strings.Contains(h, "资金赎回竞态条件导致双重入账") {
+		t.Error("original text must be preserved when translation unavailable")
+	}
+	if !strings.Contains(h, "not translated") && !strings.Contains(h, "untranslated") {
+		t.Error("EN report must explicitly flag untranslated source text, not silently mix languages")
+	}
+	m := renderMarkdown(rd, labelsEN, "en")
+	if !strings.Contains(m, "not translated") && !strings.Contains(m, "untranslated") {
+		t.Error("EN markdown must flag untranslated source text too")
 	}
 }
 

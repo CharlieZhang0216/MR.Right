@@ -142,6 +142,9 @@ type reportData struct {
 	// NegativeCount/ReviewCount 供摘要 KPI; SevCount 仍为全量分布。
 	ConfirmedSev map[string]int `json:"confirmed_sev_count"`
 	Redacted     bool           `json:"redacted"`
+	// ★ 数据层双语(2026-11-30): lang=en 时未译成功的字符串条数。
+	// 0=全译或本就无中文; >0 时渲染层显式标注, 绝不静默混排。
+	Untranslated int `json:"untranslated,omitempty"`
 }
 
 var sevOrder = []string{"critical", "high", "medium", "low", "info"}
@@ -623,6 +626,16 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// ★ 数据层双语: lang=en 时把 DB 中文(worker/planner 回写)翻译成英文。
+	// 必须在 buildReport(含 redact)之后 —— 缓存键是脱敏后文本, 明文秘密
+	// 不进翻译缓存; 三分区/修复建议判定已基于原文完成, 语义不漂移。
+	// 翻译失败降级为保留原文 + Untranslated 计数(渲染层显式标注)。
+	if lang == "en" {
+		tctx, tcancel := translateContext(ctx)
+		s.translateReportData(tctx, rd)
+		tcancel()
+	}
+
 	slug := sanitizeFilename(rd.Title)
 	if slug == "" {
 		slug = "report"
@@ -1039,6 +1052,26 @@ func zhLabel(zh bool, z, e string) string {
 	return e
 }
 
+// ---------- 渲染层标点 i18n ----------
+//
+// ★ 2026-11-30: 旧渲染器在 EN 模式仍硬编码全角标点(（）：，；), 英文标签
+// 接中文标点 —— 数据层翻译后这些是最后的 CJK 残留。模板标点必须随 lang 切换;
+// zh 分支保持原样(中文报告排版不变)。
+func paren(zh bool, inner string) string {
+	if zh {
+		return "（" + inner + "）"
+	}
+	return " (" + inner + ")"
+}
+func colon(zh bool) string  { return zhLabel(zh, "：", ": ") }
+func semic(zh bool) string  { return zhLabel(zh, "；", "; ") }
+func commaz(zh bool) string { return zhLabel(zh, "，", ", ") }
+
+// hanRe: 汉字(不含标点) —— 数据层翻译的准入判定与未译标注共用。
+var hanRe = regexp.MustCompile(`[\x{4E00}-\x{9FFF}]`)
+
+func hasHan(s string) bool { return hanRe.MatchString(s) }
+
 // ---------- 修复建议(对症映射) ----------
 //
 // ★ 2026-11-20 重写(P0): 旧实现用 strings.Contains 子串匹配 + 顺序首命中,
@@ -1285,6 +1318,10 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	w("| **%s** | %s |\n", L.GenTime, rd.Generated.Format(timeFmt))
 	w("| **%s** | Mr.Right · %s |\n\n", L.GenBy, L.Tagline)
 
+	if !zh && rd.Untranslated > 0 {
+		w("> %s\n\n", untranslatedNote(rd.Untranslated))
+	}
+
 	// 1. 授权与范围
 	w("---\n\n## 1. %s\n\n", L.SecAuthz)
 	w("| | |\n|---|---|\n")
@@ -1337,7 +1374,7 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	w("| %s | %d |\n", L.HumanDecisions, len(rd.Approvals))
 	w("| %s | %s |\n\n", zhLabel(zh, "LLM tokens 合计", "Total LLM tokens"), fmtTokens(rd.TotalTokens))
 	if rd.Result != "" {
-		w("**%s**：%s\n\n", L.PlatformConclusion, rd.Result)
+		w("**%s**%s%s\n\n", L.PlatformConclusion, colon(zh), rd.Result)
 	}
 
 	// 3. 发现汇总(三分区)
@@ -1349,7 +1386,7 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 			if len(fs) == 0 {
 				return
 			}
-			w("### %s（%d）\n\n%s\n\n", title, len(fs), note)
+			w("### %s%s\n\n%s\n\n", title, paren(zh, fmt.Sprintf("%d", len(fs))), note)
 			w("| %s | %s | %s | %s | %s |\n|---|---|---|---|---|\n",
 				L.ColNo, L.ColSeverity, L.ColTitle, L.ColEvidence, L.ColStatus)
 			for i, f := range fs {
@@ -1455,7 +1492,7 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	} else {
 		byKind, kinds := groupAssets(rd)
 		for _, k := range kinds {
-			w("### %s（%d）\n\n", kindLabel(k, L), len(byKind[k]))
+			w("### %s%s\n\n", kindLabel(k, L), paren(zh, fmt.Sprintf("%d", len(byKind[k]))))
 			for _, a := range byKind[k] {
 				if sum := assetMetaSummary(a, L); sum != "" {
 					w("- `%s` — %s\n", a.Value, mdEscape(sum))
@@ -1485,12 +1522,12 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	} else {
 		w("This assessment was executed autonomously by the Mr.Right platform:\n\n")
 	}
-	w("1. **%s**：%s；\n", L.MethodPlan, L.MethodPlanD)
-	w("2. **%s**：%s；\n", L.MethodExec, L.MethodExecD)
-	w("3. **%s**：%s（%s）；\n", L.MethodEgress, L.MethodEgressD, strings.Join(rd.Scope, ", "))
-	w("4. **%s**：%s；\n", L.MethodHuman, L.MethodHumanD)
-	w("5. **%s**：%s；\n", L.MethodEvidence, L.MethodEvidenceD)
-	w("6. **%s**：%s。\n\n", L.MethodTrail, L.MethodTrailD)
+	w("1. **%s**%s%s%s\n", L.MethodPlan, colon(zh), L.MethodPlanD, semic(zh))
+	w("2. **%s**%s%s%s\n", L.MethodExec, colon(zh), L.MethodExecD, semic(zh))
+	w("3. **%s**%s%s%s%s\n", L.MethodEgress, colon(zh), L.MethodEgressD, paren(zh, strings.Join(rd.Scope, ", ")), semic(zh))
+	w("4. **%s**%s%s%s\n", L.MethodHuman, colon(zh), L.MethodHumanD, semic(zh))
+	w("5. **%s**%s%s%s\n", L.MethodEvidence, colon(zh), L.MethodEvidenceD, semic(zh))
+	w("6. **%s**%s%s%s\n\n", L.MethodTrail, colon(zh), L.MethodTrailD, zhLabel(zh, "。", "."))
 
 	w("## 9. %s\n\n", L.SecAudit)
 	w("### 9.1 %s\n\n", L.AuditTraffic)
@@ -1504,7 +1541,7 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		w("\n**%s**: %d requests, %d denied.\n\n", L.TotalReq, rd.Traffic.Total, rd.Traffic.Denied)
 	}
 	if len(rd.Traffic.DenyReason) > 0 {
-		w("%s：\n\n", zhLabel(zh, "拦截原因分布", "Denial reasons"))
+		w("%s%s\n\n", zhLabel(zh, "拦截原因分布", "Denial reasons"), colon(zh))
 		for rsn, n := range rd.Traffic.DenyReason {
 			w("- %s × %d\n", mdEscape(rsn), n)
 		}
@@ -1528,7 +1565,7 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	for i, d := range L.DispItems {
 		scopeNote := ""
 		if i == 1 {
-			scopeNote = fmt.Sprintf("（%s）", strings.Join(rd.Scope, ", "))
+			scopeNote = paren(zh, strings.Join(rd.Scope, ", "))
 		}
 		w("- %s%s\n", d, scopeNote)
 	}
@@ -1645,6 +1682,10 @@ font-size:13px;cursor:pointer}
 		e(L.EndTime), rd.UpdatedAt.Format(timeFmt),
 		e(L.GenBy), e(L.Tagline))
 
+	if !zh && rd.Untranslated > 0 {
+		w(`<div class="note" style="background:#ffebe9;border-color:#cf222e66;color:#b91c1c">%s</div>`, e(untranslatedNote(rd.Untranslated)))
+	}
+
 	// 1. 授权与范围
 	w(`<h2>1. %s</h2>
 <div class="meta">
@@ -1666,7 +1707,7 @@ font-size:13px;cursor:pointer}
 	// 2. 执行摘要(三分区口径: KPI 只计确认漏洞)
 	nConf, nNeg, nRev := len(rd.Confirmed), len(rd.Negative), len(rd.Review)
 	w(`<h2>2. %s</h2>
-<p><b>%s：</b>%s</p>
+<p><b>%s%s</b>%s</p>
 <div class="kpis">
 <div class="kpi"><div class="v" style="color:%s">%s</div><div class="l">%s</div></div>
 <div class="kpi"><div class="v">%d</div><div class="l">%s</div></div>
@@ -1674,7 +1715,7 @@ font-size:13px;cursor:pointer}
 <div class="kpi"><div class="v">%d</div><div class="l">%s</div></div>
 <div class="kpi"><div class="v">%d</div><div class="l">%s</div></div>
 </div>`,
-		e(L.SecSummary), e(L.Objective), e(rd.Goal),
+		e(L.SecSummary), e(L.Objective), colon(zh), e(rd.Goal),
 		riskColor, e(riskLabel), e(L.RiskLevel),
 		nConf, e(L.ConfirmedL),
 		rd.ConfirmedSev["critical"]+rd.ConfirmedSev["high"], e(L.CritHigh),
@@ -1700,7 +1741,8 @@ font-size:13px;cursor:pointer}
 	}
 
 	if nConf > 0 {
-		w(`<p style="margin-top:14px"><b>%s（%s）：</b></p><div style="display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--bd)">`, e(L.SevDistribution), e(L.ConfirmedL))
+		w(`<p style="margin-top:14px"><b>%s%s%s</b></p><div style="display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--bd)">`,
+			e(L.SevDistribution), e(paren(zh, L.ConfirmedL)), colon(zh))
 		colors := map[string]string{"critical": "#cf222e", "high": "#bc4c00", "medium": "#9a6700", "low": "#0969da", "info": "#8c959f"}
 		for _, sv := range sevOrder {
 			n := rd.ConfirmedSev[sv]
@@ -1721,7 +1763,7 @@ font-size:13px;cursor:pointer}
 		w(`<div>%s</div>`, legend.String())
 	}
 	if rd.Result != "" {
-		w(`<div class="note"><b>%s：</b>%s</div>`, e(L.PlatformConclusion), e(rd.Result))
+		w(`<div class="note"><b>%s%s</b>%s</div>`, e(L.PlatformConclusion), colon(zh), e(rd.Result))
 	}
 
 	hosts := sortedHosts(rd)
@@ -1735,7 +1777,7 @@ font-size:13px;cursor:pointer}
 			if len(fs) == 0 {
 				return
 			}
-			w(`<h3>%s（%d）</h3><p class="sub">%s</p>`, e(title), len(fs), e(note))
+			w(`<h3>%s%s</h3><p class="sub">%s</p>`, e(title), e(paren(zh, fmt.Sprintf("%d", len(fs)))), e(note))
 			w(`<table><tr><th style="width:36px">%s</th><th style="width:90px">%s</th><th>%s</th><th style="width:130px">%s</th><th style="width:80px">%s</th></tr>`,
 				e(L.ColNo), e(L.ColSeverity), e(L.ColTitle), e(L.ColEvidence), e(L.ColStatus))
 			for i, f := range fs {
@@ -1770,10 +1812,10 @@ font-size:13px;cursor:pointer}
 			}
 			w(`<div class="finding">
 <div class="head"><span class="badge b-%s">%s</span><h3>%s.%d %s</h3><span class="%s">%s</span></div>
-<p class="sub">%s：%s · %s：%s</p>
+<p class="sub">%s%s%s · %s%s%s</p>
 <p><b>%s</b></p><p>%s</p>`,
 				e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), prefix, i+1, e(f.Title), cls, e(label),
-				e(L.ColStatus), e(statusLabel(f.Status, L)), e(L.DiscoveredAt), f.CreatedAt.Format("2006-01-02 15:04:05"),
+				e(L.ColStatus), colon(zh), e(statusLabel(f.Status, L)), e(L.DiscoveredAt), colon(zh), f.CreatedAt.Format("2006-01-02 15:04:05"),
 				e(L.Description), nl2br(e(f.Detail)))
 			if f.Contradicted && f.ContradictionNote != "" {
 				w(`<p class="sub" style="color:#b91c1c"><b>⚠ %s</b>: %s</p>`, e(L.TrustContradicted), e(clipStr(f.ContradictionNote, 800)))
@@ -1790,7 +1832,7 @@ font-size:13px;cursor:pointer}
 				}
 				w(`</table><p class="sub">%s</p>`, e(L.ProvNote))
 			}
-			w(`<div class="remediation"><b>%s：</b>%s</div></div>`, e(L.Remediation), e(remediation(f, zh, L)))
+			w(`<div class="remediation"><b>%s%s</b>%s</div></div>`, e(L.Remediation), colon(zh), e(remediation(f, zh, L)))
 		}
 	}
 	w(`<h3>4.A %s</h3>`, e(L.ConfirmedL))
@@ -1896,7 +1938,7 @@ font-size:13px;cursor:pointer}
 <tr><th style="width:150px">%s</th><th>%s</th></tr>
 <tr><td>%s</td><td>%s</td></tr>
 <tr><td>%s</td><td>%s</td></tr>
-<tr><td>%s</td><td>%s（%s）</td></tr>
+<tr><td>%s</td><td>%s%s</td></tr>
 <tr><td>%s</td><td>%s</td></tr>
 <tr><td>%s</td><td>%s</td></tr>
 <tr><td>%s</td><td>%s</td></tr>
@@ -1906,22 +1948,23 @@ font-size:13px;cursor:pointer}
 		zhLabel(zh, "环节", "Stage"), zhLabel(zh, "说明", "Description"),
 		e(L.MethodPlan), e(L.MethodPlanD),
 		e(L.MethodExec), e(L.MethodExecD),
-		e(L.MethodEgress), e(L.MethodEgressD), e(strings.Join(rd.Scope, ", ")),
+		e(L.MethodEgress), e(L.MethodEgressD), e(paren(zh, strings.Join(rd.Scope, ", "))),
 		e(L.MethodHuman), e(L.MethodHumanD),
 		e(L.MethodEvidence), e(L.MethodEvidenceD),
 		e(L.MethodTrail), e(L.MethodTrailD))
 
 	// 9. 审计
 	w(`<h2>9. %s</h2>
-<h3>9.1 %s（%s %d，%s %d）</h3>
+<h3>9.1 %s%s</h3>
 <table><tr><th>%s</th><th style="width:100px">%s</th></tr>`,
-		e(L.SecAudit), e(L.AuditTraffic), e(L.TotalReq), rd.Traffic.Total, e(L.DeniedReq), rd.Traffic.Denied,
+		e(L.SecAudit), e(L.AuditTraffic),
+		e(paren(zh, fmt.Sprintf("%s %d%s%s %d", L.TotalReq, rd.Traffic.Total, commaz(zh), L.DeniedReq, rd.Traffic.Denied))),
 		e(L.HostCol), e(L.ReqCount))
 	for _, h := range hosts {
 		w(`<tr><td><code>%s</code></td><td>%d</td></tr>`, e(h), rd.Traffic.Hosts[h])
 	}
 	w(`</table>`)
-	w(`<h3>9.2 %s（%d）</h3>`, e(L.AuditApprovals), len(rd.Approvals))
+	w(`<h3>9.2 %s%s</h3>`, e(L.AuditApprovals), e(paren(zh, fmt.Sprintf("%d", len(rd.Approvals)))))
 	if len(rd.Approvals) == 0 {
 		w(`<p class="sub">%s</p>`, e(L.NoApprovals))
 	} else {
@@ -1945,7 +1988,7 @@ font-size:13px;cursor:pointer}
 	for i, d := range L.DispItems {
 		scopeNote := ""
 		if i == 1 {
-			scopeNote = fmt.Sprintf("（%s）", e(strings.Join(rd.Scope, ", ")))
+			scopeNote = e(paren(zh, strings.Join(rd.Scope, ", ")))
 		}
 		w(`<li>%s%s</li>`, e(d), scopeNote)
 	}

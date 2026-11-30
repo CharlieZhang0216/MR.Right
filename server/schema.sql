@@ -453,3 +453,27 @@ CREATE TABLE IF NOT EXISTS notify_rate_buckets (
   tokens      double precision NOT NULL DEFAULT 0,
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
+
+-- ============ 迁移: 报告数据层翻译缓存 (2026-11-30 英文报告双语) ============
+-- ?lang=en 此前只切标签, 数据层(worker/planner 中文回写)原样漏进英文报告。
+-- 翻译按内容 sha256 缓存: 同一文本跨任务/跨导出只烧一次 token; 缓存键是
+-- 脱敏后文本(redact 之后才翻译), 明文秘密不落此表。无任务外键 —— 缓存
+-- 生命周期独立于任务(删任务不清缓存, 复用优先); 译文仍含汉字视为失败不入缓存。
+CREATE TABLE IF NOT EXISTS report_translations (
+  source_hash text PRIMARY KEY,           -- sha256(原文) hex
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  source      text NOT NULL,
+  translated  text NOT NULL,
+  model       text NOT NULL DEFAULT '',   -- 计量角色 report_translator
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE report_translations ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='report_translations' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON report_translations
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
