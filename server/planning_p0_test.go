@@ -534,3 +534,61 @@ func TestPlannerHardErrorStillFailsFast(t *testing.T) {
 		t.Fatalf("hard errors must fail fast without retry: %s %s calls=%d", status, result, calls)
 	}
 }
+
+// ★ P2-14: 截断决策容错(2026-11-30 demo-wealth 灰盒实测)。
+// v4-pro 把 6000 输出额度花在 reasoning+长 reasoning 字段上, JSON 在字符串
+// 中间被 max_tokens 拦腰截断 → "planner JSON invalid: unexpected end of JSON
+// input"。这与空决策同属「输出额度瞬态异常」, 不是任务失败: 已验证发现必须
+// 保留, 同轮有界重试一次(提醒压缩输出), 连续两次仍坏则降级 partial coverage。
+func TestPlannerTruncatedDecisionRetriesThenRecovers(t *testing.T) {
+	calls, executed := 0, 0
+	status, _ := runPlannerRounds(context.Background(), 1, 1, 0, 1, plannerRoundOps{
+		refresh: func() int { return 1 }, gaps: func() []string { return nil },
+		decide: func(round, limit int, notice string) (*plannerDecision, error) {
+			calls++
+			if calls == 1 {
+				return nil, fmt.Errorf(`planner JSON invalid: unexpected end of JSON input (raw={"done":false,"reasoning":"long...)`)
+			}
+			if calls == 2 {
+				if !strings.Contains(notice, "truncated") && !strings.Contains(notice, "shorter") {
+					t.Fatalf("retry must carry an explicit truncation notice, notice=%q", notice)
+				}
+			}
+			return &plannerDecision{intents: []plannerIntent{{Objective: "verify idor", Target: "a.test"}}}, nil
+		},
+		execute: func(int, *plannerDecision) error { executed++; return nil },
+	})
+	if status != "done" || calls != 2 || executed != 1 {
+		t.Fatalf("one truncated decision must not kill the task or burn a round: status=%s calls=%d executed=%d", status, calls, executed)
+	}
+}
+
+func TestPlannerRepeatedTruncationDegradesNotFail(t *testing.T) {
+	gaps := []string{"authz"}
+	status, result := runPlannerRounds(context.Background(), 1, 3, 0, 3, plannerRoundOps{
+		refresh: func() int { return 3 }, gaps: func() []string { return gaps },
+		decide: func(int, int, string) (*plannerDecision, error) {
+			return nil, fmt.Errorf("planner JSON invalid: unexpected end of JSON input (raw={\"done\":false)")
+		},
+		execute: func(int, *plannerDecision) error { t.Fatal("nothing to execute"); return nil },
+	})
+	if status != "stopped" || !strings.Contains(result, "partial coverage") || !strings.Contains(result, "authz") {
+		t.Fatalf("repeated truncation must degrade to partial coverage, not failed: %s %s", status, result)
+	}
+}
+
+// 非截断的格式坏(完整 JSON 但类型错)不重试 —— 重试同样结果, 立即 failed。
+func TestPlannerMalformedNonTruncatedStillFailsFast(t *testing.T) {
+	calls := 0
+	status, _ := runPlannerRounds(context.Background(), 1, 3, 0, 3, plannerRoundOps{
+		refresh: func() int { return 3 }, gaps: func() []string { return nil },
+		decide: func(int, int, string) (*plannerDecision, error) {
+			calls++
+			return nil, fmt.Errorf(`planner JSON invalid: json: cannot unmarshal string into Go struct field .done of type bool (raw={"done":"yes"})`)
+		},
+		execute: func(int, *plannerDecision) error { t.Fatal("no work"); return nil },
+	})
+	if status != "failed" || calls != 1 {
+		t.Fatalf("non-truncation malformed JSON must fail fast: %s calls=%d", status, calls)
+	}
+}

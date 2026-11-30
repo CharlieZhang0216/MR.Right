@@ -228,12 +228,13 @@ func runPlannerRounds(ctx context.Context, startRound, baseRounds, extend, ceili
 		if round > baseRounds && len(ops.gaps()) == 0 {
 			return "done", fmt.Sprintf("coverage frontier closed after %d rounds", round-1)
 		}
-		// ★ P2-13 长思考模型空决策容错(2026-11-30 冒烟实测): v4-pro 偶发
-		// 把输出额度全花在 reasoning 上, content 为空 → "returned no JSON"。
-		// 这是瞬态异常不是任务失败 —— worker 已验证的 critical 发现不该
-		// 被第二轮的一次空响应打成 failed。空响应在**同一轮内**有界重试一次
-		// (不烧轮次预算), 连续两次仍空则按预算耗尽口径收尾(已有发现保留)。
-		// 非空错误(401/网络硬失败)仍然立即 failed, 不吞错。
+		// ★ P2-13/P2-14 长思考模型输出额度容错(2026-11-30 实测): v4-pro 偶发
+		// 把额度全花在 reasoning 上 → content 为空, 或 JSON 在字符串中间被
+		// max_tokens 截断。两者都是瞬态异常不是任务失败 —— worker 已验证的
+		// critical 发现不该被一次坏响应打成 failed。坏响应在**同一轮内**有界
+		// 重试一次(不烧轮次预算, 提醒压缩输出), 连续两次仍坏则按预算耗尽口径
+		// 收尾(已有发现保留)。硬失败(401/网络)与完整但格式坏的 JSON 仍立即
+		// failed, 不吞错。
 		var decision *plannerDecision
 		var err error
 		for attempt := 0; ; attempt++ {
@@ -241,14 +242,18 @@ func runPlannerRounds(ctx context.Context, startRound, baseRounds, extend, ceili
 			if ctx.Err() != nil {
 				return "", ""
 			}
-			if err == nil || !isEmptyDecisionError(err) || attempt >= 1 {
+			if err == nil || !isTransientDecisionError(err) || attempt >= 1 {
 				break
 			}
-			notice = "\nSYSTEM: your previous response was empty (all output budget spent on thinking, no JSON emitted). Respond NOW with the JSON decision object only — keep reasoning minimal."
+			if isTruncatedDecisionError(err) {
+				notice = "\nSYSTEM: your previous response was truncated by the output token limit (JSON cut off mid-string). Respond NOW with the JSON decision object only — keep the reasoning field under 20 words, at most 2 intents, no prose outside JSON."
+			} else {
+				notice = "\nSYSTEM: your previous response was empty (all output budget spent on thinking, no JSON emitted). Respond NOW with the JSON decision object only — keep reasoning minimal."
+			}
 		}
 		if err != nil {
-			if isEmptyDecisionError(err) {
-				return "stopped", partialCoverageResult("planner produced empty decisions twice", ops.gaps())
+			if isTransientDecisionError(err) {
+				return "stopped", partialCoverageResult("planner produced empty/truncated decisions twice", ops.gaps())
 			}
 			return "failed", "planner llm error: " + err.Error()
 		}
@@ -397,7 +402,9 @@ Rules:
 Respond with ONLY a JSON object:
 {"done": false, "reasoning": "<short>", "intents": [{"objective": "<what to find out or verify>", "target": "<host or URL from scope>", "mode": "normal|deep"}], "summary": ""}
 or when finished:
-{"done": true, "reasoning": "<short>", "intents": [], "summary": "<what was achieved, key findings>"}`
+{"done": true, "reasoning": "<short>", "intents": [], "summary": "<what was achieved, key findings>"}
+
+OUTPUT BUDGET: your total output (thinking + JSON) is capped. Keep "reasoning" under 20 words and "summary" under 60 words; put details in intent objectives, not in reasoning. A truncated JSON kills the round — brevity is mandatory.`
 
 // isEmptyDecisionError: 识别「模型响应了但 content 为空/无 JSON」的瞬态异常。
 // 只匹配空输出两种形态(no JSON 且正文为空 / JSON invalid 且 raw 为空),
@@ -409,6 +416,25 @@ func isEmptyDecisionError(err error) bool {
 	msg := err.Error()
 	return strings.HasSuffix(msg, "planner returned no JSON: ") ||
 		strings.Contains(msg, "planner returned no JSON: \"\"")
+}
+
+// isTruncatedDecisionError: 识别「JSON 开了头但被 max_tokens 拦腰截断」。
+// 与空决策同属输出额度瞬态异常(P2-14, 2026-11-30 demo-wealth 实测):
+// v4-pro 把额度花在 reasoning + 超长 reasoning 字段上, JSON 在字符串中间
+// 被截 → "unexpected end of JSON input"。压缩输出后重试大概率恢复。
+// 完整但类型错的 JSON(如 done:"yes")不在此列 —— 重试同样结果, 立即失败。
+func isTruncatedDecisionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "planner JSON invalid:") &&
+		strings.Contains(msg, "unexpected end of JSON input")
+}
+
+// isTransientDecisionError: 空输出或截断 —— 同轮有界重试一次, 连续两次降级。
+func isTransientDecisionError(err error) bool {
+	return isEmptyDecisionError(err) || isTruncatedDecisionError(err)
 }
 
 func (s *Server) askPlanner(ctx context.Context, prov *llm.Pool, title, goal string, scope []string, situation string, round, maxRounds int) (*plannerDecision, error) {
