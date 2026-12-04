@@ -38,6 +38,8 @@ func (s *Server) Routes() http.Handler {
 	// 业务 API (JWT)
 	mux.HandleFunc("GET /api/tasks", s.requireAuth(s.listTasks))
 	mux.HandleFunc("POST /api/tasks", s.requireAuth(s.createTask))
+	// ★ 意图润色: 自然语言 → 规范化任务草案(只读建议, 不建任务不代答授权)
+	mux.HandleFunc("POST /api/tasks/polish", s.requireAuth(s.polishTask))
 	mux.HandleFunc("GET /api/tasks/{id}", s.requireAuth(s.getTask))
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.requireAuth(s.controlTask))
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.requireAuth(s.deleteTask))

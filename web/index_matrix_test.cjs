@@ -1567,3 +1567,98 @@ test('MTX-21: submitTask fallback budget matches the modal defaults', () => {
   assert.ok(/#nt-workers'\)\.value\|\|2\b/.test(src), 'workers fallback must be 2');
   assert.ok(/#nt-turns'\)\.value\|\|14\b/.test(src), 'turns fallback must be 14');
 });
+
+// ============================================================
+// MTX-22: 意图润色 (scope polish) 前端契约
+// 用户一句话意图 → POST /api/tasks/polish → 规范化草案回填表单。
+// 锁死: 入口存在、请求形状、回填只改建议字段、授权开关绝不代答、
+// 降级(polished=false)诚实提示而不是静默吞掉。
+// ============================================================
+
+test('MTX-22: new-task modal exposes the intent input and polish action', () => {
+  const c = ctxWith({}, ['openNewTaskModal']);
+  c.PRESET_SCOPES = [];
+  let body = '';
+  c.openModal = (o) => { body = o.body; };
+  vm.runInContext('openNewTaskModal', c)();
+  assert.ok(/id="nt-intent"/.test(body), 'intent textarea must exist in the new-task modal');
+  assert.ok(/polishIntent\(\)/.test(body), 'polish button must call polishIntent()');
+});
+
+test('MTX-22: polishIntent posts intent + scope hint and backfills only suggestion fields', () => {
+  const c = ctxWith({}, ['polishIntent']);
+  const fields = {
+    '#nt-intent': { value: '深度 web 渗透测试，灰盒，重点业务安全' },
+    '#nt-scope': { value: 'mr-range' },
+    '#nt-title': { value: '' },
+    '#nt-goal': { value: '' },
+    '#nt-rounds': { value: '5' },
+    '#nt-workers': { value: '2' },
+    '#nt-turns': { value: '14' },
+    '#nt-extend': { value: '2' },
+    '#nt-ack': { checked: false },
+    '#nt-preauth': { checked: false },
+    '#nt-authz-note': { value: 'AUTH-001' },
+  };
+  c.$ = (sel) => (sel in fields ? fields[sel] : null);
+  let sent = null;
+  c.api = async (path, opts) => {
+    sent = { path, body: JSON.parse(opts.body) };
+    return { polished: true, draft: {
+      title: '深度灰盒业务安全验证', goal: '规范化目标', scope: ['mr-range'],
+      budget: { max_rounds: 8, workers: 3, max_turns: 20, extend_rounds: 4 },
+      dropped: [], notes: 'n' } };
+  };
+  c.toast = () => {}; c.fieldErr = () => {}; c.refreshAuthGate = () => {};
+  c.hydrateIcons = () => {}; c.ic = () => ''; c.t = (s) => s;
+  return vm.runInContext('polishIntent', c)().then(() => {
+    assert.ok(sent && sent.path === '/api/tasks/polish', 'must POST /api/tasks/polish');
+    assert.equal(sent.body.intent, '深度 web 渗透测试，灰盒，重点业务安全', 'intent must be sent verbatim');
+    assert.deepEqual(sent.body.scope_hint, ['mr-range'], 'current scope must be sent as hint');
+    assert.equal(fields['#nt-title'].value, '深度灰盒业务安全验证', 'title must be backfilled');
+    assert.equal(fields['#nt-goal'].value, '规范化目标', 'goal must be backfilled');
+    assert.equal(fields['#nt-rounds'].value, '8', 'budget suggestion must be backfilled');
+    assert.equal(fields['#nt-workers'].value, '3', 'workers suggestion must be backfilled');
+    assert.equal(fields['#nt-turns'].value, '20', 'turns suggestion must be backfilled');
+    assert.equal(fields['#nt-extend'].value, '4', 'extend suggestion must be backfilled');
+    // 授权是人的显式决定: 润色绝不代答, 已有授权备注不得被抹掉。
+    assert.equal(fields['#nt-ack'].checked, false, 'polish must never tick the authorization acknowledgement');
+    assert.equal(fields['#nt-preauth'].checked, false, 'polish must never enable preauth writes');
+    assert.equal(fields['#nt-authz-note'].value, 'AUTH-001', 'existing authorization note must survive');
+  });
+});
+
+test('MTX-22: polishIntent surfaces honest degradation instead of silent no-op', () => {
+  const c = ctxWith({}, ['polishIntent']);
+  const fields = {
+    '#nt-intent': { value: '深度渗透' },
+    '#nt-scope': { value: 'mr-range' },
+    '#nt-title': { value: 'keep' }, '#nt-goal': { value: 'keep' },
+    '#nt-rounds': { value: '5' }, '#nt-workers': { value: '2' },
+    '#nt-turns': { value: '14' }, '#nt-extend': { value: '2' },
+  };
+  c.$ = (sel) => (sel in fields ? fields[sel] : null);
+  c.api = async () => ({ polished: false, reason: 'LLM not configured', draft: { title: '', goal: '深度渗透', scope: ['mr-range'], budget: { max_rounds: 5, workers: 2, max_turns: 14, extend_rounds: 2 }, dropped: [] } });
+  const toasts = [];
+  c.toast = (msg, type) => { toasts.push({ msg, type }); };
+  c.fieldErr = () => {}; c.refreshAuthGate = () => {}; c.hydrateIcons = () => {}; c.ic = () => ''; c.t = (s) => s;
+  return vm.runInContext('polishIntent', c)().then(() => {
+    assert.ok(toasts.some(x => x.type === 'warn' || x.type === 'err'), 'degradation must be visibly reported');
+    assert.equal(fields['#nt-title'].value, 'keep', 'degraded polish must not overwrite user fields with empty text');
+  });
+});
+
+test('MTX-22: polishIntent requires a non-empty intent before calling the API', () => {
+  const c = ctxWith({}, ['polishIntent']);
+  const fields = { '#nt-intent': { value: '   ' }, '#nt-scope': { value: 'mr-range' } };
+  c.$ = (sel) => (sel in fields ? fields[sel] : null);
+  let called = false;
+  c.api = async () => { called = true; return {}; };
+  const errs = [];
+  c.fieldErr = (id, msg) => { errs.push({ id, msg }); };
+  c.toast = () => {}; c.hydrateIcons = () => {}; c.ic = () => ''; c.t = (s) => s;
+  return vm.runInContext('polishIntent', c)().then(() => {
+    assert.equal(called, false, 'blank intent must not burn an LLM call');
+    assert.ok(errs.some(e => e.id === 'nt-intent'), 'blank intent must show a field error');
+  });
+});
