@@ -76,10 +76,17 @@ func (s *Server) internalRules(w http.ResponseWriter, r *http.Request) {
 // egress 默认拒绝一切出网, 仅放行命中该白名单的 host。
 // 与 traffic 归属同一假设: 同时只有一个 running 任务(多任务并发时取并集,
 // 语义为「任一运行中任务授权的目标都可达」——scope 由创建者负责, 且留痕可按任务审计)。
+//
+// ★ Skeptic 对照验证: 终态任务的 finding 重放需要短暂可达。持有未过期
+// skeptic_grants 的任务额外下发 —— scope 仍是该任务自己的(不扩权),
+// 授予显式、短时效(2min)、留痕可审计, 到期自动失效回到 fail-closed。
 func (s *Server) internalScopes(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	rows, err := s.pool.Query(ctx,
-		`SELECT id, scope FROM tasks WHERE status='running'`)
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, scope FROM tasks WHERE status='running'
+		UNION
+		SELECT t.id, t.scope FROM tasks t
+		WHERE EXISTS (SELECT 1 FROM skeptic_grants g WHERE g.task_id=t.id AND g.expires_at > now())`)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"tasks": []any{}})
 		return

@@ -48,6 +48,11 @@ type Server struct {
 	// trafficSearchBroken 是内容检索的故障注入开关(仅测试用)。
 	// 检索不可用时必须显式报错而不是返回空集, 该开关让这条诚实性契约可测。
 	trafficSearchBroken bool
+
+	// skepticProxyURL: Skeptic 对照验证重放所经的 egress 代理地址
+	// (MRRIGHT_SKEPTIC_PROXY, 如 http://egress:8791)。空 = 未配置,
+	// 重放诚实降级 needs_human, 绝不绕过 egress 直连目标。
+	skepticProxyURL string
 }
 
 func New(cfg Config) (*Server, error) {
@@ -85,10 +90,11 @@ func New(cfg Config) (*Server, error) {
 
 	s := &Server{
 		cfg: cfg, pool: pool, jwtKey: key,
-		planners:      map[string]context.CancelFunc{},
-		sandboxes:     map[string]string{},
-		activeIntents: map[string]map[string]time.Time{},
-		sseHub:        NewSSEHub(),
+		planners:        map[string]context.CancelFunc{},
+		sandboxes:       map[string]string{},
+		activeIntents:   map[string]map[string]time.Time{},
+		sseHub:          NewSSEHub(),
+		skepticProxyURL: os.Getenv("MRRIGHT_SKEPTIC_PROXY"),
 	}
 	go s.sseHub.run()
 	s.recoverOnStartup()

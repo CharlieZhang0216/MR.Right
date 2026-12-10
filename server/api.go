@@ -368,7 +368,7 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	// ★ P1-4: 结构化证据绑定一次查回(避免 N+1), 未绑定的发现回传空数组。
 	bindings := s.loadEvidenceBindings(r.Context(), id)
 	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, task_id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, evidence_version, created_at
+		`SELECT id, task_id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, evidence_version, skeptic_verdict, skeptic_reason, created_at
 		 FROM findings WHERE task_id=$1 ORDER BY created_at`, id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -377,12 +377,13 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var fid, ftask, intentID, title, sev, detail, ev, status, cnote string
+		var fid, ftask, intentID, title, sev, detail, ev, status, cnote, skReason string
 		var verified, contradicted bool
 		var corroborated *bool
+		var skVerdict *string
 		var evVersion int
 		var ts time.Time
-		if err := rows.Scan(&fid, &ftask, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &contradicted, &cnote, &evVersion, &ts); err != nil {
+		if err := rows.Scan(&fid, &ftask, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &contradicted, &cnote, &evVersion, &skVerdict, &skReason, &ts); err != nil {
 			continue
 		}
 		binds := bindings[fid]
@@ -396,6 +397,8 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 			"verified": verified, "corroborated": corroborated,
 			"contradicted": contradicted, "contradiction_note": cnote, "created_at": ts,
 			"evidence_version": evVersion, "evidence_bindings": binds,
+			// Skeptic 机器裁决(未跑过为 null, 前端不得伪造徽章)。
+			"skeptic_verdict": skVerdict, "skeptic_reason": skReason,
 		})
 	}
 	writeJSON(w, 200, out)

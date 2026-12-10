@@ -931,6 +931,13 @@ function severityBreakdown(counts, total){
 function stBadge(s){ const k=String(s||'created'); return `<span class="bdg ${ST_CLASS[k]||'b-plain'} ${k==='running'?'pulse':''}"><span class="dot"></span>${stLabel(k)}</span>`; }
 function trustBadge(f){
   const corr = f.corroborated;
+  // ★ Skeptic 机器裁决优先展示(比静态佐证更强: 重放+对照+稳定性三关)。
+  // 无 skeptic 结果时不得伪造徽章 —— 旧行为原样保持。
+  const sk = f.skeptic_verdict;
+  if(sk==='verified_tp') return `<span class="bdg b-ok" title="${esc(t('对照验证通过：攻击重放复现、干净对照无异常、重复稳定。机器裁决，最终判定仍由人工作出'))}">${ic('shield','ic ic-sm')}${t('对照验证通过')}</span>`;
+  if(sk==='verified_fp') return `<span class="bdg b-warn" title="${esc(t('对照验证未通过：重放未复现阳性特征，或对照同样出现异常。机器裁决，最终判定仍由人工作出'))}">${ic('alert','ic ic-sm')}${t('对照验证未通过')}</span>`;
+  if(sk==='needs_human') return `<span class="bdg b-plain" title="${esc(t('对照验证未能完成（目标不可达/被拦截/缺对照素材）。没测成不等于安全，需人工复核'))}">${ic('alert','ic ic-sm')}${t('需人工')}</span>`;
+  if(sk==='oscillating') return `<span class="bdg b-err" title="${esc(t('多次对照验证结论反复（真/假交替），平台不自动定案，需人工裁决'))}">${ic('alert','ic ic-sm')}${t('结论反复')}</span>`;
   if(f.contradicted) return `<span class="bdg b-err" title="${esc(t('证伪结论与流量留痕矛盾 — 漏洞可能真实存在，建议重测'))}">${ic('alert','ic ic-sm')}${t('与流量矛盾')}</span>`;
   if(corr===true) return `<span class="bdg b-ok" title="${esc(t('控制面 egress 流量留痕证实相关请求真实发生'))}">${ic('shield','ic ic-sm')}${t('已佐证')}</span>`;
   if(f.verified)  return `<span class="bdg b-acc" title="${esc(t('证据声称与实际命令输出交叉命中'))}">${ic('check','ic ic-sm')}${t('执行器验证')}</span>`;
@@ -2306,6 +2313,9 @@ function renderFindingDrawer(f, meta){
             <span class="bdg b-err">${ic('alert','ic ic-sm')}${t('与流量矛盾')}</span>
             <span class="dim">${t('证伪结论与 egress 留痕矛盾 — 漏洞可能真实存在，建议重测')}</span></div>
             ${f.contradiction_note?`<pre style="background:var(--bg);border:1px solid var(--bd);border-radius:var(--r-md);padding:var(--sp-2);font-family:var(--mono);font-size:11px;white-space:pre-wrap;word-break:break-all">${esc(f.contradiction_note)}</pre>`:''}`:''}
+          ${f.skeptic_verdict?`<div class="row" style="gap:var(--sp-2)">
+            ${trustBadge(f)}
+            <span class="dim">${esc(f.skeptic_reason||'')}</span></div>`:''}
         </div>
         ${f.intent_id?`<div class="sec-t">${t('来源')}</div><p class="dim mono">${t('意图')} ${esc(f.intent_id)}</p>`:''}
       </div>
@@ -2313,6 +2323,9 @@ function renderFindingDrawer(f, meta){
         ${(f.evidence_bindings||[]).length
           ? `<button class="btn" onclick="openRetestModal('${f.id}')" title="${esc(retestNotice())}">${ic('refresh','ic ic-sm')}${t('重测')}</button>`
           : `<button class="btn" disabled title="${esc(t('先绑定至少一条流量证据，重测才能复现同样的请求'))}">${ic('refresh','ic ic-sm')}${t('重测')}</button>`}
+        ${(f.evidence_bindings||[]).length
+          ? `<button class="btn" onclick="runSkeptic('${f.id}')" title="${esc(skepticNotice())}">${ic('shield','ic ic-sm')}${t('对照验证')}</button>`
+          : `<button class="btn" disabled title="${esc(t('先绑定至少一条流量证据（建议含基线对照），才能运行对照验证'))}">${ic('shield','ic ic-sm')}${t('对照验证')}</button>`}
         ${f.status==='open'
           ? `<button class="btn btn-ok" onclick="patchFindingStatus('${f.id}','confirmed')">${ic('check','ic ic-sm')}${t('标记已确认')}</button>
              <button class="btn" onclick="patchFindingStatus('${f.id}','false_positive')">${ic('x','ic ic-sm')}${t('标记误报')}</button>`
@@ -2360,6 +2373,20 @@ function evidenceSummary(binds){
 /* retestNotice: 重测的判定权归属声明。任何重测入口都必须带上它。 */
 function retestNotice(){
   return t('平台只记录重测过程，不自动判定「已修复 / 仍存在」。没复现不等于已修复：前置条件、凭据或目标状态都可能导致复现失败，请对比重测证据后人工判定。');
+}
+/* skepticNotice: 对照验证的判定权归属声明。机器三关裁决 ≠ 人工定案。 */
+function skepticNotice(){
+  return t('对照验证会经 egress 重放攻击请求并跑干净对照：重放复现 + 对照无异常 + 重复稳定，三关全过才标「对照验证通过」。这是机器裁决，不改人工状态；没测成会标「需人工」，绝不冒充安全。最终判定仍由人工作出。');
+}
+/* runSkeptic: 发起对照验证并刷新抽屉展示持久化裁决。 */
+async function runSkeptic(fid){
+  toast(t('对照验证运行中…'),'info',1600);
+  try{
+    const r=await api(`/api/findings/${fid}/skeptic`,{method:'POST',body:JSON.stringify({})});
+    const label={verified_tp:t('对照验证通过'),verified_fp:t('对照验证未通过'),needs_human:t('需人工'),oscillating:t('结论反复')}[r.verdict]||r.verdict;
+    toast(t('对照验证：{v}',{v:label}), r.verdict==='verified_tp'?'ok':r.verdict==='verified_fp'?'warn':'info', 4200);
+    await refreshFindingDrawer(fid);
+  }catch(e){ toast(t('对照验证失败：{msg}',{msg:e.message||String(e)}),'err'); }
 }
 function renderEvidenceChain(f){
   const binds=f.evidence_bindings||[];

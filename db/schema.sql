@@ -370,6 +370,39 @@ CREATE TABLE IF NOT EXISTS finding_retests (
 );
 CREATE INDEX IF NOT EXISTS finding_retests_idx ON finding_retests(finding_id, created_at);
 
+-- ============ 迁移: Skeptic 确定性对照验证 ============
+-- 与 corroborate(查留痕里有没有)互补: 重放还成立吗 + 干净对照不成立吗 +
+-- 重复稳定吗。三关全过才 verified_tp; 可重放但未确认/对照脏 = verified_fp;
+-- 不可重放 = needs_human(没测成 ≠ 安全)。裁决只写 skeptic_* 列,
+-- 绝不触碰人工裁决字段 status; 振荡(tp/fp 交替)不自动定案。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS skeptic_verdict text;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS skeptic_reason  text NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS skeptic_probes  int  NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS skeptic_at      timestamptz;
+
+CREATE TABLE IF NOT EXISTS finding_skeptic_runs (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  finding_id  text NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+  verdict     text NOT NULL,
+  reason      text NOT NULL DEFAULT '',
+  probes      int  NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS finding_skeptic_runs_idx ON finding_skeptic_runs(finding_id, created_at);
+
+-- 重放期 scope 授予: 终态任务的 finding 重放需要短暂可达。显式、短时效、
+-- 留痕可审计; scope 仍是任务自己的(不扩权), 到期自动失效回到 fail-closed。
+CREATE TABLE IF NOT EXISTS skeptic_grants (
+  id          text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  task_id     text NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  finding_id  text NOT NULL DEFAULT '',
+  expires_at  timestamptz NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS skeptic_grants_task_idx ON skeptic_grants(task_id, expires_at);
+
 -- ============ 迁移: 多模型池 (P2-6) ============
 -- 单 provider 时一次 401(密钥失效)/402(余额耗尽) 会让整轮任务直接失败, 而这两类
 -- 错误重试永远不会好。池按链序 failover: 硬失败首触熔断 + 冷却, 瞬态退避重试。

@@ -1662,3 +1662,66 @@ test('MTX-22: polishIntent requires a non-empty intent before calling the API', 
     assert.ok(errs.some(e => e.id === 'nt-intent'), 'blank intent must show a field error');
   });
 });
+
+// ============================================================
+// MTX-23: Skeptic 对照验证前端契约
+// 后端三关裁决(verified_tp/verified_fp/needs_human/oscillating)必须在 UI
+// 上可区分、可解释; Skeptic 徽章不得冒充人工裁决; 无证据时入口诚实禁用。
+// ============================================================
+
+test('MTX-23: trustBadge renders skeptic verdicts as distinct, explained badges', () => {
+  const c = ctxWith({}, ['trustBadge']);
+  const render = (f) => vm.runInContext('trustBadge', c)(f);
+  const tp = render({ skeptic_verdict: 'verified_tp' });
+  assert.ok(/对照验证通过/.test(tp), 'verified_tp must read as control-verified');
+  const fp = render({ skeptic_verdict: 'verified_fp' });
+  assert.ok(/对照验证未通过/.test(fp), 'verified_fp must be visibly distinct from tp');
+  assert.notEqual(tp, fp, 'tp and fp must not render identically');
+  const nh = render({ skeptic_verdict: 'needs_human' });
+  assert.ok(/需人工/.test(nh), 'needs_human must say a human is required, not "safe"');
+  const osc = render({ skeptic_verdict: 'oscillating' });
+  assert.ok(/反复/.test(osc), 'oscillating must read as flip-flopping, never auto-resolved');
+  // 无 skeptic 结果时不得伪造徽章(旧行为保持)。
+  const none = render({ corroborated: true });
+  assert.ok(!/对照验证/.test(none), 'no skeptic run must not invent a skeptic badge');
+});
+
+test('MTX-23: finding drawer exposes skeptic action gated on bound evidence', () => {
+  const c = evCtx(['renderFindingDrawer', 'skepticNotice', 'trustBadge']);
+  c.fmtFull = () => '2026-01-01';
+  c.CUR.view = 'task_detail';
+  let html = '';
+  c.$ = () => ({ set innerHTML(v) { html = v; }, get innerHTML() { return html; } });
+  c.document = { body: { style: {} } };
+  const withEv = { id: 'f1', task_id: 't1', title: 'x', severity: 'high', status: 'open', evidence: 'e', evidence_bindings: [{ traffic_id: 1, role: 'proof' }] };
+  vm.runInContext('renderFindingDrawer', c)(withEv, null);
+  assert.ok(/runSkeptic\('f1'\)/.test(html), 'skeptic button must call runSkeptic with the finding id');
+  assert.ok(/skepticNotice/.test(declaration('renderFindingDrawer')), 'skeptic entry must carry the adjudication-boundary notice');
+  html = '';
+  const noEv = { id: 'f2', task_id: 't1', title: 'y', severity: 'low', status: 'open', evidence: '', evidence_bindings: [] };
+  vm.runInContext('renderFindingDrawer', c)(noEv, null);
+  assert.ok(/disabled/.test(html), 'without bound evidence the skeptic entry must be honestly disabled');
+});
+
+test('MTX-23: runSkeptic posts to the skeptic endpoint and refreshes the drawer', () => {
+  const c = ctxWith({}, ['runSkeptic']);
+  let sent = null;
+  c.api = async (path, opts) => { sent = { path, method: opts && opts.method }; return { verdict: 'verified_tp', reason: 'r' }; };
+  let refreshed = null;
+  c.refreshFindingDrawer = async (fid) => { refreshed = fid; };
+  const toasts = [];
+  c.toast = (msg, type) => { toasts.push({ msg, type }); };
+  c.t = (s, vars) => (vars ? s.replace(/\{(\w+)\}/g, (_, k) => vars[k]) : s);
+  c.ic = () => '';
+  return vm.runInContext('runSkeptic', c)('f9').then(() => {
+    assert.ok(sent && sent.path === '/api/findings/f9/skeptic' && sent.method === 'POST', 'must POST the skeptic endpoint');
+    assert.equal(refreshed, 'f9', 'drawer must refresh to show the persisted verdict');
+    assert.ok(toasts.length > 0, 'verdict must be surfaced to the user');
+  });
+});
+
+test('MTX-23: skepticNotice states the adjudication boundary (machine verdict, human decision)', () => {
+  const src = declaration('skepticNotice');
+  assert.ok(/人工/.test(src), 'notice must say the final adjudication stays human');
+  assert.ok(/重放|对照/.test(src), 'notice must explain what skeptic actually does');
+});

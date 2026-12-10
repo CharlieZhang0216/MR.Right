@@ -57,6 +57,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/findings/{id}/evidence", s.requireAuth(s.bindFindingEvidence))
 	mux.HandleFunc("DELETE /api/findings/{id}/evidence/{traffic_id}", s.requireAuth(s.unbindFindingEvidence))
 	mux.HandleFunc("POST /api/findings/{id}/retest", s.requireAuth(s.retestFinding))
+	// ★ Skeptic 确定性对照验证: 机器裁决只写 skeptic_* 列, 人工 status 不动
+	mux.HandleFunc("POST /api/findings/{id}/skeptic", s.requireAuth(s.skepticVerify))
+	mux.HandleFunc("GET /api/findings/{id}/skeptic", s.requireAuth(s.skepticHistory))
 	mux.HandleFunc("GET /api/approvals", s.requireAuth(s.listApprovals))
 	mux.HandleFunc("POST /api/approvals/{id}/decision", s.requireAuth(s.decideApproval))
 	mux.HandleFunc("GET /api/rules", s.requireAuth(s.listRules))

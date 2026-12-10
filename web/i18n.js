@@ -244,6 +244,21 @@ window.I18N_EN = {
   "失败": "Failed",
 
   // ---- trust badges ----
+  // Skeptic control verification (machine verdict; human adjudication untouched)
+  "对照验证": "Control verification",
+  "对照验证通过": "Control-verified",
+  "对照验证未通过": "Control check failed",
+  "需人工": "Needs human",
+  "结论反复": "Flip-flopping",
+  "对照验证通过：攻击重放复现、干净对照无异常、重复稳定。机器裁决，最终判定仍由人工作出": "Control-verified: attack replayed, clean control stayed clean, repeats stable. Machine verdict — final adjudication stays human",
+  "对照验证未通过：重放未复现阳性特征，或对照同样出现异常。机器裁决，最终判定仍由人工作出": "Control check failed: replay did not reproduce the signal, or the control showed it too. Machine verdict — final adjudication stays human",
+  "对照验证未能完成（目标不可达/被拦截/缺对照素材）。没测成不等于安全，需人工复核": "Control verification incomplete (target unreachable / blocked / no control material). Not tested ≠ safe — human review required",
+  "多次对照验证结论反复（真/假交替），平台不自动定案，需人工裁决": "Verdicts flip-flop across runs (TP/FP alternating); no auto-resolution — human adjudication required",
+  "先绑定至少一条流量证据（建议含基线对照），才能运行对照验证": "Bind at least one traffic record (a baseline control is recommended) before running control verification",
+  "对照验证会经 egress 重放攻击请求并跑干净对照：重放复现 + 对照无异常 + 重复稳定，三关全过才标「对照验证通过」。这是机器裁决，不改人工状态；没测成会标「需人工」，绝不冒充安全。最终判定仍由人工作出。": "Control verification replays the attack via egress and runs a clean control: reproduced signal + clean control + stable repeats — all three gates must pass for Control-verified. Machine verdict only; human status is untouched. Incomplete runs are marked Needs human, never safe. Final adjudication stays human.",
+  "对照验证运行中…": "Running control verification…",
+  "对照验证：{v}": "Control verification: {v}",
+  "对照验证失败：{msg}": "Control verification failed: {msg}",
   "已佐证": "Corroborated",
   "执行器验证": "Executor-verified",
   "流量不符": "Traffic mismatch",

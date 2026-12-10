@@ -41,6 +41,8 @@ services:
       MRRIGHT_PG_DSN: "postgres://mrright:${MRRIGHT_PG_PASSWORD:-mrright-dev}@postgres:5432/mrright?sslmode=disable"
       MRRIGHT_INTERNAL_TOKEN: "${MRRIGHT_INTERNAL_TOKEN}"
       MRRIGHT_EGRESS_TOKEN: "${MRRIGHT_EGRESS_TOKEN:?set a separate egress traffic credential or use dev.sh}"
+      # Skeptic 对照验证重放经 egress(任务身份 + scope fail-closed, 不直连目标)
+      MRRIGHT_SKEPTIC_PROXY: "${MRRIGHT_SKEPTIC_PROXY:-http://egress:8791}"
       MRRIGHT_NET: mrright-runner-net
       DOCKER_HOST: "unix:///var/run/docker.sock"
       # 中和 ~/.docker/config.json proxies 注入的宿主代理(127.0.0.1:7890 容器内不可达):
