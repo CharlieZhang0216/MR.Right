@@ -60,6 +60,9 @@ func (s *Server) Routes() http.Handler {
 	// ★ Skeptic 确定性对照验证: 机器裁决只写 skeptic_* 列, 人工 status 不动
 	mux.HandleFunc("POST /api/findings/{id}/skeptic", s.requireAuth(s.skepticVerify))
 	mux.HandleFunc("GET /api/findings/{id}/skeptic", s.requireAuth(s.skepticHistory))
+	// ★ 哈希链审计账本: 裁决类事件可核验(篡改/截断/重写检出)
+	mux.HandleFunc("GET /api/audit/verify", s.requireAuth(s.auditVerify))
+	mux.HandleFunc("GET /api/audit/head", s.requireAuth(s.auditHead))
 	mux.HandleFunc("GET /api/approvals", s.requireAuth(s.listApprovals))
 	mux.HandleFunc("POST /api/approvals/{id}/decision", s.requireAuth(s.decideApproval))
 	mux.HandleFunc("GET /api/rules", s.requireAuth(s.listRules))

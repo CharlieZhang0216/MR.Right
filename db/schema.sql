@@ -403,6 +403,22 @@ CREATE TABLE IF NOT EXISTS skeptic_grants (
 );
 CREATE INDEX IF NOT EXISTS skeptic_grants_task_idx ON skeptic_grants(task_id, expires_at);
 
+-- ============ 迁移: 哈希链审计账本 (借鉴 Luffy ledger, ADR D6 同构) ============
+-- 裁决类事件的追加日志: 改单条→hash 不符; 重排/抽条→prev_hash 断链;
+-- 末尾截断/前向重写→Ed25519 签名头(settings['audit.head'])验不过。
+-- 链只追加, 无修改/删除接口。seq 显式分配(advisory lock 串行化)。
+CREATE TABLE IF NOT EXISTS audit_chain (
+  seq        bigint PRIMARY KEY,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  task_id    text NOT NULL DEFAULT '',
+  kind       text NOT NULL,
+  payload    jsonb NOT NULL,
+  prev_hash  text NOT NULL,
+  hash       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS audit_chain_task_idx ON audit_chain(task_id, seq);
+
 -- ============ 迁移: 多模型池 (P2-6) ============
 -- 单 provider 时一次 401(密钥失效)/402(余额耗尽) 会让整轮任务直接失败, 而这两类
 -- 错误重试永远不会好。池按链序 failover: 硬失败首触熔断 + 冷却, 瞬态退避重试。

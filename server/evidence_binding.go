@@ -119,6 +119,14 @@ func (s *Server) bindFindingEvidence(w http.ResponseWriter, r *http.Request) {
 		"msg": "evidence bound", "finding_id": fid, "traffic_id": req.TrafficID,
 		"role": req.Role, "evidence_version": version,
 	})
+	// 幂等重绑(证据链无实际变化)不入审计链, 避免噪声; 实际变化必须留痕。
+	if !unchanged {
+		action := "bind"
+		if existing {
+			action = "rebind"
+		}
+		s.auditEvidenceBinding(ctx, taskID, fid, req.TrafficID, req.Role, action)
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "position": pos, "evidence_version": version})
 }
 
@@ -160,6 +168,8 @@ func (s *Server) unbindFindingEvidence(w http.ResponseWriter, r *http.Request) {
 	s.logActivity(ctx, taskID, "", "system", map[string]any{
 		"msg": "evidence unbound", "finding_id": fid, "traffic_id": tid, "evidence_version": version,
 	})
+	trafficID, _ := strconv.ParseInt(tid, 10, 64)
+	s.auditEvidenceBinding(ctx, taskID, fid, trafficID, "", "unbind")
 	writeJSON(w, 200, map[string]any{"ok": true, "evidence_version": version})
 }
 

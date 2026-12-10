@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -211,6 +212,72 @@ func skepticControlDirty(orig, baseline, control skepticResponse) bool {
 	return false
 }
 
+// skepticSessionLoss: 会话丢失形态判定(通用, 只看状态码) ——
+// 原证据 2xx(带登录态), 重放拿 401/403。traffic 表没有 headers 列,
+// 重放还原不了原始 Authorization/Cookie, 无法区分「缺会话」与
+// 「访问控制已修复」→ 必须 needs_human, 绝不判 verified_fp 冒充安全。
+// 原本就是 401/403 的证据(阴性证明类)不受影响。
+func skepticSessionLoss(orig, replay skepticResponse) bool {
+	return orig.Code/100 == 2 && (replay.Code == 401 || replay.Code == 403)
+}
+
+// ---------- 时间差 oracle(时间盲注类, 借鉴 Luffy _replay_time_based) ----------
+
+// skepticTimeObservation: 纯函数时间差判定。
+//   - confirm       = (攻击延迟 − 对照延迟) ≥ 期望延迟 − 容差
+//   - stable        = 全部重复与首次一致(容差内)
+//   - control_clean = 对照延迟 ≤ 正常参照 + 容差
+//
+// normalMS 是证据自身记录的正常延迟(traffic.duration_ms 的对照参照)。
+// normalMS ≤ 0 时没有事实参照 —— 不伪造 clean(ControlClean=false),
+// 由 handler 降级 needs_human。绝不拿对照自身当参照(循环论证)。
+func skepticTimeObservation(testDelays []float64, controlMS, normalMS, expectedMS, tolMS float64) skepticObservation {
+	obs := skepticObservation{Reproducible: len(testDelays) > 0}
+	if len(testDelays) == 0 {
+		return obs
+	}
+	first := testDelays[0]
+	obs.Stable = true
+	for _, d := range testDelays[1:] {
+		if math.Abs(d-first) > tolMS {
+			obs.Stable = false
+		}
+	}
+	obs.Confirm = (first - controlMS) >= (expectedMS - tolMS)
+	obs.ControlClean = normalMS > 0 && controlMS <= normalMS+tolMS
+	return obs
+}
+
+// clampSkepticDelayMS: 期望注入延迟钳制(0=标记模式; 上限 10s ——
+// 不允许调用方传天文数字把重放变成 DoS)。
+func clampSkepticDelayMS(ms int) int {
+	if ms <= 0 {
+		return 0
+	}
+	if ms > 10000 {
+		return 10000
+	}
+	return ms
+}
+
+// clampSkepticToleranceMS: 抖动容差(默认 200ms, 上限不超过期望延迟,
+// 硬上限 2s)。负数/零归一默认。
+func clampSkepticToleranceMS(ms, delayMS int) int {
+	if ms <= 0 {
+		ms = 200
+	}
+	if ms > delayMS {
+		ms = delayMS
+	}
+	if ms > 2000 {
+		ms = 2000
+	}
+	if ms < 1 {
+		ms = 1
+	}
+	return ms
+}
+
 // clampSkepticProbes: 重放次数有界(默认 2, 区间 1-5) ——
 // 不允许调用方传 999 把靶机打爆(通用护栏, 不放宽)。
 func clampSkepticProbes(n int) int {
@@ -239,9 +306,10 @@ type skepticResult struct {
 // skepticProxyOutcome: 一次重放的结果。blocked 区分「代理拦截」与
 // 「目标真实响应」—— 被拦是链路问题(needs_human), 不是目标的安全信号。
 type skepticProxyOutcome struct {
-	resp    skepticResponse
-	blocked bool // 代理拒绝(407/403-policy/502-upstream)或传输失败
-	note    string
+	resp      skepticResponse
+	blocked   bool // 代理拒绝(407/403-policy/502-upstream)或传输失败
+	note      string
+	elapsedMS float64 // 请求耗时(时间差 oracle 用; 含代理转发开销)
 }
 
 // skepticProxyReplay: 用任务凭据经 egress 代理重放一条请求。
@@ -267,31 +335,34 @@ func (s *Server) skepticProxyReplay(ctx context.Context, taskID string, req skep
 	if req.Body != "" {
 		out.Header.Set("Content-Type", "application/json")
 	}
+	// 时间差 oracle 需要真实耗时; 上限覆盖最大期望延迟(10s)+余量。
 	client := &http.Client{
-		Timeout:   15 * time.Second,
+		Timeout:   30 * time.Second,
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
 		// 与 egress/worker 同语义: 第一跳即证据, 不替目标跟随重定向。
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	start := time.Now()
 	resp, err := client.Do(out)
 	if err != nil {
 		return skepticProxyOutcome{blocked: true, note: "replay transport failed: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	elapsed := float64(time.Since(start).Microseconds()) / 1000.0
 	r := skepticResponse{Code: resp.StatusCode, Body: string(rb)}
 	// 代理自身拒绝的响应形态(cmd/egress handleHTTP): 407 凭据缺失/非法、
 	// 403 "blocked by egress policy"、502 "egress upstream error"。
 	// 目标真实返回的 403/502 不带这些标记, 不受影响。
 	switch {
 	case resp.StatusCode == http.StatusProxyAuthRequired:
-		return skepticProxyOutcome{resp: r, blocked: true, note: "proxy rejected task credentials"}
+		return skepticProxyOutcome{resp: r, blocked: true, note: "proxy rejected task credentials", elapsedMS: elapsed}
 	case resp.StatusCode == http.StatusForbidden && strings.Contains(r.Body, "blocked by egress policy"):
-		return skepticProxyOutcome{resp: r, blocked: true, note: "blocked by egress scope policy"}
+		return skepticProxyOutcome{resp: r, blocked: true, note: "blocked by egress scope policy", elapsedMS: elapsed}
 	case resp.StatusCode == http.StatusBadGateway && strings.Contains(r.Body, "egress upstream error"):
-		return skepticProxyOutcome{resp: r, blocked: true, note: "egress could not reach target"}
+		return skepticProxyOutcome{resp: r, blocked: true, note: "egress could not reach target", elapsedMS: elapsed}
 	}
-	return skepticProxyOutcome{resp: r}
+	return skepticProxyOutcome{resp: r, elapsedMS: elapsed}
 }
 
 // skepticShellQuote: 把重放请求渲染成 curl 命令文本, 供 guard 规则求值。
@@ -348,6 +419,7 @@ func (s *Server) grantSkepticScope(ctx context.Context, taskID, fid string) (str
 	s.logActivity(ctx, taskID, "", "system", map[string]any{
 		"msg": "skeptic scope granted (2min, task scope only)", "finding_id": fid, "grant_id": id,
 	})
+	s.auditSkepticGrant(ctx, taskID, fid, id, "grant")
 	return id, nil
 }
 
@@ -355,10 +427,13 @@ func (s *Server) revokeSkepticScope(ctx context.Context, taskID, grantID string)
 	if grantID == "" {
 		return
 	}
+	var fid string
+	_ = s.pool.QueryRow(ctx, `SELECT finding_id FROM skeptic_grants WHERE id=$1`, grantID).Scan(&fid)
 	_, _ = s.pool.Exec(ctx, `DELETE FROM skeptic_grants WHERE id=$1`, grantID)
 	s.logActivity(ctx, taskID, "", "system", map[string]any{
 		"msg": "skeptic scope revoked", "grant_id": grantID,
 	})
+	s.auditSkepticGrant(ctx, taskID, fid, grantID, "revoke")
 }
 
 // ---------- handler ----------
@@ -368,9 +443,16 @@ func (s *Server) revokeSkepticScope(ctx context.Context, taskID, grantID string)
 func (s *Server) skepticVerify(w http.ResponseWriter, r *http.Request) {
 	fid := r.PathValue("id")
 	req, _ := decode[struct {
-		Probes int `json:"probes"`
+		Probes      int  `json:"probes"`
+		TimeBased   bool `json:"time_based"`
+		DelayMS     int  `json:"delay_ms"`
+		ToleranceMS int  `json:"tolerance_ms"`
 	}](r)
 	probes := clampSkepticProbes(req.Probes)
+	// 时间差 oracle: time_based 且期望延迟 >0 才启用(否则标记模式)。
+	delayMS := clampSkepticDelayMS(req.DelayMS)
+	timeMode := req.TimeBased && delayMS > 0
+	tolMS := clampSkepticToleranceMS(req.ToleranceMS, delayMS)
 	ctx := r.Context()
 	taskID, err := s.findingTask(ctx, fid)
 	if err != nil {
@@ -452,6 +534,8 @@ func (s *Server) skepticVerify(w http.ResponseWriter, r *http.Request) {
 	obs := skepticObservation{Reproducible: true}
 	var reasons []string
 	confirmCount := 0
+	var testDelays []float64
+	sessionLoss := false
 	for i := 0; i < probes; i++ {
 		out := s.skepticProxyReplay(ctx, taskID, proof)
 		if out.blocked {
@@ -459,9 +543,21 @@ func (s *Server) skepticVerify(w http.ResponseWriter, r *http.Request) {
 			reasons = append(reasons, out.note)
 			continue
 		}
+		testDelays = append(testDelays, out.elapsedMS)
+		if skepticSessionLoss(orig, out.resp) {
+			sessionLoss = true
+		}
 		if skepticSignalMatches(orig, out.resp) {
 			confirmCount++
 		}
+	}
+	// ★ 会话硬化: 原证据 2xx 而重放拿 401/403 —— 缺会话与访问控制修复
+	// 无法区分, 没测成必须 needs_human, 绝不判 verified_fp 冒充安全。
+	if sessionLoss {
+		reason := "replay got an auth challenge (401/403) while the recorded evidence was 2xx — the original session/credentials cannot be restored from the traffic log; cannot distinguish session loss from an access-control fix"
+		s.persistSkeptic(ctx, taskID, fid, skepticResult{Verdict: "needs_human", Reason: reason, Probes: probes})
+		writeJSON(w, 200, skepticResult{Verdict: "needs_human", Reason: reason, Probes: probes})
+		return
 	}
 	obs.Confirm = confirmCount > 0
 	obs.Stable = confirmCount == probes
@@ -486,10 +582,30 @@ func (s *Server) skepticVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, skepticResult{Verdict: "needs_human", Reason: reason, Probes: probes + 1})
 		return
 	}
-	obs.ControlClean = !skepticControlDirty(orig, baseResp, ctrlOut.resp)
 
-	verdict := skepticVerdict(obs)
-	reason := fmt.Sprintf("attack replay %d/%d confirmed, stable=%v, control_clean=%v", confirmCount, probes, obs.Stable, obs.ControlClean)
+	var verdict, reason string
+	if timeMode {
+		// 时间差 oracle: 正常延迟参照取自证据记录(对照绑定的 duration_ms
+		// 优先, 否则攻击证据自身记录减去期望注入延迟不可靠 → 用对照绑定)。
+		// 无事实参照时 skepticTimeObservation 给 ControlClean=false →
+		// 这里显式降级 needs_human, 不伪造 clean。
+		normalMS := s.skepticNormalLatency(ctx, baseline)
+		tobs := skepticTimeObservation(testDelays, ctrlOut.elapsedMS, normalMS, float64(delayMS), float64(tolMS))
+		tobs.Reproducible = obs.Reproducible
+		if normalMS <= 0 {
+			reason := fmt.Sprintf("time-based oracle ran (test %.0fms vs control %.0fms, expected %dms) but no recorded normal-latency reference exists — bind a baseline request with duration_ms to enable clean-control judgment", testDelays[0], ctrlOut.elapsedMS, delayMS)
+			s.persistSkeptic(ctx, taskID, fid, skepticResult{Verdict: "needs_human", Reason: reason, Probes: probes + 1})
+			writeJSON(w, 200, skepticResult{Verdict: "needs_human", Reason: reason, Probes: probes + 1})
+			return
+		}
+		verdict = skepticVerdict(tobs)
+		reason = fmt.Sprintf("time-based: test %.0fms vs control %.0fms (expected %dms ±%dms, normal ref %.0fms), confirm=%v stable=%v control_clean=%v",
+			testDelays[0], ctrlOut.elapsedMS, delayMS, tolMS, normalMS, tobs.Confirm, tobs.Stable, tobs.ControlClean)
+	} else {
+		obs.ControlClean = !skepticControlDirty(orig, baseResp, ctrlOut.resp)
+		verdict = skepticVerdict(obs)
+		reason = fmt.Sprintf("attack replay %d/%d confirmed, stable=%v, control_clean=%v", confirmCount, probes, obs.Stable, obs.ControlClean)
+	}
 	// 振荡: 历史 tp/fp 交替达上限 → 不自动定案, 判定权留给人。
 	history := s.skepticRunHistory(ctx, fid)
 	if skepticOscillates(append(history, verdict), skepticOscillationCap) {
@@ -499,6 +615,20 @@ func (s *Server) skepticVerify(w http.ResponseWriter, r *http.Request) {
 	res := skepticResult{Verdict: verdict, Reason: reason, Probes: probes + 1}
 	s.persistSkeptic(ctx, taskID, fid, res)
 	writeJSON(w, 200, res)
+}
+
+// skepticNormalLatency: 时间差 oracle 的正常延迟参照 —— 取自绑定的
+// baseline 请求记录的 duration_ms(事实来源)。无 baseline 或记录为 0
+// 时返回 0(无参照), 由调用方降级 needs_human, 不伪造。
+func (s *Server) skepticNormalLatency(ctx context.Context, baseline *evidenceBinding) float64 {
+	if baseline == nil {
+		return 0
+	}
+	var ms int64
+	if err := s.pool.QueryRow(ctx, `SELECT duration_ms FROM traffic WHERE id=$1`, baseline.TrafficID).Scan(&ms); err != nil {
+		return 0
+	}
+	return float64(ms)
 }
 
 // skepticRequestFromTraffic: 从留痕还原重放请求。host 列是事实来源,
@@ -535,6 +665,8 @@ func (s *Server) persistSkeptic(ctx context.Context, taskID, fid string, res ske
 		"verdict": res.Verdict, "reason": res.Reason, "probes": res.Probes,
 		"adjudication": "machine verdict only — human status is untouched",
 	})
+	// 裁决入审计链, 带证据内容摘要 —— 事后改证据文本即可被发现。
+	s.auditSkepticVerdict(ctx, taskID, fid, res)
 }
 
 // skepticRunHistory: 该发现的历史裁决(旧→新), 供振荡检测。

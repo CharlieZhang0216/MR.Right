@@ -149,6 +149,100 @@ func TestSkepticReflectedMarkupControl(t *testing.T) {
 	}
 }
 
+// ★ 会话硬化(Luffy 对比暴露的误判面): 原证据 2xx(带登录态), 重放拿
+// 401/403 —— 无法区分「缺会话」与「访问控制已修复」。traffic 表没有
+// headers 列, 重放还原不了原始 Authorization/Cookie, 因此这种情形必须
+// needs_human(没测成), 绝不能判 verified_fp(冒充安全)。
+// 通用规则: 只看状态码形态, 零靶机/漏洞类型特化。
+func TestSkepticSessionLossIsNeedsHuman(t *testing.T) {
+	orig := skepticResponse{Code: 200, Body: `{"balance":-500,"owner":"victim-account-77"}`}
+	if !skepticSessionLoss(orig, skepticResponse{Code: 401, Body: `{"error":"unauthorized"}`}) {
+		t.Error("2xx evidence replayed to 401 must be treated as possible session loss")
+	}
+	if !skepticSessionLoss(orig, skepticResponse{Code: 403, Body: `{"error":"forbidden"}`}) {
+		t.Error("2xx evidence replayed to 403 must be treated as possible session loss")
+	}
+	// 原本就是 401/403 的证据(如「未授权访问被拒」类阴性证明)不受影响。
+	if skepticSessionLoss(skepticResponse{Code: 403}, skepticResponse{Code: 403}) {
+		t.Error("403 evidence replayed to 403 is a faithful replay, not session loss")
+	}
+	// 2xx → 2xx / 5xx 崩溃类 / 404 都不是会话丢失形态。
+	if skepticSessionLoss(orig, skepticResponse{Code: 200, Body: `{"balance":100}`}) {
+		t.Error("2xx replay is not session loss")
+	}
+	if skepticSessionLoss(skepticResponse{Code: 500}, skepticResponse{Code: 502}) {
+		t.Error("5xx-class claims are not session loss")
+	}
+	if skepticSessionLoss(orig, skepticResponse{Code: 404}) {
+		t.Error("404 is not an auth challenge")
+	}
+}
+
+// ★ 时间差 oracle(时间盲注类): confirm=攻击-对照延迟差 ≥ 期望-容差;
+// stable=重复延迟与首次一致(容差内); control_clean=对照延迟不超正常参照。
+// 正常参照从证据自身的 duration_ms 推导(不硬编码「快应用」假设)。
+func TestSkepticTimeOracle(t *testing.T) {
+	// 期望注入 2000ms, 容差 300ms: 攻击 ~2100ms, 对照 ~50ms → 三关全过。
+	obs := skepticTimeObservation(
+		[]float64{2100, 2150, 2080}, // 攻击重复
+		50,                          // 对照延迟
+		40,                          // 证据记录的正常延迟(duration_ms)
+		2000, 300)
+	if !obs.Confirm || !obs.Stable || !obs.ControlClean {
+		t.Errorf("clean time-based injection must pass all gates, got %+v", obs)
+	}
+	// 信号消失(修复后攻击不再延迟): 攻击 ~60ms → confirm=false。
+	gone := skepticTimeObservation([]float64{60, 55}, 50, 40, 2000, 300)
+	if gone.Confirm {
+		t.Error("no injected delay on replay must not confirm")
+	}
+	// 对照也慢(目标整体变慢/对照被注入): control_clean=false。
+	dirty := skepticTimeObservation([]float64{2100, 2120}, 2050, 40, 2000, 300)
+	if dirty.ControlClean {
+		t.Error("slow control must not be clean")
+	}
+	if dirty.Confirm {
+		t.Error("test-control differential gone must not confirm")
+	}
+	// 抖动: 重复延迟不一致 → stable=false。
+	flaky := skepticTimeObservation([]float64{2100, 400}, 50, 40, 2000, 300)
+	if flaky.Stable {
+		t.Error("inconsistent repeats must not be stable")
+	}
+	// 无正常参照(证据 duration_ms=0)时不得伪造 clean: 用对照自身延迟
+	// 作参照是循环论证 —— 必须显式标 ControlClean=false 交由 needs_human。
+	noRef := skepticTimeObservation([]float64{2100, 2120}, 50, 0, 2000, 300)
+	if noRef.ControlClean {
+		t.Error("without a recorded normal-latency reference, clean must not be invented")
+	}
+}
+
+// 时间 oracle 参数钳制: 期望延迟与容差有界, 不允许调用方传天文数字
+// 把重放变成 DoS(通用护栏)。
+func TestSkepticTimeParamsClamp(t *testing.T) {
+	if d := clampSkepticDelayMS(0); d != 0 {
+		t.Errorf("zero delay means marker mode, got %v", d)
+	}
+	if d := clampSkepticDelayMS(-5); d != 0 {
+		t.Errorf("negative delay must normalize to marker mode, got %v", d)
+	}
+	if d := clampSkepticDelayMS(999999); d > 10000 {
+		t.Errorf("expected delay must cap at 10s, got %v", d)
+	}
+	if d := clampSkepticDelayMS(2000); d != 2000 {
+		t.Errorf("in-range delay respected, got %v", d)
+	}
+	if tol := clampSkepticToleranceMS(0, 2000); tol <= 0 || tol > 2000 {
+		t.Errorf("default tolerance must be sane and bounded by the delay, got %v", tol)
+	}
+	if tol := clampSkepticToleranceMS(999999, 2000); tol > 2000 {
+		t.Errorf("tolerance must not exceed the expected delay, got %v", tol)
+	}
+	if tol := clampSkepticToleranceMS(-1, 2000); tol <= 0 {
+		t.Errorf("negative tolerance must normalize to the default, got %v", tol)
+	}
+}
+
 // 裁决落库形状: 只写 skeptic_* 列, 绝不携带 status(人工裁决字段)。
 func TestSkepticResultShapeNeverTouchesHumanStatus(t *testing.T) {
 	r := skepticResult{Verdict: "verified_tp", Reason: "3/3 confirm, control clean", Probes: 3}

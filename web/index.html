@@ -2324,7 +2324,7 @@ function renderFindingDrawer(f, meta){
           ? `<button class="btn" onclick="openRetestModal('${f.id}')" title="${esc(retestNotice())}">${ic('refresh','ic ic-sm')}${t('重测')}</button>`
           : `<button class="btn" disabled title="${esc(t('先绑定至少一条流量证据，重测才能复现同样的请求'))}">${ic('refresh','ic ic-sm')}${t('重测')}</button>`}
         ${(f.evidence_bindings||[]).length
-          ? `<button class="btn" onclick="runSkeptic('${f.id}')" title="${esc(skepticNotice())}">${ic('shield','ic ic-sm')}${t('对照验证')}</button>`
+          ? `<button class="btn" onclick="openSkepticModal('${f.id}')" title="${esc(skepticNotice())}">${ic('shield','ic ic-sm')}${t('对照验证')}</button>`
           : `<button class="btn" disabled title="${esc(t('先绑定至少一条流量证据（建议含基线对照），才能运行对照验证'))}">${ic('shield','ic ic-sm')}${t('对照验证')}</button>`}
         ${f.status==='open'
           ? `<button class="btn btn-ok" onclick="patchFindingStatus('${f.id}','confirmed')">${ic('check','ic ic-sm')}${t('标记已确认')}</button>
@@ -2378,11 +2378,52 @@ function retestNotice(){
 function skepticNotice(){
   return t('对照验证会经 egress 重放攻击请求并跑干净对照：重放复现 + 对照无异常 + 重复稳定，三关全过才标「对照验证通过」。这是机器裁决，不改人工状态；没测成会标「需人工」，绝不冒充安全。最终判定仍由人工作出。');
 }
+/* openSkepticModal: 对照验证入口 —— 信号匹配 / 时间差 oracle 双模式。
+   时间盲注类漏洞的阳性特征不在响应体里, 必须按延迟裁决; 前置条件
+   (基线绑定的正常延迟参照)写在弹窗里, 缺参照时后端诚实降级需人工。 */
+function openSkepticModal(fid){
+  openModal({title:t('对照验证'), icon:'shield', body:`
+    <div class="alert al-info">${ic('info')}<div>${esc(skepticNotice())}</div></div>
+    <div class="field mt-2">
+      <label class="lbl" for="sk-mode">${t('裁决模式')}</label>
+      <select class="sel" id="sk-mode" style="max-width:420px">
+        <option value="signal">${t('信号匹配（默认：响应特征重现 + 干净对照）')}</option>
+        <option value="time">${t('时间差（时间盲注类：按响应延迟裁决）')}</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="lbl" for="sk-delay">${t('期望注入延迟（毫秒）')}</label>
+      <input class="inp" id="sk-delay" type="number" min="1" max="10000" value="5000" style="max-width:200px">
+      <div class="fld-help">${t('仅时间差模式生效：攻击载荷声称让目标延迟的时长（如 SLEEP(5) → 5000）。')}</div>
+    </div>
+    <div class="field">
+      <label class="lbl" for="sk-tol">${t('容差（毫秒）')}</label>
+      <input class="inp" id="sk-tol" type="number" min="1" max="2000" value="300" style="max-width:200px">
+      <div class="fld-help">${t('网络抖动的容忍范围；超出容差的延迟差才算信号。')}</div>
+    </div>
+    <p class="dim">${t('时间差模式需要基线对照绑定的正常延迟参照（流量记录的耗时）；缺参照时会标「需人工」，不会伪造干净结论。')}</p>`,
+    footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
+            <button class="btn btn-primary" onclick="submitSkeptic('${fid}')">${ic('shield','ic ic-sm')}${t('运行对照验证')}</button>`});
+}
+/* submitSkeptic: 按所选模式组装参数; 信号模式不带 time_based(后端标记匹配)。 */
+async function submitSkeptic(fid){
+  const mode=($('#sk-mode')&&$('#sk-mode').value)||'signal';
+  const payload={};
+  if(mode==='time'){
+    payload.time_based=true;
+    payload.delay_ms=parseInt(($('#sk-delay')&&$('#sk-delay').value)||'0',10)||0;
+    payload.tolerance_ms=parseInt(($('#sk-tol')&&$('#sk-tol').value)||'0',10)||0;
+  }
+  closeModal();
+  await runSkeptic(fid,payload);
+  // closeModal 连抽屉一起清了 —— 重开抽屉展示刚落库的裁决。
+  await refreshFindingDrawer(fid);
+}
 /* runSkeptic: 发起对照验证并刷新抽屉展示持久化裁决。 */
-async function runSkeptic(fid){
+async function runSkeptic(fid,payload){
   toast(t('对照验证运行中…'),'info',1600);
   try{
-    const r=await api(`/api/findings/${fid}/skeptic`,{method:'POST',body:JSON.stringify({})});
+    const r=await api(`/api/findings/${fid}/skeptic`,{method:'POST',body:JSON.stringify(payload||{})});
     const label={verified_tp:t('对照验证通过'),verified_fp:t('对照验证未通过'),needs_human:t('需人工'),oscillating:t('结论反复')}[r.verdict]||r.verdict;
     toast(t('对照验证：{v}',{v:label}), r.verdict==='verified_tp'?'ok':r.verdict==='verified_fp'?'warn':'info', 4200);
     await refreshFindingDrawer(fid);
@@ -3651,6 +3692,11 @@ async function viewSettings(){
           </div>
         </div>
         <div class="card">
+          <div class="card-h"><h3>${ic('shield','ic ic-sm')}${t('审计账本')}</h3><div class="sp"></div>
+            <button class="btn btn-sm" onclick="verifyAuditLedger()">${ic('refresh','ic ic-sm')}${t('立即核验')}</button></div>
+          <div class="card-b" id="audit-card">${auditLedgerCard(null,null)}</div>
+        </div>
+        <div class="card">
           <div class="card-h"><h3>${ic('alert','ic ic-sm')}${t('使用须知')}</h3></div>
           <div class="card-b">
             <p class="muted" style="line-height:1.8">
@@ -3668,6 +3714,24 @@ async function viewSettings(){
       </div>
     </div>`;
   hydrateIcons($('#content'));
+}
+/* auditLedgerCard: 审计链核验结果三态 —— 完整 / 断链(篡改) / 不可达。
+   核验失败与 API 不可达都绝不渲染成「完整」; 断点位置必须可见。 */
+function auditLedgerCard(v,err){
+  const intro=`<p class="dim" style="line-height:1.7;margin-bottom:var(--sp-3)">${t('裁决类事件（人工定案、证据绑定、对照验证、审批、授权）逐条哈希链追加，Ed25519 签名头钉住链尾：改单条、抽条重排、末尾截断、整链重写都会被核验发现。')}</p>`;
+  if(err||!v) return intro+`<div class="alert al-warn">${ic('alert')}<div>${t('核验结果不可用：{msg}。无法确认账本完整性，请重试或检查控制面。',{msg:err||t('尚未核验')})}</div></div>`;
+  if(v.ok) return intro+`<div class="alert al-ok">${ic('check')}<div><b>${t('核验通过：审计链完整')}</b> · ${t('共 {n} 条事件',{n:v.length})}<div class="mono dim" style="font-size:11px;margin-top:4px;word-break:break-all">${t('链尾')} ${esc(v.tip_hash||'')}</div></div></div>`;
+  return intro+`<div class="alert al-err">${ic('alert')}<div><b>${t('核验失败：账本可能被篡改')}</b><div style="margin-top:4px">${esc(v.reason||'')}${v.broken_at?` · ${t('断点：第 {n} 条',{n:v.broken_at})}`:''}</div><div class="dim" style="margin-top:4px">${t('在核实原因前，请勿信任既有裁决与证据记录。')}</div></div></div>`;
+}
+/* verifyAuditLedger: 全链重算 + 签名头核验, 结果实时回显卡片。 */
+async function verifyAuditLedger(){
+  let v=null,err=null;
+  try{ v=await api('/api/audit/verify'); }
+  catch(e){ err=e.message||String(e); }
+  const el=$('#audit-card');
+  if(el) el.innerHTML=auditLedgerCard(v,err);
+  if(v&&v.ok) toast(t('审计链核验通过（{n} 条）',{n:v.length}),'ok');
+  else if(v) toast(t('审计链核验失败 — 请立即排查'),'err',6000);
 }
 async function saveLLM(){
   const body={base_url:$('#s-url').value.trim(), model:$('#s-model').value.trim()};

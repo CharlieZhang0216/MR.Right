@@ -1695,7 +1695,7 @@ test('MTX-23: finding drawer exposes skeptic action gated on bound evidence', ()
   c.document = { body: { style: {} } };
   const withEv = { id: 'f1', task_id: 't1', title: 'x', severity: 'high', status: 'open', evidence: 'e', evidence_bindings: [{ traffic_id: 1, role: 'proof' }] };
   vm.runInContext('renderFindingDrawer', c)(withEv, null);
-  assert.ok(/runSkeptic\('f1'\)/.test(html), 'skeptic button must call runSkeptic with the finding id');
+  assert.ok(/openSkepticModal\('f1'\)/.test(html), 'skeptic button must open the skeptic flow with the finding id');
   assert.ok(/skepticNotice/.test(declaration('renderFindingDrawer')), 'skeptic entry must carry the adjudication-boundary notice');
   html = '';
   const noEv = { id: 'f2', task_id: 't1', title: 'y', severity: 'low', status: 'open', evidence: '', evidence_bindings: [] };
@@ -1724,4 +1724,97 @@ test('MTX-23: skepticNotice states the adjudication boundary (machine verdict, h
   const src = declaration('skepticNotice');
   assert.ok(/人工/.test(src), 'notice must say the final adjudication stays human');
   assert.ok(/重放|对照/.test(src), 'notice must explain what skeptic actually does');
+});
+
+// ============================================================
+// MTX-24: 时间差 oracle 入口 + 审计账本核验 UI 契约
+// 时间盲注类漏洞的裁决必须走 time_based 参数(不是标记匹配);
+// 无正常延迟参照时后端降级 needs_human, UI 必须把前置条件写明白。
+// 审计链核验结果必须可见且失败态不冒充完整。
+// ============================================================
+
+test('MTX-24: skeptic entry opens a modal offering signal and time-based modes', () => {
+  const c = evCtx(['renderFindingDrawer', 'skepticNotice', 'trustBadge', 'openSkepticModal']);
+  c.fmtFull = () => '2026-01-01';
+  c.CUR.view = 'task_detail';
+  let html = '';
+  c.$ = () => ({ set innerHTML(v) { html = v; }, get innerHTML() { return html; } });
+  c.document = { body: { style: {} } };
+  const f = { id: 'f1', task_id: 't1', title: 'x', severity: 'high', status: 'open', evidence: 'e', evidence_bindings: [{ traffic_id: 1, role: 'proof' }] };
+  vm.runInContext('renderFindingDrawer', c)(f, null);
+  assert.ok(/openSkepticModal\('f1'\)/.test(html), 'skeptic button must open the mode-selection modal');
+  let modal = null;
+  c.openModal = (m) => { modal = m; };
+  c.skepticNotice = () => 'notice';
+  vm.runInContext('openSkepticModal', c)('f1');
+  assert.ok(modal && /sk-mode/.test(modal.body), 'modal must expose a mode selector');
+  assert.ok(/time/.test(modal.body), 'modal must offer the time-based mode');
+  assert.ok(/sk-delay/.test(modal.body) && /sk-tol/.test(modal.body), 'time mode needs expected-delay and tolerance inputs');
+  assert.ok(/基线|参照/.test(modal.body), 'modal must state the normal-latency reference precondition (baseline binding)');
+  assert.ok(/submitSkeptic\('f1'\)/.test(modal.footer), 'footer must submit with the finding id');
+});
+
+test('MTX-24: submitSkeptic sends time_based params only in time mode', () => {
+  const c = ctxWith({}, ['submitSkeptic', 'runSkeptic']);
+  let sent = null;
+  c.api = async (path, opts) => { sent = { path, body: JSON.parse(opts.body) }; return { verdict: 'verified_tp' }; };
+  c.closeModal = () => {};
+  c.refreshFindingDrawer = async () => {};
+  c.toast = () => {};
+  const fields = (mode, delay, tol) => (sel) => {
+    if (sel === '#sk-mode') return { value: mode };
+    if (sel === '#sk-delay') return { value: delay };
+    if (sel === '#sk-tol') return { value: tol };
+    return null;
+  };
+  c.$ = fields('signal', '5000', '300');
+  return vm.runInContext('submitSkeptic', c)('f7').then(() => {
+    assert.ok(sent && sent.path === '/api/findings/f7/skeptic', 'must POST the skeptic endpoint');
+    assert.ok(!sent.body.time_based, 'signal mode must not enable the time oracle');
+    c.$ = fields('time', '5000', '300');
+    return vm.runInContext('submitSkeptic', c)('f7');
+  }).then(() => {
+    assert.equal(sent.body.time_based, true, 'time mode must set time_based');
+    assert.equal(sent.body.delay_ms, 5000, 'expected delay must be sent in ms');
+    assert.equal(sent.body.tolerance_ms, 300, 'tolerance must be sent in ms');
+  });
+});
+
+test('MTX-24: runSkeptic accepts an explicit payload for the time oracle', () => {
+  const c = ctxWith({}, ['runSkeptic']);
+  let sent = null;
+  c.api = async (path, opts) => { sent = JSON.parse(opts.body); return { verdict: 'needs_human' }; };
+  c.refreshFindingDrawer = async () => {};
+  c.toast = () => {};
+  return vm.runInContext('runSkeptic', c)('f9', { time_based: true, delay_ms: 4000, tolerance_ms: 200 }).then(() => {
+    assert.equal(sent.time_based, true);
+    assert.equal(sent.delay_ms, 4000);
+    assert.equal(sent.tolerance_ms, 200);
+  });
+});
+
+test('MTX-24: audit ledger card distinguishes intact, broken and unreachable states', () => {
+  const c = ctxWith({}, ['auditLedgerCard']);
+  const ok = vm.runInContext('auditLedgerCard', c)({ ok: true, length: 12, tip_hash: 'ab'.repeat(32) }, null);
+  assert.ok(/核验通过|完整/.test(ok), 'intact chain must read as verified');
+  assert.ok(/12/.test(ok), 'chain length must be visible');
+  const broken = vm.runInContext('auditLedgerCard', c)({ ok: false, broken_at: 2, reason: 'chain hash/link mismatch' }, null);
+  assert.ok(/篡改|断链|不一致|失败/.test(broken), 'broken chain must be visibly alarming, never rendered as intact');
+  assert.ok(/2/.test(broken), 'break location must be surfaced');
+  assert.notEqual(ok, broken, 'intact and broken must not render identically');
+  const unreach = vm.runInContext('auditLedgerCard', c)(null, 'timeout');
+  assert.ok(/无法|失败|不可用/.test(unreach), 'unreachable verify API must not fake an intact chain');
+});
+
+test('MTX-24: verifyAuditLedger calls the verify endpoint and refreshes the card', () => {
+  const c = ctxWith({}, ['verifyAuditLedger', 'auditLedgerCard']);
+  let called = null;
+  c.api = async (path) => { called = path; return { ok: true, length: 3, tip_hash: 'cd'.repeat(32) }; };
+  let rendered = null;
+  c.$ = (sel) => (sel === '#audit-card' ? { set innerHTML(v) { rendered = v; } } : null);
+  c.toast = () => {};
+  return vm.runInContext('verifyAuditLedger', c)().then(() => {
+    assert.equal(called, '/api/audit/verify', 'must call the audit verify endpoint');
+    assert.ok(rendered && /3/.test(rendered), 'card must refresh with the verify result');
+  });
 });

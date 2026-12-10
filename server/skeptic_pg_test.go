@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -449,3 +450,105 @@ func TestSkepticScopeGrantLifecyclePostgresOptional(t *testing.T) {
 
 var _ = io.Discard
 var _ = time.Second
+// ★ 会话硬化: 原证据 2xx, 重放拿 401 → needs_human(缺会话没测成),
+// 绝不是 verified_fp。目标从「回阳性」变成「要登录」, 模拟会话过期。
+func TestSkepticSessionLossNeedsHumanPostgresOptional(t *testing.T) {
+	s, ctx, _ := skepticFixture(t)
+	// 新目标: 一律 401(会话过期/凭据丢失形态)。
+	walled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		fmt.Fprint(w, `{"error":"unauthorized"}`)
+	}))
+	defer walled.Close()
+	wu, _ := url.Parse(walled.URL)
+	if _, err := s.pool.Exec(ctx, `UPDATE traffic SET host=$1, url=$2 WHERE id=501`, wu.Host, walled.URL+"/api/user?id=2"); err != nil {
+		t.Fatal(err)
+	}
+	s.skepticProxyURL = newSkepticTestProxy(t, s, wu.Host).URL
+	code, out := postSkeptic(t, s, "sk-f1", `{}`)
+	if code != 200 || out["verdict"] != "needs_human" {
+		t.Fatalf("2xx evidence replayed to 401 must be needs_human, got %d %v", code, out)
+	}
+	reason, _ := out["reason"].(string)
+	if !strings.Contains(reason, "session") && !strings.Contains(reason, "auth") {
+		t.Errorf("reason must explain the possible session loss, got %q", reason)
+	}
+	if _, _, status := skepticVerdictOf(t, s, ctx, "sk-f1"); status != "open" {
+		t.Errorf("human status must stay open, got %q", status)
+	}
+}
+
+// ★ 时间差 oracle: 攻击注入 sleep(真实延迟), 对照正常 → verified_tp;
+// 修复后不再延迟 → verified_fp。延迟是真实的(测试目标真 sleep), 不 mock。
+func TestSkepticTimeBasedOraclePostgresOptional(t *testing.T) {
+	s, ctx, _ := skepticFixture(t)
+	inject := true
+	var mu sync.Mutex
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		on := inject
+		mu.Unlock()
+		if strings.Contains(r.URL.RawQuery, "sleep") && on {
+			time.Sleep(400 * time.Millisecond)
+		}
+		fmt.Fprint(w, `ok`)
+	}))
+	defer slow.Close()
+	su, _ := url.Parse(slow.URL)
+	// 证据: 攻击请求带 sleep 参数, 记录的正常延迟 40ms(对照参照)。
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE traffic SET host=$1, url=$2, duration_ms=450, resp_body='ok' WHERE id=501`,
+		su.Host, slow.URL+"/api/ping?host=127.0.0.1;sleep+0.4"); err != nil {
+		t.Fatal(err)
+	}
+	// 绑定 baseline(干净请求, 记录正常延迟 40ms)作为时间参照。
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO traffic(id,task_id,host,method,url,status_code,resp_body,duration_ms,source) VALUES
+		  (502,'sk-task',$1,'GET',$2,200,'ok',40,'egress')`,
+		su.Host, slow.URL+"/api/ping?host=127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO finding_traffic_bindings(finding_id,traffic_id,role,position) VALUES('sk-f1',502,'baseline',1)`); err != nil {
+		t.Fatal(err)
+	}
+	s.skepticProxyURL = newSkepticTestProxy(t, s, su.Host).URL
+	code, out := postSkeptic(t, s, "sk-f1", `{"time_based":true,"delay_ms":400,"tolerance_ms":250}`)
+	if code != 200 || out["verdict"] != "verified_tp" {
+		t.Fatalf("real injected delay must verify as tp, got %d %v", code, out)
+	}
+	// 修复后: 不再 sleep → verified_fp(可重放但信号消失)。
+	mu.Lock()
+	inject = false
+	mu.Unlock()
+	code, out = postSkeptic(t, s, "sk-f1", `{"time_based":true,"delay_ms":400,"tolerance_ms":250}`)
+	if code != 200 || out["verdict"] != "verified_fp" {
+		t.Fatalf("fixed target (no delay) must verify as fp, got %d %v", code, out)
+	}
+	if _, _, status := skepticVerdictOf(t, s, ctx, "sk-f1"); status != "open" {
+		t.Errorf("human status must stay open, got %q", status)
+	}
+}
+
+// 时间 oracle 缺正常参照(证据 duration_ms=0) → 不伪造 clean → needs_human。
+func TestSkepticTimeBasedNoReferencePostgresOptional(t *testing.T) {
+	s, ctx, _ := skepticFixture(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.RawQuery, "sleep") {
+			time.Sleep(400 * time.Millisecond)
+		}
+		fmt.Fprint(w, `ok`)
+	}))
+	defer slow.Close()
+	su, _ := url.Parse(slow.URL)
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE traffic SET host=$1, url=$2, duration_ms=0, resp_body='ok' WHERE id=501`,
+		su.Host, slow.URL+"/api/ping?host=127.0.0.1;sleep+0.4"); err != nil {
+		t.Fatal(err)
+	}
+	s.skepticProxyURL = newSkepticTestProxy(t, s, su.Host).URL
+	code, out := postSkeptic(t, s, "sk-f1", `{"time_based":true,"delay_ms":400,"tolerance_ms":250}`)
+	if code != 200 || out["verdict"] != "needs_human" {
+		t.Fatalf("without a normal-latency reference the verdict must be needs_human, got %d %v", code, out)
+	}
+}

@@ -459,6 +459,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// 人工状态变更入审计链(谁在何时改成了什么, 事后不可抵赖/不可悄悄改写)。
+	s.auditFindingStatus(r.Context(), id, req.Status, s.whoAmI(r))
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -539,6 +541,8 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "approval not pending")
 		return
 	}
+	// 审批决定入审计链 —— 高危放行的授权凭据必须可核验。
+	s.auditApprovalDecision(r.Context(), id, req.Decision, user)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
