@@ -1,4 +1,4 @@
-FROM golang:1.26.11 AS build
+FROM golang:1.26.12 AS build
 WORKDIR /src
 COPY range/vulnapp/main.go .
 RUN go mod init vulnapp && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/vulnapp .

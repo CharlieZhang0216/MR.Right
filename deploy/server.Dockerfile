@@ -2,7 +2,7 @@
 # server = HTTP API + 内嵌前端 + planner 编排 + 沙箱调度(经 docker.sock)。
 # 安全说明: docker.sock 挂载是沙箱调度的既定信任边界——控制面本就持有
 # 起容器的全权(等价宿主 root)。此镜像只跑控制面, 不执行任何攻击命令(ADR-001)。
-FROM golang:1.26.11 AS build
+FROM golang:1.26.12 AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 ARG GOPROXY=https://proxy.golang.org,direct

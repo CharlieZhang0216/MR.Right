@@ -118,13 +118,22 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	var taskID, objective, target, goal, mode string
-	var scopeB []byte
+	var scopeB, reqB []byte
 	err = s.pool.QueryRow(ctx, `
-		SELECT i.task_id, i.objective, i.target, t.goal, t.scope, i.mode
+		SELECT i.task_id, i.objective, i.target, t.goal, t.scope, i.mode, i.requires
 		FROM intents i JOIN tasks t ON t.id=i.task_id WHERE i.id=$1`, req.IntentID).
-		Scan(&taskID, &objective, &target, &goal, &scopeB, &mode)
+		Scan(&taskID, &objective, &target, &goal, &scopeB, &mode, &reqB)
 	if err != nil {
 		writeErr(w, 404, "intent not found")
+		return
+	}
+	// ★ 事实驱动攻击链(P0): 前置事实未全部就绪的意图不可领取 ——
+	// planner 侧已过滤, 这里是执行面的第二道闸(runner 直接点名/重试同样挡住)。
+	// 409 而非 404: 意图存在但还不能跑, runner 应换意图或等待, 不是当作丢失。
+	var requires []string
+	_ = json.Unmarshal(reqB, &requires)
+	if !factRequirementsMet(requires, s.establishedFacts(ctx, taskID)) {
+		writeErr(w, 409, "intent preconditions not established: "+strings.Join(requires, ", "))
 		return
 	}
 	tag, _ := s.pool.Exec(ctx,
@@ -218,12 +227,36 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 		rows.Close()
 	}
 
+	// ★ 事实回喂(P0): 已确立的前置事实(凭据到手/会话建立/门槛满足)带值与证据
+	// 交给 worker —— 攻击链下一步直接站在既有事实上, 不重复确立。
+	// 不适用声明同样下发: worker 不该再去测已被证据关闭的面。
+	type factOut struct {
+		Key      string `json:"key"`
+		Value    string `json:"value"`
+		Evidence string `json:"evidence"`
+	}
+	var factsOut []factOut
+	for _, f := range s.taskFacts(ctx, taskID, 24) {
+		factsOut = append(factsOut, factOut{Key: f.Key, Value: f.Value, Evidence: f.Evidence})
+	}
+	type dispOut struct {
+		Dimension string `json:"dimension"`
+		Reason    string `json:"reason"`
+	}
+	var dispOutList []dispOut
+	for d, reason := range s.activeDispositions(ctx, taskID) {
+		dispOutList = append(dispOutList, dispOut{Dimension: d, Reason: reason})
+	}
+
 	s.logActivity(ctx, taskID, req.IntentID, "system", map[string]any{"msg": "intent claimed by runner", "objective": objective})
 	writeJSON(w, 200, map[string]any{
 		"intent_id": req.IntentID, "task_id": taskID, "objective": objective,
 		"target": target, "goal": goal, "scope": scope, "mode": mode,
-		"known_assets": known,
-		"found_titles": foundTitles,
+		"known_assets":   known,
+		"found_titles":   foundTitles,
+		"requires":       requires,
+		"facts":          factsOut,
+		"not_applicable": dispOutList,
 	})
 }
 
@@ -458,6 +491,16 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 			Evidence string `json:"evidence"`
 			Verified bool   `json:"verified"` // ★ runner 证据自检结果(ADR-008)
 		} `json:"findings"`
+		// ★ 事实驱动攻击链(P0): worker 写回结构化事实, 解锁依赖它的后续意图。
+		Facts []wbFact `json:"facts"`
+		// ★ not-applicable(P0): 凭真实流量证据声明某面在目标上不存在。
+		Dispositions []struct {
+			Dimension string `json:"dimension"`
+			Reason    string `json:"reason"`
+			TrafficID int64  `json:"traffic_id"`
+			Method    string `json:"method"` // 引证真实请求(沙箱看不到 traffic 主键)
+			URL       string `json:"url"`
+		} `json:"dispositions"`
 	}](r)
 	if err != nil {
 		writeErr(w, 400, "bad request")
@@ -465,6 +508,7 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	addedAssets, addedFindings, dedupFindings := 0, 0, 0
+	addedFacts, rejectedFacts, addedDisp, rejectedDisp := 0, 0, 0, 0
 
 	for _, a := range req.Assets {
 		if a.Kind == "" || a.Value == "" {
@@ -506,12 +550,86 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 			dedupFindings++
 		}
 	}
+	// ★ 事实写回(P0): 无证据一律拒绝 —— 事实是派单依据, 空口白话不能解锁攻击链。
+	// invalidate=true 表示推翻既有事实(如会话失效), 同样要证据; 推翻后依赖它的
+	// 挂起意图重新变为未就绪(fail-closed), 不会带着失效凭据继续跑。
+	for _, f := range req.Facts {
+		key, verr := validateFact(f)
+		if verr != nil {
+			rejectedFacts++
+			s.logActivity(ctx, req.TaskID, req.IntentID, "system", map[string]any{
+				"msg": "fact rejected: " + verr.Error(), "key": truncateStr(f.Key, 80),
+			})
+			continue
+		}
+		status := "established"
+		if f.Invalidate {
+			status = "invalidated"
+		}
+		tag, err := s.pool.Exec(ctx, `
+			INSERT INTO facts(task_id, intent_id, key, value, evidence, status)
+			VALUES($1,$2,$3,$4,$5,$6)
+			ON CONFLICT(task_id, key) DO UPDATE
+			SET value=EXCLUDED.value, evidence=EXCLUDED.evidence, status=EXCLUDED.status,
+			    intent_id=EXCLUDED.intent_id, updated_at=now()`,
+			req.TaskID, req.IntentID, key, f.Value, f.Evidence, status)
+		if err != nil {
+			rejectedFacts++
+			continue
+		}
+		addedFacts++
+		_ = tag
+		s.logActivity(ctx, req.TaskID, req.IntentID, "system", map[string]any{
+			"msg": "fact " + status, "key": key, "value": truncateStr(f.Value, 200),
+		})
+	}
+	// ★ not-applicable 写回(P0): 维度形态校验 + 证据必须是本任务真实 egress 流量。
+	// 声明即刻对照全量流量自检矛盾(刚打的 2xx 就在库里的话, 声明当场作废) ——
+	// 避免"先声明不适用再打成功"的窗口。矛盾即重开, 不是覆盖闸门的永久后门。
+	knownDims := knownDispositionDims()
+	for _, d := range req.Dispositions {
+		dim := strings.TrimSpace(d.Dimension)
+		reason := strings.TrimSpace(d.Reason)
+		tid := s.resolveDispositionEvidence(ctx, req.TaskID, d.TrafficID, d.Method, d.URL)
+		if !validDispositionDimension(dim, knownDims) || reason == "" || tid == 0 {
+			rejectedDisp++
+			s.logActivity(ctx, req.TaskID, req.IntentID, "system", map[string]any{
+				"msg":       "not-applicable rejected (bad dimension / no reason / no real traffic evidence)",
+				"dimension": truncateStr(dim, 120), "traffic_id": d.TrafficID,
+			})
+			continue
+		}
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO surface_dispositions(task_id, intent_id, dimension, reason, traffic_id)
+			VALUES($1,$2,$3,$4,$5)
+			ON CONFLICT(task_id, dimension) DO UPDATE
+			SET reason=EXCLUDED.reason, traffic_id=EXCLUDED.traffic_id,
+			    intent_id=EXCLUDED.intent_id, status='not_applicable', updated_at=now()`,
+			req.TaskID, req.IntentID, dim, truncateStr(reason, 1000), tid); err != nil {
+			rejectedDisp++
+			continue
+		}
+		addedDisp++
+	}
+	if addedDisp > 0 {
+		// 立即自检: 与既有真实流量矛盾的声明当场重开(activeDispositions 幂等)。
+		s.activeDispositions(ctx, req.TaskID)
+	}
 	// ★ ADR-016: 建模 worker 的 model-* 资产确定性聚合进应用模型。
 	s.mergeModelAssets(ctx, req.TaskID, req.Assets)
+	// ★ 跨任务知识复利(P1): 客观可复用资产晋升 tenant 级真值库(按 scope 主机键控)。
+	// 只收白名单类别; note/state 等任务内过程观察不跨任务。失败不阻塞写回。
+	s.promoteGlobalAssets(ctx, req.TaskID, s.taskScopeEntries(ctx, req.TaskID), req.Assets)
 	s.logActivity(ctx, req.TaskID, req.IntentID, "writeback", map[string]any{
 		"assets": addedAssets, "findings": addedFindings, "findings_deduped": dedupFindings,
+		"facts": addedFacts, "facts_rejected": rejectedFacts,
+		"dispositions": addedDisp, "dispositions_rejected": rejectedDisp,
 	})
-	writeJSON(w, 200, map[string]any{"ok": true, "assets": addedAssets, "findings": addedFindings, "findings_deduped": dedupFindings})
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "assets": addedAssets, "findings": addedFindings, "findings_deduped": dedupFindings,
+		"facts": addedFacts, "facts_rejected": rejectedFacts,
+		"dispositions": addedDisp, "dispositions_rejected": rejectedDisp,
+	})
 }
 
 // finding_sev_rank: SQL 辅助函数在 schema 中定义(severity 排序用于去重时取高)。

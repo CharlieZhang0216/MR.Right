@@ -124,11 +124,22 @@ type claimResp struct {
 		Meta  string `json:"meta"`
 	} `json:"known_assets"`
 	FoundTitles []string `json:"found_titles"`
+	// ★ 事实驱动攻击链(P0): 本意图的前置事实键 + 任务已确立事实 + 不适用声明。
+	Requires []string `json:"requires"`
+	Facts    []struct {
+		Key      string `json:"key"`
+		Value    string `json:"value"`
+		Evidence string `json:"evidence"`
+	} `json:"facts"`
+	NotApplicable []struct {
+		Dimension string `json:"dimension"`
+		Reason    string `json:"reason"`
+	} `json:"not_applicable"`
 }
 
 // knownContext: 把回喂的资产/已报漏洞渲染成 prompt 段落, 让 worker 接力而非从零开始。
 func (cr *claimResp) knownContext() string {
-	if len(cr.KnownAssets) == 0 && len(cr.FoundTitles) == 0 {
+	if len(cr.KnownAssets) == 0 && len(cr.FoundTitles) == 0 && len(cr.Facts) == 0 && len(cr.NotApplicable) == 0 {
 		return ""
 	}
 	// 注: state 资产也走 KnownAssets, 无需单独判空。
@@ -233,6 +244,27 @@ func (cr *claimResp) knownContext() string {
 		sb.WriteString("ALREADY-REPORTED findings (do NOT report these again; find something NEW):\n")
 		for _, t := range cr.FoundTitles {
 			sb.WriteString("  - " + t + "\n")
+		}
+	}
+	// ★ 事实驱动攻击链(P0): 已确立事实是本轮的起点, 不是待办。
+	if len(cr.Facts) > 0 {
+		sb.WriteString("ESTABLISHED FACTS (verified preconditions with evidence — STAND ON THESE, do NOT re-establish them; build the next step of the chain directly):\n")
+		for _, f := range cr.Facts {
+			sb.WriteString("  - " + f.Key + " = " + clip(f.Value, 200))
+			if f.Evidence != "" {
+				sb.WriteString(" (evidence: " + clip(f.Evidence, 120) + ")")
+			}
+			sb.WriteString("\n")
+		}
+	}
+	if len(cr.Requires) > 0 {
+		sb.WriteString("THIS INTENT'S PRECONDITIONS (already satisfied — the facts above are why you were dispatched): " + strings.Join(cr.Requires, ", ") + "\n")
+	}
+	// ★ not-applicable: 已被证据关闭的面不再消耗预算。
+	if len(cr.NotApplicable) > 0 {
+		sb.WriteString("NOT APPLICABLE (evidence-backed: these surfaces DO NOT EXIST on this target — do NOT spend turns probing them; they are closed as not-applicable, NOT proven safe):\n")
+		for _, d := range cr.NotApplicable {
+			sb.WriteString("  - " + d.Dimension + ": " + clip(d.Reason, 160) + "\n")
 		}
 	}
 	return sb.String()
@@ -440,10 +472,30 @@ func firstNonEmpty(groups []string) string {
 }
 
 type agentResult struct {
-	Summary  string      `json:"summary"`
-	Assets   []assetWB   `json:"assets"`
-	Findings []findingWB `json:"findings"`
-	steps    []stepRecord
+	Summary      string      `json:"summary"`
+	Assets       []assetWB   `json:"assets"`
+	Findings     []findingWB `json:"findings"`
+	Facts        []factWB    `json:"facts"`
+	Dispositions []dispWB    `json:"dispositions"`
+	steps        []stepRecord
+}
+
+// factWB: 事实写回(P0)。必须带 evidence —— 控制面无证据一律拒绝。
+// invalidate=true 推翻既有事实(如会话已失效), 同样要证据。
+type factWB struct {
+	Key        string `json:"key"`
+	Value      string `json:"value"`
+	Evidence   string `json:"evidence"`
+	Invalidate bool   `json:"invalidate,omitempty"`
+}
+
+// dispWB: not-applicable 声明(P0)。证据用**自己真实发过的请求**引证 ——
+// 沙箱看不到 traffic 主键, 控制面按 method+url 反查真实流量行, 查不到即拒绝。
+type dispWB struct {
+	Dimension string `json:"dimension"`
+	Reason    string `json:"reason"`
+	Method    string `json:"method"`
+	URL       string `json:"url"`
 }
 
 type assetWB struct {
@@ -489,7 +541,10 @@ Each turn respond with ONLY a JSON object, one of:
 1) Run a command:  {"action":"bash","command":"<shell command>","thought":"<why>"}
 2) Report & finish: {"action":"report","summary":"<what you found>",
    "assets":[{"kind":"host|service|endpoint|credential|note|state","value":"<id>","meta":"<detail>"}],
-   "findings":[{"title":"<vuln>","severity":"critical|high|medium|low|info","detail":"<explanation>","evidence":"<proof: command output/response snippet>"}]}
+   "findings":[{"title":"<vuln>","severity":"critical|high|medium|low|info","detail":"<explanation>","evidence":"<proof: command output/response snippet>"}],
+   "facts":[{"key":"session.alice","value":"session_token=abc123","evidence":"POST /auth/login -> 302 Set-Cookie: session_token=abc123"}],
+   "dispositions":[{"dimension":"surface:/api/invoices","reason":"route family absent: GET/POST /api/invoices and 6 subpaths all 404 on the real app","method":"GET","url":"http://target/api/invoices"}]}
+3) Search peer workers' traces: {"action":"search_traces","query":"<substring>","kind":"observation|tool_call|system|finish","limit":20,"thought":"<why>"}
 
 Rules:
 - Be methodical but EFFICIENT: recon -> probe -> verify. You have a limited turn budget (shown below); aim to report within it.
@@ -506,6 +561,9 @@ Rules:
 - ★ CONTEXT PARAMETER VARIANTS (ADR-013): frontend code and real traffic may use query/body switches (e.g. ?scene=…, ?purpose=…, ?receipt=…, or body fields like scene/purpose). The SAME endpoint often takes DIFFERENT validation branches per variant value. When testing a sensitive operation (read detail, confirm, pay, upload, claim, update profile), replay it with EACH variant value observed in the frontend/traffic — a negative result on the default path does NOT cover variant paths. Extract these switches from the JS bundles you fetch and from the Prior knowledge section. Prior knowledge lists CO-OCCURRING ENDPOINTS for each variant — apply the variant to THOSE endpoints first (that is where the frontend actually uses it); if they 404, re-read the JS around the variant to find the real call path instead of spraying the variant on unrelated endpoints.
 - ★ BUSINESS SURFACES (ADR-013b): Prior knowledge may list API route families (/api/<segment>) referenced by the frontend. If your intent targets a surface, map its endpoints from the JS bundles and drive its full money/value/state flow before abusing it. A surface with zero traffic is an entire untested business domain — do not spend your whole budget re-testing one already-covered surface while others stay untouched.
 - ★ REAL IDS ONLY: never interpolate a null literal (None/null/undefined/NaN) into a URL or payload id field. /api/x/None/review is NOT a test of the endpoint — it proves nothing and wastes budget. If you don't have a real object id, FIRST obtain one through the normal flow (create the object, or GET the list endpoint and pick a real id), THEN exercise the action. If no real id can be obtained within budget, report the action as inconclusive (info), not as tested.
+- ★ FACTS (attack-chain handoff): report structured FACTS for preconditions you actually established — a working session/credential, a reached tier/balance, an object driven into a required state, a captured token. Use lowercase dot keys (session.alice, tier.gold, order.paid, reset.code). EVERY fact MUST carry evidence quoting the real request/response; a fact without evidence is rejected by the control plane. Later intents declared with requires:[...] are dispatched automatically once your facts land — so reporting facts is how you hand the chain forward. If a fact stops holding (session expired, token consumed), report it again with "invalidate":true and evidence.
+- ★ NOT APPLICABLE (evidence-backed absence): if a surface genuinely DOES NOT EXIST on this target (route family absent — every path under it 404s on the real app, module not implemented, dimension meaningless for it), declare it in "dispositions" with dimension ("surface:/api/<family>", a module name, or "<module>/<dim>"), a reason, and the method+url of a REAL request you made proving it. The control plane looks that request up in the recorded traffic; if it never happened the declaration is rejected. This is NOT a way to dodge a surface you failed to break into — a 403/401/timeout is a GAP, not an absence. A later successful request to that surface reopens it automatically.
+- ★ PEER TRACES: other workers' process observations are searchable with {"action":"search_traces","query":"...","kind":"observation","limit":20}. Use it when you need something a peer already saw but never reported as a finding — a hidden parameter leaked in an error message, the exact request shape that worked, why a path 404s. It is READ-ONLY shared memory: your objective stays yours, do not switch to a peer's task.
 - RACE / ONE-SHOT tests: before testing concurrency or idempotency, ensure FRESH preconditions — register a new account or create a new object. A 409/"already done" response on a CONSUMED object proves NOTHING about race safety; only parallel requests on a fresh object do.
 - NEGATIVE results ("not vulnerable", "race-safe", "hardened") require the SAME evidence standard as positive ones: quote the actual responses, and make sure you tested the exact bypass variant (e.g. allowed extension with mismatched content), not just the obviously-blocked variants. If any earlier attempt in this session SUCCEEDED, you must not report a negative conclusion for that endpoint.
 - ★ PLATFORM CONSTRAINT vs TARGET DEFENSE (read carefully): a "[BLOCKED by PLATFORM ...]" observation means YOUR OWN platform refused to run the command — the request never reached the target. It is NOT a target defense and NOT evidence that the target is safe. Never write a negative/"hardened" conclusion from a platform block; report that surface as NOT COVERED (platform constraint) instead.
@@ -680,6 +738,8 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 			res.Summary = action.Summary
 			res.Assets = action.Assets
 			res.Findings = action.Findings
+			res.Facts = action.Facts
+			res.Dispositions = action.Dispositions
 			res.verifyFindings()
 			c.step(intentID, "observation", map[string]any{"msg": "worker reporting", "findings": len(res.Findings), "assets": len(res.Assets)})
 			return res
@@ -710,8 +770,17 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 			}
 			msgs = append(msgs, map[string]string{"role": "user", "content": obs})
 
+		case "search_traces":
+			// ★ P1 过程级 trace 共享: 只读同伴观察, 不执行任何命令、不改状态。
+			// 仍消耗一个 turn(它占用一次决策), 但不烧沙箱命令预算。
+			obs := c.searchTraces(intentID, action.Query, action.Kind, action.Limit)
+			c.step(intentID, "observation", map[string]any{
+				"msg": "peer trace search", "query": clip(action.Query, 120), "kind": action.Kind,
+			})
+			msgs = append(msgs, map[string]string{"role": "user", "content": obs})
+
 		default:
-			msgs = append(msgs, map[string]string{"role": "user", "content": "Invalid action. Respond with {\"action\":\"bash\",...} or {\"action\":\"report\",...}."})
+			msgs = append(msgs, map[string]string{"role": "user", "content": "Invalid action. Respond with {\"action\":\"bash\",...}, {\"action\":\"search_traces\",...} or {\"action\":\"report\",...}."})
 		}
 	}
 	// ★ 预算耗尽兜底 report(2026-11-18 极限深测驱动): 三轮实测 ~70 个意图耗死,
@@ -1022,10 +1091,45 @@ func (c *Client) step(intentID, kind string, payload map[string]any) {
 	})
 }
 
+// searchTraces: 检索同伴 worker 的过程观察(P1)。返回给 LLM 的观察文本。
+// 失败/无命中都如实告知 —— 不伪造"同伴试过"的结论。
+func (c *Client) searchTraces(intentID, q, kind string, limit int) string {
+	rb, code, err := c.post("/api/internal/traces", map[string]any{
+		"intent_id": intentID, "task_id": c.cfg.TaskID, "q": q, "kind": kind, "limit": limit,
+	})
+	if err != nil || code != 200 {
+		return "[trace search unavailable] the control plane did not answer this search — do NOT conclude anything about what peers did; continue with your own probes."
+	}
+	var r struct {
+		Items []struct {
+			IntentID  string `json:"intent_id"`
+			Objective string `json:"objective"`
+			Kind      string `json:"kind"`
+			Payload   string `json:"payload"`
+		} `json:"items"`
+		Matched int `json:"matched"`
+	}
+	json.Unmarshal(rb, &r)
+	if len(r.Items) == 0 {
+		return fmt.Sprintf("[peer traces] 0 matches for %q. This means no peer recorded such an observation — it does NOT mean the surface is safe or untested by you.", q)
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("== PEER WORKER TRACES (%d matches, showing %d; read-only shared memory — your objective is unchanged) ==\n", r.Matched, len(r.Items)))
+	for _, it := range r.Items {
+		sb.WriteString("- [" + it.Kind + "] intent " + clip(it.IntentID, 12))
+		if it.Objective != "" {
+			sb.WriteString(" (" + clip(it.Objective, 100) + ")")
+		}
+		sb.WriteString(": " + clip(it.Payload, 700) + "\n")
+	}
+	return sb.String()
+}
+
 func (c *Client) writeback(intentID string, res *agentResult) {
 	c.post("/api/internal/writeback", map[string]any{
 		"task_id": c.cfg.TaskID, "intent_id": intentID,
 		"assets": res.Assets, "findings": res.Findings,
+		"facts": res.Facts, "dispositions": res.Dispositions,
 	})
 }
 
@@ -1075,12 +1179,18 @@ func (c *Client) llmWithTokens(intentID string, msgs []map[string]string, maxTok
 // ---------- action 解析 ----------
 
 type action struct {
-	Action   string      `json:"action"`
-	Command  string      `json:"command"`
-	Thought  string      `json:"thought"`
-	Summary  string      `json:"summary"`
-	Assets   []assetWB   `json:"assets"`
-	Findings []findingWB `json:"findings"`
+	Action       string      `json:"action"`
+	Command      string      `json:"command"`
+	Thought      string      `json:"thought"`
+	Summary      string      `json:"summary"`
+	Assets       []assetWB   `json:"assets"`
+	Findings     []findingWB `json:"findings"`
+	Facts        []factWB    `json:"facts"`
+	Dispositions []dispWB    `json:"dispositions"`
+	// ★ trace 共享(P1): search_traces 动作的检索参数
+	Query string `json:"query"`
+	Kind  string `json:"kind"`
+	Limit int    `json:"limit"`
 }
 
 func parseAction(text string) action {

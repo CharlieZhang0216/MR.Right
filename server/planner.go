@@ -115,6 +115,13 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 		return
 	}
 
+	// ★ 跨任务知识复利(P1): 启动/续跑时继承同授权 scope 主机上既有任务积累的
+	// 客观知识(端点/凭据/门槛/业务面/模型结构)。幂等 —— 已有同 dedup 键的
+	// 任务资产不重复写; 不同主机绝不互借。失败只留痕, 不阻塞任务启动。
+	if n := s.inheritGlobalAssets(ctx, taskID, scope); n > 0 {
+		log.Printf("[planner %s] inherited %d global assets", taskID, n)
+	}
+
 	// ★ 动态预算(ADR-010): 基础轮次用完后, 覆盖 frontier 仍有空白 → 自动追加扩展轮。
 	extend := b.ExtendRounds
 	if extend == 0 {
@@ -180,6 +187,11 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 			}
 			return b.MaxRounds
 		},
+		// ★ 事实驱动攻击链(P0): 每轮决策前先放行前置事实已就绪的挂起意图。
+		// 上一轮 worker 写回的事实让链条自动推进, 不依赖 LLM 重新想起下一步。
+		dispatch: func(round int) bool {
+			return s.dispatchWaitingIntents(ctx, taskID, round, b)
+		},
 		gaps: func() []string {
 			gaps := append(s.coverageGaps(ctx, taskID), s.planGaps(ctx, taskID)...)
 			for _, role := range missingModelRoles(s.loadAppModel(ctx, taskID)) {
@@ -211,6 +223,9 @@ type plannerRoundOps struct {
 	gaps    func() []string
 	decide  func(round, limit int, notice string) (*plannerDecision, error)
 	execute func(round int, decision *plannerDecision) error
+	// ★ P0: 放行前置事实已就绪的挂起意图(返回 true=本轮有真实执行)。
+	// nil=无依赖机制(旧调用方/离线回归), 行为与引入前完全一致。
+	dispatch func(round int) bool
 }
 
 func runPlannerRounds(ctx context.Context, startRound, baseRounds, extend, ceiling int, ops plannerRoundOps) (string, string) {
@@ -227,6 +242,13 @@ func runPlannerRounds(ctx context.Context, startRound, baseRounds, extend, ceili
 		}
 		if round > baseRounds && len(ops.gaps()) == 0 {
 			return "done", fmt.Sprintf("coverage frontier closed after %d rounds", round-1)
+		}
+		// ★ P0 事实驱动: 前置事实已就绪的挂起意图先行执行(链条自动推进)。
+		// 有真实执行就不问 LLM —— 省一次决策, 也避免 LLM 重复派同方向意图。
+		if ops.dispatch != nil && ops.dispatch(round) {
+			stalls = 0
+			notice = ""
+			continue
 		}
 		// ★ P2-13/P2-14 长思考模型输出额度容错(2026-11-30 实测): v4-pro 偶发
 		// 把额度全花在 reasoning 上 → content 为空, 或 JSON 在字符串中间被
@@ -299,31 +321,54 @@ func (s *Server) executePlannerRound(ctx context.Context, taskID string, round i
 	s.logActivity(ctx, taskID, "", "plan", map[string]any{
 		"round": round, "reasoning": decision.reasoning, "intents": decision.intents,
 	})
+	// ★ 事实驱动攻击链(P0): 依赖未就绪的意图不派单 —— 落库为 pending 挂起,
+	// 每轮开头由 dispatchWaitingIntents 在事实到位后自动放行。
+	// 不丢意图(planner 的链条规划是资产), 也不空转(未就绪不烧 worker 预算)。
+	est := s.establishedFacts(ctx, taskID)
 	var ids []string
+	var waiting []plannerIntent
 	hasDeep := false
 	for i, in := range decision.intents {
-		if i >= b.Workers {
+		req := sanitizeRequires(in.Requires)
+		ready := factRequirementsMet(req, est)
+		// 并发上限只约束本轮真正执行的意图; 挂起等事实的不占 workers 名额。
+		if ready && len(ids) >= b.Workers {
 			break
+		}
+		if !ready && len(waiting) >= b.Workers {
+			break // 挂起队列同样有界, 防 LLM 一次塞爆依赖链
 		}
 		mode := "normal"
 		if in.Mode == "deep" && !hasDeep {
 			mode = "deep"
 			hasDeep = true
 		}
+		reqB, _ := json.Marshal(req)
 		var id string
 		err := s.pool.QueryRow(ctx, `
-			INSERT INTO intents(task_id, round, seq, objective, target, mode)
-			VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,
-			taskID, round, i+1, in.Objective, in.Target, mode).Scan(&id)
+			INSERT INTO intents(task_id, round, seq, objective, target, mode, requires)
+			VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+			taskID, round, i+1, in.Objective, in.Target, mode, reqB).Scan(&id)
 		if err != nil {
 			log.Printf("[planner %s] insert intent: %v", taskID, err)
+			continue
+		}
+		if !factRequirementsMet(req, est) {
+			waiting = append(waiting, in)
+			s.logActivity(ctx, taskID, id, "system", map[string]any{
+				"msg": "intent waiting on facts", "objective": in.Objective, "requires": req,
+			})
 			continue
 		}
 		ids = append(ids, id)
 		s.logActivity(ctx, taskID, id, "system", map[string]any{"msg": "intent created", "objective": in.Objective, "target": in.Target, "mode": mode})
 	}
-	if len(ids) == 0 {
+	if len(ids) == 0 && len(waiting) == 0 {
 		return fmt.Errorf("could not persist intents")
+	}
+	if len(ids) == 0 {
+		// 全部意图都在等前置事实: 本轮不烧沙箱, 下一轮事实到位后自动放行。
+		return nil
 	}
 	// 保留原沙箱策略：deep仅意图级翻倍，单轮失败留痕后继续。
 	turns := max(b.MaxTurns, 12)
@@ -334,6 +379,63 @@ func (s *Server) executePlannerRound(ctx context.Context, taskID string, round i
 		}
 	}
 	return nil
+}
+
+// dispatchWaitingIntents: 放行前置事实已全部就绪的挂起意图(P0 事实驱动攻击链)。
+// 挂起意图 = status='pending' 且 requires 非空。事实到位(上一轮 worker 写回)
+// 后按创建序取最多 workers 个执行, 返回是否发生了真实执行。
+// 无挂起/未就绪 → false, 轮次循环照常走 LLM 决策(不改变旧行为)。
+func (s *Server) dispatchWaitingIntents(ctx context.Context, taskID string, round int, b budget) bool {
+	est := s.establishedFacts(ctx, taskID)
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, objective, target, mode, requires FROM intents
+		WHERE task_id=$1 AND status='pending' AND requires<>'[]'::jsonb
+		ORDER BY round, seq, created_at LIMIT 24`, taskID)
+	if err != nil {
+		return false
+	}
+	type wi struct {
+		id, objective, target, mode string
+		req                         []string
+	}
+	var ready []wi
+	for rows.Next() {
+		var w wi
+		var reqB []byte
+		if rows.Scan(&w.id, &w.objective, &w.target, &w.mode, &reqB) != nil {
+			continue
+		}
+		_ = json.Unmarshal(reqB, &w.req)
+		if factRequirementsMet(w.req, est) {
+			ready = append(ready, w)
+		}
+	}
+	rows.Close()
+	if len(ready) == 0 {
+		return false
+	}
+	workers := b.Workers
+	if workers < 1 {
+		workers = 1
+	}
+	if len(ready) > workers {
+		ready = ready[:workers]
+	}
+	var ids []string
+	for _, w := range ready {
+		ids = append(ids, w.id)
+		s.logActivity(ctx, taskID, w.id, "system", map[string]any{
+			"msg": "intent dispatched (precondition facts established)", "objective": w.objective, "requires": w.req,
+		})
+	}
+	turns := max(b.MaxTurns, 12)
+	if err := s.runSandbox(ctx, taskID, ids, turns); err != nil {
+		s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "sandbox round failed: " + err.Error()})
+		for _, id := range ids {
+			_, _ = s.pool.Exec(ctx, `UPDATE intents SET status='failed', updated_at=now() WHERE id=$1 AND status IN ('pending','claimed','running')`, id)
+		}
+	}
+	return true
 }
 
 func (s *Server) plannerContext(ctx context.Context, taskID string) (*llm.Pool, budget, []string, string, string, error) {
@@ -372,9 +474,10 @@ func (d plannerDecision) summaryOr(def string) string {
 }
 
 type plannerIntent struct {
-	Objective string `json:"objective"`
-	Target    string `json:"target"`
-	Mode      string `json:"mode"` // normal|deep —— deep 用于多步业务逻辑验证, turn 预算翻倍
+	Objective string   `json:"objective"`
+	Target    string   `json:"target"`
+	Mode      string   `json:"mode"`     // normal|deep —— deep 用于多步业务逻辑验证, turn 预算翻倍
+	Requires  []string `json:"requires"` // ★ 事实驱动攻击链: 前置事实键(全部 established 才可派单)
 }
 
 const plannerSystem = `You are the planner of Mr.Right, an autonomous penetration-testing platform operating ONLY against explicitly authorized targets.
@@ -395,12 +498,14 @@ Rules:
 - ★ EXECUTION DISCIPLINE: if the situation shows an EXECUTION DISCIPLINE ALERT (repeated budget exhaustion), write COMMAND-LEVEL objectives: spell out the exact one-bash-call curl/python sequence, cap request counts, forbid re-enumeration, demand immediate report on first verified result.
 - ★ MODE: set "mode":"deep" for objectives that inherently need a multi-step chain inside one worker run (e.g. login -> enumerate endpoints from frontend HTML/JS AND with the built-in enum-endpoints wordlist tool -> locate the feature -> tamper -> verify cross-account). Deep intents get a doubled turn budget; use at most ONE deep intent per round. Simple probes stay "normal".
 - Workers have a built-in endpoint-enumeration tool (generic wordlist, GET+POST cross-scan) for discovering hidden routes; objectives about attack-surface discovery should mention using it with authenticated credentials.
+- ★ FACT-DRIVEN ATTACK CHAIN: the situation may list ESTABLISHED FACTS (verified preconditions with evidence, e.g. session.alice, tier.gold, order.paid). Build the chain ON them — never re-establish a fact that is already listed. When an intent can only run AFTER a precondition is met, declare it with "requires": ["<fact key>"] (lowercase keys like session.alice / tier.gold / object.created, at most 8). Such intents are queued and dispatched AUTOMATICALLY once every required fact is established — you do NOT need to re-dispatch them. In the SAME round, also dispatch the intent that ESTABLISHES the missing facts (the situation lists what each queued intent is waiting for). Workers report facts back with evidence; a fact without evidence is rejected. If a fact stops holding (session expired), the worker invalidates it and dependent intents wait again.
+- ★ NOT APPLICABLE: if evidence proves an attack surface DOES NOT EXIST on this target (route family absent, module not implemented, dimension meaningless for it), the situation lists it under NOT APPLICABLE. Do NOT dispatch intents for those, and do NOT report them as "safe" — they are closed as not-applicable, with evidence. Workers may declare a surface not-applicable only by citing a REAL request they made (traffic id) plus a reason; a later successful request to that surface reopens it automatically. Never use not-applicable to dodge a surface you simply failed to break into — failure is a gap, not an absence.
 - Think in attack-chain order: reconnaissance -> service/app discovery -> vulnerability probing -> verification with evidence.
 - Each intent must be independently executable by a worker with shell access to standard tools (curl, nmap may require approval, python3, etc).
 - When the goal is proven AND coverage frontier is largely closed (or no rounds remain), respond done=true with a summary.
 
 Respond with ONLY a JSON object:
-{"done": false, "reasoning": "<short>", "intents": [{"objective": "<what to find out or verify>", "target": "<host or URL from scope>", "mode": "normal|deep"}], "summary": ""}
+{"done": false, "reasoning": "<short>", "intents": [{"objective": "<what to find out or verify>", "target": "<host or URL from scope>", "mode": "normal|deep", "requires": ["<optional precondition fact keys>"]}], "summary": ""}
 or when finished:
 {"done": true, "reasoning": "<short>", "intents": [], "summary": "<what was achieved, key findings>"}
 
@@ -567,6 +672,15 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 
 	sb.WriteString(fmt.Sprintf("Scope: %s\n", strings.Join(scope, ", ")))
 
+	// ★ P0 事实驱动攻击链: 已确立事实 + 等待前置的挂起意图。
+	if fs := s.factsSituation(ctx, taskID); fs != "" {
+		sb.WriteString(fs)
+	}
+	// ★ not-applicable: 凭证据关闭的不适用面(透明呈现, 不再派单)。
+	if ds := s.dispositionsSituation(ctx, taskID); ds != "" {
+		sb.WriteString(ds)
+	}
+
 	// ★ ADR-016 应用模型(权威事实): Phase A 产物优先于抽象维度清单。
 	if ms := s.modelSituation(ctx, taskID); ms != "" {
 		sb.WriteString(ms)
@@ -715,6 +829,10 @@ func (s *Server) coverageGaps(ctx context.Context, taskID string) []string {
 // 维度计入 gaps(带 BLOCKED 标记), 推动 planner 派补前置意图而非提前收敛。
 func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covered []string) {
 	blocked := s.blockedDimensions(ctx, taskID)
+	// ★ not-applicable(P0): 凭真实流量证据声明"该面不存在"的维度不再计缺口。
+	// 不适用 ≠ 安全 —— 单列呈现(报告/planner 都看得到), 但不阻塞收敛。
+	// 矛盾流量会自动重开声明(见 activeDispositions), 不是永久后门。
+	na := s.activeDispositions(ctx, taskID)
 	// 汇总该任务已完成意图目标 + 资产 value + 漏洞标题为一段可搜索语料
 	var corpus strings.Builder
 	// ★ ADR-016: 建模意图(mode='model')是只读侦察, 不计入渗透维度覆盖 ——
@@ -761,6 +879,9 @@ func (s *Server) coverageSplit(ctx context.Context, taskID string) (gaps, covere
 	text := corpus.String()
 
 	for _, a := range attackSurface {
+		if _, ok := na[a.Dim]; ok {
+			continue // 凭证据不适用: 既不算 covered 也不挂缺口
+		}
 		hit := false
 		for _, kw := range a.Kws {
 			if strings.Contains(text, kw) {

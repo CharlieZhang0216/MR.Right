@@ -503,6 +503,93 @@ CREATE TABLE IF NOT EXISTS notify_rate_buckets (
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
 
+-- ============ 迁移: 事实驱动攻击链 (P0 facts, 借鉴 ARTEX 意图-事实推理链) ============
+-- worker 写回的结构化事实(凭据到手/会话建立/前置满足)。意图可声明 requires,
+-- planner 只派前置 fact 已就绪的下一步 —— 串行攻击链在无状态一次性沙箱下按序推进。
+-- status: established=已确立; invalidated=被后续证据推翻(不再满足依赖)。
+-- evidence 必填: 无证据的事实不入库(不可作为派单依据, 防止 LLM 空口白话解锁链条)。
+CREATE TABLE IF NOT EXISTS facts (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  task_id     text NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  intent_id   text NOT NULL DEFAULT '',
+  key         text NOT NULL,
+  value       text NOT NULL DEFAULT '',
+  evidence    text NOT NULL,
+  status      text NOT NULL DEFAULT 'established', -- established|invalidated
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(task_id, key)
+);
+CREATE INDEX IF NOT EXISTS facts_task_idx ON facts(task_id, status);
+-- 意图的前置事实依赖(键数组); 空=无依赖(旧行为)。claim 侧硬校验: 未就绪拒绝领取。
+ALTER TABLE intents ADD COLUMN IF NOT EXISTS requires jsonb NOT NULL DEFAULT '[]';
+
+-- ============ 迁移: not-applicable 语义 (凭证据关闭不适用维度) ============
+-- 目标不存在某攻击面时(纯静态站无登录/无上传/无支付), 凭真实探测证据标注
+-- "不适用", 而不是让维度永远挂缺口 → resume 秒停。声明必须绑定真实 egress
+-- 流量证据(traffic_id), 无证据的声明被拒绝; 后续出现矛盾流量自动重开。
+CREATE TABLE IF NOT EXISTS surface_dispositions (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  task_id     text NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  intent_id   text NOT NULL DEFAULT '',
+  dimension   text NOT NULL,              -- attackSurface 维度名 / surface:/api/x / 矩阵模块名
+  reason      text NOT NULL,
+  traffic_id  bigint NOT NULL REFERENCES traffic(id) ON DELETE CASCADE,
+  status      text NOT NULL DEFAULT 'not_applicable', -- not_applicable|reopened
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(task_id, dimension)
+);
+ALTER TABLE surface_dispositions ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS surface_dispositions_task_idx ON surface_dispositions(task_id, status);
+
+-- ============ 迁移: 全局资产图 + 跨任务知识复利 (P1, 借鉴 ARTEX 双图分离) ============
+-- assets 仍是任务内探索图(删除级联不变); global_assets 是 tenant 级真值库,
+-- 按 scope 主机键控 —— 只有授权 scope 相交的任务才能继承(不跨 scope 泄凭据)。
+-- 任务删除不清全局库(知识复利优先, 与 report_translations 同哲学);
+-- 但 deleteTask 会显式清除该任务贡献的条目(尊重"删除任务及其数据"承诺)。
+CREATE TABLE IF NOT EXISTS global_assets (
+  id          bigserial PRIMARY KEY,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  host        text NOT NULL,              -- scope 条目归一主机(小写, 去端口)
+  kind        text NOT NULL,
+  value       text NOT NULL,
+  dedup_key   text NOT NULL,
+  meta        text NOT NULL DEFAULT '',
+  source_task text NOT NULL DEFAULT '',   -- 溯源: 哪个任务贡献的(无外键, 任务可删)
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(tenant_id, host, dedup_key)
+);
+CREATE INDEX IF NOT EXISTS global_assets_host_idx ON global_assets(tenant_id, host, kind);
+-- 任务探索锚点: 记录任务从全局库继承了哪些条目(可见可审)。
+CREATE TABLE IF NOT EXISTS task_asset_anchors (
+  task_id          text NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  tenant_id        text NOT NULL DEFAULT 't-default',
+  global_asset_id  bigint NOT NULL REFERENCES global_assets(id) ON DELETE CASCADE,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(task_id, global_asset_id)
+);
+
+-- facts / surface_dispositions / global_assets / task_asset_anchors 的 RLS 策略
+ALTER TABLE facts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE surface_dispositions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE global_assets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE task_asset_anchors ENABLE ROW LEVEL SECURITY;
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['facts','surface_dispositions','global_assets','task_asset_anchors']
+  LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = t AND policyname = 'tenant_isolation') THEN
+      EXECUTE format(
+        'CREATE POLICY tenant_isolation ON %I USING (tenant_id = current_setting(''app.tenant_id'', true)) WITH CHECK (tenant_id = current_setting(''app.tenant_id'', true))', t);
+    END IF;
+  END LOOP;
+END $$;
+
 -- ============ 迁移: 报告数据层翻译缓存 (2026-11-30 英文报告双语) ============
 -- ?lang=en 此前只切标签, 数据层(worker/planner 中文回写)原样漏进英文报告。
 -- 翻译按内容 sha256 缓存: 同一文本跨任务/跨导出只烧一次 token; 缓存键是

@@ -1818,3 +1818,71 @@ test('MTX-24: verifyAuditLedger calls the verify endpoint and refreshes the card
     assert.ok(rendered && /3/.test(rendered), 'card must refresh with the verify result');
   });
 });
+
+// ---------- 25. not-applicable 语义(凭证据关闭, 与 deferred/norole 互不覆盖) ----------
+
+const NOT_APPLICABLE = 'not-applicable: route family absent: all probes returned 404 with empty body';
+
+test('MTX-25: cellKind recognizes not-applicable as its own state, never as generic gap', () => {
+  const c = ctxWith({});
+  const kind = vm.runInContext('cellKind', c);
+  assert.equal(kind(cell('invoices', 'authz', 'gap', NOT_APPLICABLE)), 'notapplicable');
+  // 前缀语义互不覆盖: 三类 reason 各自归类
+  assert.equal(kind(cell('orders', 'file', 'gap', DEFERRED)), 'deferred');
+  assert.equal(kind(cell('admin', 'authz', 'gap', NO_ROLE)), 'norole');
+  // tested 证据优先于任何标注(后端同语义)
+  assert.equal(kind(cell('invoices', 'authz', 'tested', NOT_APPLICABLE)), 'tested');
+});
+
+test('MTX-25: progress denominator excludes not-applicable cells alongside credential gaps', () => {
+  const cells = [
+    cell('orders', 'authz', 'tested'),
+    cell('orders', 'tamper', 'pending'),
+    cell('admin', 'authz', 'gap', NO_ROLE),
+    cell('invoices', 'authz', 'gap', NOT_APPLICABLE),
+    cell('invoices', 'tamper', 'gap', NOT_APPLICABLE),
+  ];
+  const c = ctxWith(plan(cells));
+  const summary = vm.runInContext('matrixSummary', c)(cells);
+  assert.equal(summary.total, 5);
+  assert.equal(summary.notapplicable, 2);
+  assert.equal(summary.norole, 1);
+  // 可测面 = 总数 - 无凭据 - 不适用; 否则纯静态站进度永远到不了头
+  assert.equal(summary.testable, 2);
+  assert.equal(summary.byDim.authz.notapplicable, 1);
+});
+
+test('MTX-25: not-applicable renders distinct badge, evidence reason and filter chip', () => {
+  const cells = [
+    cell('orders', 'authz', 'tested'),
+    cell('invoices', 'authz', 'gap', NOT_APPLICABLE),
+    cell('admin', 'authz', 'gap', NO_ROLE),
+  ];
+  const c = ctxWith(plan(cells));
+  const out = vm.runInContext('paneModel', c)({});
+  assert.ok(out.includes('不适用'), 'not-applicable badge missing');
+  assert.ok(out.includes('notapplicable'), 'not-applicable filter chip missing');
+  const rows = vm.runInContext('renderMatrixRows', c)(cells);
+  // 证据原因必须可见(可审计), 不能被通用 hint 吞掉
+  assert.ok(rows.includes('route family absent'), 'evidence reason must stay visible');
+  assert.ok(!rows.includes('not-applicable:'), 'raw prefix must be stripped for readability');
+});
+
+test('MTX-25: sysMsg translates fact-chain and disposition lifecycle messages', () => {
+  const c = ctxWith({});
+  const sysMsg = vm.runInContext('sysMsg', c);
+  const pairs = [
+    ['intent waiting on facts', '意图挂起等待前置事实'],
+    ['intent dispatched (precondition facts established)', '前置事实就绪，意图已放行'],
+    ['fact established', '事实已确立'],
+    ['fact invalidated', '事实已推翻'],
+    ['not-applicable disposition reopened by contradicting traffic', '不适用声明被矛盾流量重开'],
+    ['inherited global asset knowledge from earlier tasks (same authorized scope)', '已继承同授权范围的跨任务资产知识'],
+    ['peer trace search', '检索同伴 worker 过程观察'],
+  ];
+  for (const [en, zh] of pairs) assert.equal(sysMsg(en), zh, `untranslated: ${en}`);
+  // 开放尾巴: 前缀翻译 + 诊断信息保留
+  assert.equal(sysMsg('fact rejected: evidence required'), '事实写回被拒：evidence required');
+  // 未知消息仍原样保留
+  assert.equal(sysMsg('brand new backend message'), 'brand new backend message');
+});

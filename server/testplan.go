@@ -268,7 +268,16 @@ func (s *Server) refreshPlanStatus(ctx context.Context, taskID string) {
 	}
 	m := s.loadAppModel(ctx, taskID)
 	requests, err := s.loadCoverageRequests(ctx, taskID)
-	if err == nil && refreshPlanCells(p, m, requests) {
+	changed := false
+	if err == nil {
+		changed = refreshPlanCells(p, m, requests)
+	}
+	// ★ not-applicable(P0): 证据重算之后再落声明 —— tested 优先于声明,
+	// 声明被矛盾流量重开时标注同步擦除(activeDispositions 已幂等重开)。
+	if applyPlanDispositions(p, s.activeDispositions(ctx, taskID)) {
+		changed = true
+	}
+	if changed {
 		s.saveTestPlan(ctx, taskID, p)
 	}
 }
@@ -556,6 +565,9 @@ func (s *Server) refreshTestPlan(ctx context.Context, taskID string) {
 		requests = nil // 不能沿用旧tested掩盖证据读取失败
 	}
 	if fresh := recompileTestPlan(m, b, old, requests); fresh != nil {
+		// ★ not-applicable(P0): 重编译会重建全部格, 声明必须在最后重新落上,
+		// 否则每轮 refresh 都把不适用标注擦掉 → 缺口复活 → resume 秒停。
+		applyPlanDispositions(fresh, s.activeDispositions(ctx, taskID))
 		s.saveTestPlan(ctx, taskID, fresh)
 	}
 }
@@ -589,12 +601,14 @@ func (s *Server) planSituation(ctx context.Context, taskID string) string {
 	if p == nil || len(p.Cells) == 0 {
 		return ""
 	}
-	var pending, tested, gaps []string
+	var pending, tested, gaps, na []string
 	for _, c := range p.Cells {
-		switch c.Status {
-		case "tested":
+		switch {
+		case c.Status == "tested":
 			tested = append(tested, c.Module+"/"+c.Dim)
-		case "gap":
+		case strings.HasPrefix(c.Reason, "not-applicable:"):
+			na = append(na, c.Module+"/"+c.Dim+" — "+strings.TrimPrefix(c.Reason, "not-applicable: "))
+		case c.Status == "gap":
 			gaps = append(gaps, c.Module+"/"+c.Dim)
 		default:
 			pending = append(pending, c.Module+"/"+c.Dim)
@@ -629,6 +643,16 @@ func (s *Server) planSituation(ctx context.Context, taskID string) string {
 			sb.WriteString("  - " + c + "\n")
 		}
 	}
+	if len(na) > 0 {
+		sb.WriteString("NOT-APPLICABLE cells (evidence-backed: the surface does NOT exist on this target — closed, NOT 'safe'; do NOT dispatch intents for them, and state them as not-applicable in the final summary):\n")
+		for i, c := range na {
+			if i >= 12 {
+				sb.WriteString(fmt.Sprintf("  … and %d more\n", len(na)-12))
+				break
+			}
+			sb.WriteString("  - " + c + "\n")
+		}
+	}
 	return sb.String()
 }
 
@@ -643,9 +667,16 @@ func planCellGaps(p *testPlan) []string {
 	}
 	out := append([]string{}, p.Gaps...)
 	for _, c := range p.Cells {
-		if c.Status != "tested" {
-			out = append(out, c.Module+"/"+c.Dim)
+		if c.Status == "tested" {
+			continue
 		}
+		// ★ not-applicable(P0): 凭真实流量证据声明"该面不存在"的格不再算缺口。
+		// 不适用 ≠ 安全 —— 矩阵/报告仍如实呈现, 只是不再阻塞收敛(resume 秒停修复)。
+		// 矛盾流量会让声明自动重开(见 activeDispositions), 不是永久后门。
+		if strings.HasPrefix(c.Reason, "not-applicable:") {
+			continue
+		}
+		out = append(out, c.Module+"/"+c.Dim)
 	}
 	return out
 }

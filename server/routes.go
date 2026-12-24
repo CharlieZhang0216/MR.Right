@@ -34,6 +34,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/internal/finish", internal(s.internalFinish))
 	mux.HandleFunc("POST /api/internal/traffic", requireInternalToken(s.cfg.EgressToken, s.internalTraffic))
 	mux.HandleFunc("POST /api/internal/llm", internal(s.internalLLM))
+	// ★ P1 worker 过程级 trace 共享(只读, task 由 intent 推导, 不跨任务)
+	mux.HandleFunc("POST /api/internal/traces", internal(s.internalTraces))
 
 	// 业务 API (JWT)
 	mux.HandleFunc("GET /api/tasks", s.requireAuth(s.listTasks))
@@ -44,6 +46,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.requireAuth(s.controlTask))
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.requireAuth(s.deleteTask))
 	mux.HandleFunc("GET /api/tasks/{id}/activity", s.requireAuth(s.taskActivity))
+	mux.HandleFunc("GET /api/tasks/{id}/traces", s.requireAuth(s.taskTraces))
+	mux.HandleFunc("GET /api/tasks/{id}/facts", s.requireAuth(s.taskFactsAPI))
+	mux.HandleFunc("GET /api/tasks/{id}/dispositions", s.requireAuth(s.taskDispositionsAPI))
 	mux.HandleFunc("GET /api/tasks/{id}/assets", s.requireAuth(s.taskAssets))
 	mux.HandleFunc("GET /api/tasks/{id}/findings", s.requireAuth(s.taskFindings))
 	mux.HandleFunc("GET /api/tasks/{id}/graph", s.requireAuth(s.taskGraph))

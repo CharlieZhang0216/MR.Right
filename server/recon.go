@@ -472,12 +472,17 @@ func extractFrontendEndpoints(body string) []string {
 // 判定依据是 egress 留痕(ground truth), 不是意图文本关键词 ——
 // "意图里提过 holdings"≠"真的打过 holdings"。这是面配额的硬信号。
 func (s *Server) unexploredSurfaces(ctx context.Context, taskID string) []string {
+	// ★ not-applicable(P0): 凭证据声明不存在的业务面不再计硬缺口。
+	na := s.activeDispositions(ctx, taskID)
 	var surfaces []string
 	if rows, err := s.pool.Query(ctx, `
 		SELECT value FROM assets WHERE task_id=$1 AND kind='surface' ORDER BY value LIMIT 40`, taskID); err == nil {
 		for rows.Next() {
 			var v string
 			if rows.Scan(&v) == nil {
+				if _, ok := na["surface:"+v]; ok {
+					continue
+				}
 				surfaces = append(surfaces, v)
 			}
 		}
@@ -524,10 +529,15 @@ func (s *Server) unexploredActions(ctx context.Context, taskID string) []string 
 	if err != nil {
 		return nil
 	}
+	// ★ not-applicable(P0): 已被证据关闭的业务面下的动作端点不再计硬缺口。
+	na := s.activeDispositions(ctx, taskID)
 	var candidates []string
 	for rows.Next() {
 		var v string
 		if rows.Scan(&v) != nil {
+			continue
+		}
+		if dispositionCoversEndpoint(na, v) {
 			continue
 		}
 		candidates = append(candidates, v)

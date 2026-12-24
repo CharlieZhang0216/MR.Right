@@ -53,6 +53,11 @@ type Server struct {
 	// (MRRIGHT_SKEPTIC_PROXY, 如 http://egress:8791)。空 = 未配置,
 	// 重放诚实降级 needs_human, 绝不绕过 egress 直连目标。
 	skepticProxyURL string
+
+	// sandboxRunner: 沙箱执行后端的注入点(仅测试用)。nil = 真实 docker 后端。
+	// PG 契约测试要验证「意图落库/挂起/放行」的编排语义而非真起容器,
+	// 与 trafficSearchBroken 同哲学: 诚实的可测性开关, 生产路径零改动。
+	sandboxRunner func(ctx context.Context, taskID string, intentIDs []string, maxTurns int) error
 }
 
 func New(cfg Config) (*Server, error) {

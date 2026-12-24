@@ -3,7 +3,7 @@
 # - egress: 作为常驻代理容器运行(compose 用同镜像 command 覆盖启动)
 # 安全基线(架构版 §5.3): 非 root, 无宿主设备; 网络层 deny-all 在 Phase 2 用 network policy 落实。
 
-FROM golang:1.26.11 AS build
+FROM golang:1.26.12 AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 ARG GOPROXY=https://proxy.golang.org,direct

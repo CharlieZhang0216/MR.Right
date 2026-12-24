@@ -240,6 +240,13 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// ★ 全局资产图(P1): source_task 无外键(全局库要活过贡献它的任务之外),
+	// 但删除承诺仍要兑现 —— 清除本任务贡献的全局条目。其他任务已继承的副本
+	// 是它们自己任务内的 assets, 随各自任务删除, 不受影响。
+	if _, err := tx.Exec(ctx, `DELETE FROM global_assets WHERE source_task=$1`, id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM tasks WHERE id=$1`, id); err != nil {
 		writeErr(w, 500, err.Error())
 		return

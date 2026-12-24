@@ -24,6 +24,9 @@ func dockerAvailable() bool {
 
 // runSandbox 起一个 runner 容器执行给定意图, 阻塞至容器结束。
 func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []string, maxTurns int) error {
+	if s.sandboxRunner != nil { // 测试注入点: 编排语义可离线验证, 生产恒 nil
+		return s.sandboxRunner(ctx, taskID, intentIDs, maxTurns)
+	}
 	if !dockerAvailable() {
 		return fmt.Errorf("docker not available")
 	}
@@ -75,6 +78,9 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 	}
 
 	s.mu.Lock()
+	if s.sandboxes == nil { // 极简构造的 Server(测试夹具)也要安全
+		s.sandboxes = map[string]string{}
+	}
 	s.sandboxes[taskID] = name
 	s.mu.Unlock()
 

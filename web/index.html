@@ -791,6 +791,7 @@ const CELL_KIND = {
   pending:  {label:'待测',     cls:'b-plain', hint:'已排入本轮预算，尚未产出结论'},
   deferred: {label:'预算延后', cls:'b-warn',  hint:'本轮轮次预算被更高优先级维度占满，未排入执行'},
   norole:   {label:'缺凭据',   cls:'b-err',   hint:'该模块没有可用角色凭据，补齐凭据后才可测'},
+  notapplicable: {label:'不适用', cls:'b-plain', hint:'凭真实流量证据确认目标不存在该攻击面（已关闭，非"安全"）；出现矛盾流量会自动重开'},
   gap:      {label:'缺口',     cls:'b-warn',  hint:'存在未覆盖原因，详见说明'},
 };
 // 维度中文标签; 未收录的维度原样显示(后端扩维时不吞信息)
@@ -813,21 +814,23 @@ function cellKind(c){
   const r = String(c.reason||'');
   if(r.startsWith('budget-deferred:')) return 'deferred';
   if(r.startsWith('no reachable role')) return 'norole';
+  if(r.startsWith('not-applicable:')) return 'notapplicable';
   return 'gap';
 }
-// matrixSummary: 矩阵聚合。testable 排除无凭据格 —— 那些格补凭据前永远测不了,
-// 计进分母会让进度永远到不了头, 用户误判平台没干活。
+// matrixSummary: 矩阵聚合。testable 排除无凭据格与不适用格 —— 前者补凭据前
+// 永远测不了, 后者目标上根本不存在该面; 计进分母会让进度永远到不了头,
+// 用户误判平台没干活。不适用凭证据关闭且矛盾流量自动重开, 不是绕过闸门的后门。
 function matrixSummary(cells){
   const list = cells||[];
-  const s = {total:list.length, tested:0, pending:0, deferred:0, norole:0, gap:0, byDim:{}};
+  const s = {total:list.length, tested:0, pending:0, deferred:0, norole:0, notapplicable:0, gap:0, byDim:{}};
   list.forEach(c=>{
     const k = cellKind(c);
     s[k] = (s[k]||0)+1;
     const d = String((c&&c.dim)||'');
-    const b = s.byDim[d] || (s.byDim[d] = {total:0, tested:0, pending:0, deferred:0, norole:0, gap:0});
+    const b = s.byDim[d] || (s.byDim[d] = {total:0, tested:0, pending:0, deferred:0, norole:0, notapplicable:0, gap:0});
     b.total++; b[k] = (b[k]||0)+1;
   });
-  s.testable = s.total - s.norole;
+  s.testable = s.total - s.norole - s.notapplicable;
   return s;
 }
 
@@ -866,6 +869,12 @@ const SYS_MSG = {
   'planner started':'planner 已启动',
   'NEGATIVE finding CONTRADICTED by traffic log — re-test required':'阴性结论被流量留痕证伪 — 需重测',
   'POSITIVE finding CONTRADICTED by traffic log (claimed accepted, log shows only 4xx) — re-test required':'阳性结论被流量留痕证伪（声称被接受，留痕仅 4xx）— 需重测',
+  'intent waiting on facts':'意图挂起等待前置事实',
+  'intent dispatched (precondition facts established)':'前置事实就绪，意图已放行',
+  'not-applicable rejected (bad dimension / no reason / no real traffic evidence)':'不适用声明被拒（维度非法/缺理由/无真实流量证据）',
+  'not-applicable disposition reopened by contradicting traffic':'不适用声明被矛盾流量重开',
+  'inherited global asset knowledge from earlier tasks (same authorized scope)':'已继承同授权范围的跨任务资产知识',
+  'peer trace search':'检索同伴 worker 过程观察',
 };
 // 有限枚举的动态消息(后端字符串拼接, 但取值集合封闭): 整条精确映射
 const SYS_MSG_ENUM = {
@@ -874,12 +883,14 @@ const SYS_MSG_ENUM = {
   'task done':'任务已完成', 'task stopped':'任务已停止', 'task failed':'任务失败',
   'task running':'任务运行中', 'task created':'任务已创建',
   'approval approved':'审批已放行', 'approval denied':'审批已拒绝',
+  'fact established':'事实已确立', 'fact invalidated':'事实已推翻',
 };
 // 开放尾巴的消息(错误诊断等): 前缀翻译 + 原始诊断信息保留
 const SYS_MSG_PREFIX = [
   ['modeling llm error:', '建模 LLM 调用失败：'],
   ['modeling sandbox round failed:', '建模沙箱轮次失败：'],
   ['sandbox round failed:', '沙箱轮次失败：'],
+  ['fact rejected:', '事实写回被拒：'],
 ];
 // planner resumed at round N (watermark from intents): 数字嵌中间, 用正则捕获
 const SYS_MSG_RES = [
@@ -1883,10 +1894,11 @@ function paneModel(tk){
       <div class="alert al-warn">${ic('alert')}<div>${gaps.map(g=>`<div>${esc(g)}</div>`).join('')}</div></div>`:''}
     ${pl.has_plan?`<div class="sec-t mt-4">${t('编译测试计划（Phase B）')}</div>
       <div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
-        <span class="bdg b-plain" title="${esc(t('分母已排除缺凭据格：那些格补齐凭据前无法测试'))}">${t('矩阵进度')} ${ms.tested}/${ms.testable}</span>
+        <span class="bdg b-plain" title="${esc(t('分母已排除缺凭据格与不适用格：前者补齐凭据前无法测试，后者目标上不存在该攻击面'))}">${t('矩阵进度')} ${ms.tested}/${ms.testable}</span>
         <span class="bdg b-plain">${t('派生轮数')} ${derived}</span>
         ${ms.deferred?`<span class="bdg b-warn" title="${esc(t(CELL_KIND.deferred.hint))}">${t('预算延后')} ${ms.deferred}</span>`:''}
         ${ms.norole?`<span class="bdg b-err" title="${esc(t(CELL_KIND.norole.hint))}">${t('缺凭据')} ${ms.norole}</span>`:''}
+        ${ms.notapplicable?`<span class="bdg b-plain" title="${esc(t(CELL_KIND.notapplicable.hint))}">${t('不适用')} ${ms.notapplicable}</span>`:''}
         ${ms.gap?`<span class="bdg b-warn">${t('缺口格')} ${ms.gap}</span>`:''}
       </div>
       ${ms.deferred?`<div class="alert al-warn">${ic('alert')}<div>
@@ -1901,7 +1913,7 @@ function paneModel(tk){
             ${esc(dimLabel(d))} <span class="dim">${b.tested}/${b.total}</span></button>`;}).join('')}
       </div>
       <div class="btn-group mb-3">
-        ${[['',t('全部')],['tested',t('已测')],['pending',t('待测')],['deferred',t('预算延后')],['norole',t('缺凭据')]]
+        ${[['',t('全部')],['tested',t('已测')],['pending',t('待测')],['deferred',t('预算延后')],['norole',t('缺凭据')],['notapplicable',t('不适用')]]
           .filter(([k])=>!k||ms[k]>0)
           .map(([k,label])=>`<button class="btn btn-sm ${MTX_FILTER.kind===k?'on':''}"
             onclick="MTX_FILTER.kind='${k}';renderTaskPane()">${label}${k?` ${ms[k]}`:''}</button>`).join('')}
@@ -1922,9 +1934,11 @@ function renderMatrixRows(cells){
       <th style="width:100px">${t('状态')}</th><th>${t('说明')}</th></tr></thead>
     <tbody>${list.map(c=>{
       const k=cellKind(c), meta=CELL_KIND[k]||CELL_KIND.gap;
-      // 已知态给可操作提示; 未知原因原样显示, 不吞后端诊断信息
+      // 已知态给可操作提示; 不适用态附证据原因(可审计); 未知原因原样显示不吞诊断
       const known = k==='deferred'||k==='norole'||k==='tested'||k==='pending';
-      const note = known ? t(meta.hint) : String(c.reason||'');
+      const note = k==='notapplicable'
+        ? String(c.reason||'').replace(/^not-applicable:\s*/,'') || t(meta.hint)
+        : (known ? t(meta.hint) : String(c.reason||''));
       return `<tr><td>${esc(c.module)}</td>
         <td title="${esc(c.dim)}">${esc(dimLabel(c.dim))}</td>
         <td><span class="bdg ${meta.cls}">${t(meta.label)}</span></td>
