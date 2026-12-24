@@ -263,6 +263,9 @@ func (s *Server) taskFactsAPI(w http.ResponseWriter, r *http.Request) {
 func (s *Server) taskDispositionsAPI(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	taskID := r.PathValue("id")
+	// 重算是懒触发的(planner 轮/写回时); API 读前也先对照真实流量重开矛盾声明,
+	// 否则新矛盾流量到达后、下一轮 planner 前, 控制台会短暂展示已作废的声明。
+	s.activeDispositions(ctx, taskID)
 	items := []map[string]any{}
 	if rows, err := s.pool.Query(ctx, `
 		SELECT d.dimension, d.reason, d.status, d.traffic_id,
@@ -288,6 +291,47 @@ func (s *Server) taskDispositionsAPI(w http.ResponseWriter, r *http.Request) {
 
 // ---------- not-applicable(凭证据关闭不适用维度) ----------
 
+// normalizeDispositionDimension: 确定性形态归一(零 LLM)。
+// 真实任务观察: worker 常把描述写进 dimension("surface:/backup.sql.gz full SQL
+// dump"、"surface:/admin (write/tamper endpoints)")。路径本身合法时剥离描述
+// 尾巴救回声明; 救不回的保持原样交给校验拒绝 —— 不静默吞掉、不猜测语义。
+// 多路径列表/自造前缀(authz:/x)语义不明确, 一律不归一。
+func normalizeDispositionDimension(dim string) string {
+	dim = strings.TrimSpace(dim)
+	if !strings.HasPrefix(dim, "surface:/") {
+		return dim
+	}
+	body := strings.TrimPrefix(dim, "surface:")
+	// 路径字符集: RFC 3986 unreserved + sub-delims + "/"(不含空格/括号/逗号)。
+	// 取最长合法路径前缀; 后面跟的是描述就剥掉。
+	end := 0
+	for end < len(body) {
+		c := body[end]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.ContainsRune("/-._~!$&'*+;=:@%", rune(c))
+		if !ok {
+			break
+		}
+		end++
+	}
+	path := body[:end]
+	if len(path) < 2 || !strings.HasPrefix(path, "/") {
+		return dim
+	}
+	if end == len(body) {
+		return dim // 已规范
+	}
+	// 尾巴必须以分隔符起(空格/括号/破折号)才是"描述"; 逗号/分号是列表
+	// 分隔符 —— 多路径列表语义不明确(只关第一个面会静默丢声明), 保持原样拒绝。
+	if !strings.ContainsRune(" \t\n()（）—–", rune(body[end])) {
+		return dim
+	}
+	if strings.ContainsAny(path, "{}<>\"'\\") {
+		return dim
+	}
+	return "surface:" + path
+}
+
 // validDispositionDimension: 声明目标必须是已知维度名、业务面(surface:/api/x)
 // 或矩阵模块名。开放集合但做形态校验, 防垃圾键。
 func validDispositionDimension(dim string, knownDims map[string]bool) bool {
@@ -298,13 +342,21 @@ func validDispositionDimension(dim string, knownDims map[string]bool) bool {
 	if knownDims[dim] {
 		return true
 	}
-	// 业务面: 任意绝对路径(不限 /api —— 靶机路由风格各异, 过度限制会误伤)
-	if strings.HasPrefix(dim, "surface:/") && !strings.ContainsAny(dim, " \t\n{}<>\"'\\") {
+	// 业务面: 任意绝对路径(不限 /api —— 靶机路由风格各异, 过度限制会误伤)。
+	// 逗号/分号是列表分隔符: 多路径声明语义不明确, 拒绝(不静默只关第一个)。
+	if strings.HasPrefix(dim, "surface:/") && !strings.ContainsAny(dim, " \t\n{}<>\"'\\,;，；") {
 		return true
 	}
-	// 矩阵单格: "<module>/<dim>" —— 模块整体不适用与单维不适用是两回事
-	if mod, d, ok := strings.Cut(dim, "/"); ok {
-		return validMatrixName(mod) && knownDims[d] && cellDimSet()[d]
+	if a, b, ok := strings.Cut(dim, "/"); ok {
+		// 复合覆盖维度: 两段都是已知 attackSurface 维度且至少一段带连字符
+		// (payment-state/numeric-precision) = 两个维度同时不适用, 合法。
+		// 当前 15 个覆盖维度均无连字符, 与模块名空间天然不相交;
+		// 带连字符的形态要求保证未来扩维也不会与模块单格语义混淆。
+		if knownDims[a] && knownDims[b] && (strings.Contains(a, "-") || strings.Contains(b, "-")) {
+			return true
+		}
+		// 矩阵单格: "<module>/<dim>" —— 模块整体不适用与单维不适用是两回事
+		return validMatrixName(a) && knownDims[b] && cellDimSet()[b]
 	}
 	// 矩阵模块名: 小写字母数字与 -/_ (与建模模块命名一致)
 	return validMatrixName(dim)
@@ -426,6 +478,23 @@ func dispositionContradicts(dim string, kws []string, requests []coverageRequest
 	return false
 }
 
+// compoundCoverageDims: 复合覆盖维度声明 → 成员维度列表(非复合返回 nil)。
+// 与 validDispositionDimension 的复合格式判定同口径: 两段都必须是已知
+// attackSurface 维度且至少一段带连字符(与模块名空间不相交)。
+func compoundCoverageDims(dim string, knownDims map[string]bool) []string {
+	if strings.HasPrefix(dim, "surface:") {
+		return nil
+	}
+	a, b, ok := strings.Cut(dim, "/")
+	if !ok || !knownDims[a] || !knownDims[b] {
+		return nil
+	}
+	if !strings.Contains(a, "-") && !strings.Contains(b, "-") {
+		return nil
+	}
+	return []string{a, b}
+}
+
 // activeDispositions: 任务当前有效的不适用声明(dimension → reason)。
 // 每次调用都对照全量真实流量重开矛盾声明(幂等, 确定性, 零 LLM)。
 func (s *Server) activeDispositions(ctx context.Context, taskID string) map[string]string {
@@ -453,8 +522,21 @@ func (s *Server) activeDispositions(ctx context.Context, taskID string) map[stri
 	for _, a := range attackSurface {
 		kwOf[a.Dim] = a.Kws
 	}
+	known := knownDispositionDims()
 	for _, d := range all {
-		if dispositionContradicts(d.dim, kwOf[d.dim], requests) {
+		// 复合覆盖维度: 任一成员维度被矛盾即整体重开(与声明语义对称)。
+		members := compoundCoverageDims(d.dim, known)
+		if members == nil {
+			members = []string{d.dim}
+		}
+		contradicted := false
+		for _, m := range members {
+			if dispositionContradicts(m, kwOf[m], requests) {
+				contradicted = true
+				break
+			}
+		}
+		if contradicted {
 			_, _ = s.pool.Exec(ctx, `
 				UPDATE surface_dispositions SET status='reopened'
 				WHERE task_id=$1 AND dimension=$2 AND status='not_applicable'`, taskID, d.dim)
@@ -464,6 +546,10 @@ func (s *Server) activeDispositions(ctx context.Context, taskID string) map[stri
 			continue
 		}
 		out[d.dim] = d.reason
+		// 复合声明展开到每个成员维度: 覆盖判定(coverageSplit)按单维查表。
+		for _, m := range members {
+			out[m] = d.reason
+		}
 	}
 	return out
 }

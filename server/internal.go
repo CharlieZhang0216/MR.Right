@@ -588,7 +588,9 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 	// 避免"先声明不适用再打成功"的窗口。矛盾即重开, 不是覆盖闸门的永久后门。
 	knownDims := knownDispositionDims()
 	for _, d := range req.Dispositions {
-		dim := strings.TrimSpace(d.Dimension)
+		// 形态归一: worker 常把描述写进 dimension("surface:/x full SQL dump"),
+		// 路径合法时确定性剥离尾巴救回声明; 救不回的仍按原样校验拒绝。
+		dim := normalizeDispositionDimension(d.Dimension)
 		reason := strings.TrimSpace(d.Reason)
 		tid := s.resolveDispositionEvidence(ctx, req.TaskID, d.TrafficID, d.Method, d.URL)
 		if !validDispositionDimension(dim, knownDims) || reason == "" || tid == 0 {

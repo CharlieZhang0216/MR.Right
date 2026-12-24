@@ -161,6 +161,94 @@ func TestDispositionEvidenceAndReopenPostgresOptional(t *testing.T) {
 	}
 }
 
+// 真实任务观察: worker 把描述写进 dimension、用复合覆盖维度名。
+// 归一必须救回合法声明; 复合声明展开到成员维度且任一矛盾即整体重开。
+func TestDispositionNormalizationAndCompoundPostgresOptional(t *testing.T) {
+	s, ctx := factsFixture(t)
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO traffic(id,task_id,host,method,url,status_code,source)
+		VALUES(9201,'fa-t1','shop.test:8080','GET','http://shop.test:8080/api/pay',404,'egress')`); err != nil {
+		t.Fatal(err)
+	}
+	// 描述性尾巴 → 归一后入库(证据仍是真实流量)
+	out := wbPost(t, s, `{"task_id":"fa-t1","dispositions":[
+		{"dimension":"surface:/api/pay (payment endpoints absent)","reason":"all 404","method":"GET","url":"http://shop.test:8080/api/pay"},
+		{"dimension":"payment-state/numeric-precision","reason":"no payment domain on target","method":"GET","url":"http://shop.test:8080/api/pay"}]}`)
+	if out["dispositions"].(float64) != 2 {
+		t.Fatalf("normalized + compound dispositions must be accepted: %v", out)
+	}
+	na := s.activeDispositions(ctx, "fa-t1")
+	if _, ok := na["surface:/api/pay"]; !ok {
+		t.Fatalf("descriptive tail must be stripped: %v", na)
+	}
+	// 复合声明展开: 两个成员维度都可查(coverageSplit 按单维查表)
+	if _, ok := na["payment-state"]; !ok {
+		t.Fatalf("compound must expand to members: %v", na)
+	}
+	if _, ok := na["numeric-precision"]; !ok {
+		t.Fatalf("compound must expand to both members: %v", na)
+	}
+	// 多路径列表语义不明确 → 仍拒绝(不静默只关第一个)
+	out = wbPost(t, s, `{"task_id":"fa-t1","dispositions":[
+		{"dimension":"surface:/api/a,/api/b","reason":"x","method":"GET","url":"http://shop.test:8080/api/pay"}]}`)
+	if out["dispositions_rejected"].(float64) != 1 {
+		t.Fatalf("multi-path list must stay rejected: %v", out)
+	}
+	// 任一成员维度出现矛盾 2xx → 复合声明整体重开
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO traffic(id,task_id,host,method,url,status_code,source,resp_body)
+		VALUES(9202,'fa-t1','shop.test:8080','POST','http://shop.test:8080/api/checkout',200,'egress','{"status":"pay-success","order":"flipped to success"}')`); err != nil {
+		t.Fatal(err)
+	}
+	na = s.activeDispositions(ctx, "fa-t1")
+	if _, ok := na["payment-state"]; ok {
+		t.Fatal("contradicting payment traffic must reopen the compound disposition")
+	}
+	var dst string
+	_ = s.pool.QueryRow(ctx, `SELECT status FROM surface_dispositions WHERE task_id='fa-t1' AND dimension='payment-state/numeric-precision'`).Scan(&dst)
+	if dst != "reopened" {
+		t.Fatalf("compound row must be reopened, got %s", dst)
+	}
+}
+
+// 控制台读 dispositions 前必须先对照真实流量重算: 矛盾流量到达后、下一轮
+// planner 之前, API 不得继续展示已作废的 not_applicable(重开是懒触发的,
+// 读路径也要触发, 否则窗口期内人看到的是假状态)。
+func TestDispositionsAPIReopensStalePostgresOptional(t *testing.T) {
+	s, ctx := factsFixture(t)
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO traffic(id,task_id,host,method,url,status_code,source)
+		VALUES(9301,'fa-t1','shop.test:8080','GET','http://shop.test:8080/api/refunds',404,'egress')`); err != nil {
+		t.Fatal(err)
+	}
+	out := wbPost(t, s, `{"task_id":"fa-t1","dispositions":[{"dimension":"surface:/api/refunds","reason":"all 404","method":"GET","url":"http://shop.test:8080/api/refunds"}]}`)
+	if out["dispositions"].(float64) != 1 {
+		t.Fatalf("seed disposition: %v", out)
+	}
+	// 矛盾 2xx 直接落库(模拟 egress 上报, 不经写回自检)
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO traffic(id,task_id,host,method,url,status_code,source)
+		VALUES(9302,'fa-t1','shop.test:8080','GET','http://shop.test:8080/api/refunds',200,'egress')`); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/api/tasks/fa-t1/dispositions", nil)
+	req.SetPathValue("id", "fa-t1")
+	rec := httptest.NewRecorder()
+	s.taskDispositionsAPI(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("dispositions api: %d", rec.Code)
+	}
+	var body struct {
+		Dispositions []struct{ Dimension, Status string } `json:"dispositions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Dispositions) != 1 || body.Dispositions[0].Status != "reopened" {
+		t.Fatalf("api read must reopen stale disposition, got %+v", body.Dispositions)
+	}
+}
+
 // 全局资产: 同 scope 新任务继承(带 inherited 标记+锚点); 不同 scope 绝不继承;
 // 删除任务清除自身贡献, 不影响他任务已继承副本。
 func TestGlobalAssetInheritanceScopeAndPurgePostgresOptional(t *testing.T) {

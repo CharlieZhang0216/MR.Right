@@ -116,6 +116,55 @@ func TestValidDispositionDimension(t *testing.T) {
 	}
 }
 
+// 真实任务观察: worker 会把描述写进 dimension("surface:/backup.sql.gz full SQL dump")、
+// 用未收录的复合维度名("payment-state/numeric-precision")。形态归一必须确定性
+// 救回这些合法声明, 而不是让证据闸门把可用性问题误伤成"无证据"。
+func TestNormalizeDispositionDimension(t *testing.T) {
+	cases := map[string]string{
+		// 描述性尾巴剥离(路径本身合法)
+		"surface:/backup.sql.gz full SQL dump":                 "surface:/backup.sql.gz",
+		"surface:/admin (write/tamper endpoints)":              "surface:/admin",
+		"surface:/api/invoices — route family absent, all 404": "surface:/api/invoices",
+		// 前导空白
+		"  surface:/api/orders  ": "surface:/api/orders",
+		// 已规范的原样(幂等)
+		"surface:/api/invoices": "surface:/api/invoices",
+		"payment-state":         "payment-state",
+		"orders/tamper":         "orders/tamper",
+	}
+	for in, want := range cases {
+		if got := normalizeDispositionDimension(in); got != want {
+			t.Errorf("normalize(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// 救不回的保持原样(交给校验拒绝, 不静默吞掉)
+	for _, in := range []string{
+		"surface:/api/users,/api/orders,/api/accounts", // 多路径列表: 语义不明确, 拒
+		"authz:/api/login",             // 自造前缀: 拒
+		"directory-listing:/api/files", // 自造前缀: 拒
+		"", "garbage",
+	} {
+		if got := normalizeDispositionDimension(in); got != strings.TrimSpace(in) {
+			t.Errorf("normalize(%q) must stay unchanged, got %q", in, got)
+		}
+	}
+}
+
+// 复合覆盖维度: "payment-state/numeric-precision" 两段都是已知 attackSurface
+// 维度时是合法声明(两个维度同时不适用), 不得当成矩阵单格拒绝。
+func TestValidDispositionCompoundCoverageDims(t *testing.T) {
+	known := knownDispositionDims()
+	for _, d := range []string{"payment-state/numeric-precision", "race-condition/payment-state"} {
+		if !validDispositionDimension(d, known) {
+			t.Errorf("compound coverage dims must be accepted: %q", d)
+		}
+	}
+	// 混合形态仍拒: 一段是模块一段是覆盖维度没有确定语义
+	if validDispositionDimension("orders/payment-state", known) {
+		t.Error("module/coverage-dim mix must stay rejected")
+	}
+}
+
 func TestDispositionContradicts(t *testing.T) {
 	kws := []string{"invoice"}
 	ok2xx := coverageRequest{URL: "http://t/api/invoices", Status: 200}
