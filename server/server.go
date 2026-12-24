@@ -154,6 +154,10 @@ func (s *Server) recoverOnStartup() {
 		UPDATE approvals SET status='expired', decided_by='restart-recovery', decided_at=now()
 		WHERE status='pending'`)
 
+	// 2b. 超窗 pending 问答 → expired(窗口内的保留: 重启不应吃掉刚提的问题,
+	// runner 续跑后仍会轮询; 超窗的与审批同策略诚实过期)。
+	s.expireStaleQuestions(ctx)
+
 	// 3. 悬挂意图
 	tag2, _ := s.pool.Exec(ctx, `
 		UPDATE intents SET status='failed', updated_at=now()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/charliezhang0216/mr.right/core/scope"
@@ -70,6 +71,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			MaxTurns     int    `json:"max_turns"`
 			ExtendRounds int    `json:"extend_rounds"` // ADR-010 动态扩展轮(0=默认2, 负数=禁用)
 			Modeling     string `json:"modeling"`      // ADR-016 Phase A 建模("off"=禁用, 默认启用)
+			Noise        string `json:"noise"`         // Noise Governor 档位(relaxed/moderate/strict, 默认 relaxed=现行为)
 		} `json:"budget"`
 		Start         bool   `json:"start"`
 		Acknowledged  bool   `json:"acknowledged"`   // 外部目标授权断言(必勾)
@@ -112,6 +114,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Budget.MaxTurns == 0 {
 		req.Budget.MaxTurns = 14
+	}
+	// Noise Governor: 缺省 relaxed(现行为零回归); 非法档位 400 ——
+	// 不静默吞掉用户意图, 也不让拼错的档位悄悄变成"不限速"。
+	req.Budget.Noise = strings.ToLower(strings.TrimSpace(req.Budget.Noise))
+	if req.Budget.Noise == "" {
+		req.Budget.Noise = "relaxed"
+	}
+	switch req.Budget.Noise {
+	case "relaxed", "moderate", "strict":
+	default:
+		writeErr(w, 400, "invalid budget.noise: must be relaxed, moderate or strict")
+		return
 	}
 	scopeB, _ := json.Marshal(req.Scope)
 	budgetB, _ := json.Marshal(req.Budget)
@@ -234,7 +248,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	for _, tbl := range []string{"traffic", "activity", "approvals", "llm_usage", "notify_events"} {
+	for _, tbl := range []string{"traffic", "activity", "approvals", "llm_usage", "notify_events", "operator_questions"} {
 		if _, err := tx.Exec(ctx, `DELETE FROM `+tbl+` WHERE task_id=$1`, id); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -709,7 +723,7 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 	if beforeID > 0 {
 		pageWhere += fmt.Sprintf(` AND id < %d`, beforeID)
 	}
-	q := `SELECT id, task_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at, source, length(resp_body) AS resp_len FROM traffic`
+	q := `SELECT id, task_id, intent_id, host, method, url, status_code, denied, deny_reason, duration_ms, created_at, source, length(resp_body) AS resp_len, throttle_wait_ms FROM traffic`
 	q += pageWhere
 	queryArgs := pageArgs
 	q += trafficOrderBy(filter) + fmt.Sprintf(` LIMIT %d`, limit)
@@ -722,18 +736,19 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for rows.Next() {
 		var id int64
-		var tid, host, method, url, denyReason, source string
+		var tid, iid, host, method, url, denyReason, source string
 		var code, respLen int
 		var denied bool
-		var dur int64
+		var dur, throttleWait int64
 		var ts time.Time
-		if err := rows.Scan(&id, &tid, &host, &method, &url, &code, &denied, &denyReason, &dur, &ts, &source, &respLen); err != nil {
+		if err := rows.Scan(&id, &tid, &iid, &host, &method, &url, &code, &denied, &denyReason, &dur, &ts, &source, &respLen, &throttleWait); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
-			"id": id, "task_id": tid, "host": host, "method": method, "url": url,
+			"id": id, "task_id": tid, "intent_id": iid, "host": host, "method": method, "url": url,
 			"status_code": code, "denied": denied, "deny_reason": denyReason,
 			"duration_ms": dur, "created_at": ts, "source": source, "resp_len": respLen,
+			"throttle_wait_ms": throttleWait,
 		})
 	}
 	// 游标翻页: oldest_id 是本页最旧行, has_more 判定「同一筛选口径下

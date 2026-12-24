@@ -231,6 +231,9 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS authz_note      text NOT NULL DEFAULT
 -- internalTraffic 入库时按 created_at 落在哪个意图的执行窗内归属。
 -- 旧数据为 ''(报告佐证留痕回退到任务级端点匹配)。
 ALTER TABLE traffic ADD COLUMN IF NOT EXISTS intent_id text NOT NULL DEFAULT '';
+-- Noise Governor: 平台节流排队等待时长(ms)。0=未节流; >0=排队后真实转发,
+-- 诚实标注平台约束(不是 denied, 也不是目标响应的一部分)。
+ALTER TABLE traffic ADD COLUMN IF NOT EXISTS throttle_wait_ms bigint NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS traffic_intent_idx ON traffic(task_id, intent_id) WHERE intent_id <> '';
 
 -- ============ 迁移: 应用模型驱动规划 (ADR-016 两阶段范式) ============
@@ -609,6 +612,35 @@ DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='report_translations' AND policyname='tenant_isolation') THEN
     CREATE POLICY tenant_isolation ON report_translations
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
+
+-- ============ 迁移: Operator Handoff (2026-12-24 worker 提问-人工回答) ============
+-- 借鉴 ARTEX ask_operator: worker 遇到凭据/验证码/scope 决策等无法自主决定的
+-- 问题时挂起提问, 操作员在控制台回答后 worker 续跑。与 approvals 的区别:
+-- approvals 是"批/拒一个动作", handoff 是"自由文本问答"(给凭据/给验证码/给指示)。
+-- 超时 expired 诚实降级 —— worker 收到 expired 后把该面标注未覆盖, 不伪造答案。
+CREATE TABLE IF NOT EXISTS operator_questions (
+  id         text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id  text NOT NULL DEFAULT 't-default',
+  task_id    text NOT NULL,
+  intent_id  text NOT NULL DEFAULT '',
+  question   text NOT NULL,
+  context    text NOT NULL DEFAULT '',          -- worker 附带的现场说明(可选)
+  status     text NOT NULL DEFAULT 'pending',   -- pending|answered|skipped|expired
+  answer     text NOT NULL DEFAULT '',
+  answered_by text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  answered_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS operator_questions_pending_idx ON operator_questions(status, created_at);
+ALTER TABLE operator_questions ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='operator_questions' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON operator_questions
       USING (tenant_id = current_setting('app.tenant_id', true))
       WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
   END IF;

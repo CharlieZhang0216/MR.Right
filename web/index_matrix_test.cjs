@@ -327,14 +327,14 @@ function overviewCtx(tk, lang) {
     ic: () => '', console,
   });
   const src = [];
-  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'SEV_COLOR']) {
+  for (const n of ['SEV_LABEL', 'SEV_CLASS', 'SEV_COLOR', 'NOISE_LABEL']) {
     const line = lines.find(l => l.startsWith(`const ${n} = `));
     assert.ok(line, `missing constant ${n}`);
     src.push(line);
   }
   src.push(declaration('t'));
   for (const n of ['esc', 'truncate', 'num', 'fmtTime', 'fmtTokens', 'sevBadge',
-    'trustBadge', 'tokenKpi', 'tokenBreakdown', 'severityBars', 'paneOverview']) {
+    'trustBadge', 'tokenKpi', 'tokenBreakdown', 'severityBars', 'noiseBadge', 'paneOverview']) {
     src.push(declaration(n));
   }
   vm.runInContext(src.join('\n'), context);

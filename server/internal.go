@@ -83,9 +83,9 @@ func (s *Server) internalRules(w http.ResponseWriter, r *http.Request) {
 func (s *Server) internalScopes(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, scope FROM tasks WHERE status='running'
+		SELECT id, scope, budget FROM tasks WHERE status='running'
 		UNION
-		SELECT t.id, t.scope FROM tasks t
+		SELECT t.id, t.scope, t.budget FROM tasks t
 		WHERE EXISTS (SELECT 1 FROM skeptic_grants g WHERE g.task_id=t.id AND g.expires_at > now())`)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"tasks": []any{}})
@@ -95,13 +95,25 @@ func (s *Server) internalScopes(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for rows.Next() {
 		var id string
-		var scopeB []byte
-		if err := rows.Scan(&id, &scopeB); err != nil {
+		var scopeB, budgetB []byte
+		if err := rows.Scan(&id, &scopeB, &budgetB); err != nil {
 			continue
 		}
 		var items []string
 		_ = json.Unmarshal(scopeB, &items)
-		out = append(out, map[string]any{"task_id": id, "scope": items})
+		// Noise Governor 档位随 scope 下发(数据面强制执行的唯一来源)。
+		// 缺省/解析失败 → relaxed: 老任务与脏数据绝不意外收紧。
+		noise := "relaxed"
+		var budget struct {
+			Noise string `json:"noise"`
+		}
+		if json.Unmarshal(budgetB, &budget) == nil {
+			switch strings.ToLower(strings.TrimSpace(budget.Noise)) {
+			case "moderate", "strict":
+				noise = strings.ToLower(strings.TrimSpace(budget.Noise))
+			}
+		}
+		out = append(out, map[string]any{"task_id": id, "scope": items, "noise": noise})
 	}
 	writeJSON(w, 200, map[string]any{"tasks": out})
 }
@@ -457,24 +469,22 @@ func (s *Server) internalStep(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// intentForTraffic: 把一条流量归属到当时正在执行的意图。
-// 单意图(常态)精确; 并行多意图取最近开始者(启发式, 报告佐证仅取 ≤5 条样本,
-// 误差可接受); 无活动意图返回 ”(报告回退任务级端点匹配)。
+// intentForTraffic: 无显式归属时的降级路径。
+// 单活动意图(常态)精确归属; 并行多意图无法区分 → 返回 ''(诚实留空,
+// 报告回退任务级端点匹配)。此前取"最近开始者"的启发式在双 worker 并行时
+// 把全部流量记给一个意图(实测 ea01534a: seq2 意图 0 流量), 覆盖矩阵失真。
+// 显式归属(egress 代理身份携带 intent)才是并行场景的正解。
 func (s *Server) intentForTraffic(taskID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := s.activeIntents[taskID]
-	if len(m) == 0 {
+	if len(m) != 1 {
 		return ""
 	}
-	var best string
-	var bestT time.Time
-	for id, t := range m {
-		if best == "" || t.After(bestT) {
-			best, bestT = id, t
-		}
+	for id := range m {
+		return id
 	}
-	return best
+	return ""
 }
 
 // ---------- 写回(资产/漏洞) ----------
@@ -678,6 +688,10 @@ func (s *Server) internalTraffic(w http.ResponseWriter, r *http.Request) {
 		RespBody    string `json:"resp_body"`
 		DurationMs  int64  `json:"duration_ms"`
 		AuthContext string `json:"auth_context"`
+		IntentID    string `json:"intent_id"`
+		// ThrottleWaitMs: egress Noise Governor 排队等待(平台约束诚实标注)。
+		// 负数按 0 处理; 不影响 denied 语义(排队后真实转发 ≠ 拦截)。
+		ThrottleWaitMs int64 `json:"throttle_wait_ms"`
 	}](r)
 	if err != nil {
 		writeErr(w, 400, "bad request")
@@ -687,13 +701,31 @@ func (s *Server) internalTraffic(w http.ResponseWriter, r *http.Request) {
 	// Task identity comes from egress proxy authentication. Unattributed
 	// traffic stays unattributed instead of borrowing the latest running task.
 	taskID := req.TaskID
-	// ★ 意图归属(报告证据溯源): 按活动意图时间窗启发式归属; 无则 ''。
-	intentID := s.intentForTraffic(taskID)
+	// ★ 意图归属(报告证据溯源): 显式归属优先 —— egress 从已认证代理身份
+	// (taskID.intentID:token)解析 intent 并上报。只接受属于该任务的真实
+	// 意图 ID(伪造/跨任务 ID 拒绝归属, 流量仍入库)。无显式归属时降级:
+	// 单活动意图精确归属; 多活动意图诚实留空 —— 时间窗猜"最近开始者"在
+	// 双 worker 并行时把全部流量记给一个意图(实测 seq2 全 0), 覆盖判定失真。
+	intentID := ""
+	if req.IntentID != "" && taskID != "" {
+		var ok bool
+		if err := s.pool.QueryRow(ctx,
+			`SELECT EXISTS(SELECT 1 FROM intents WHERE id=$1 AND task_id=$2)`,
+			req.IntentID, taskID).Scan(&ok); err == nil && ok {
+			intentID = req.IntentID
+		}
+	}
+	if intentID == "" {
+		intentID = s.intentForTraffic(taskID)
+	}
+	if req.ThrottleWaitMs < 0 {
+		req.ThrottleWaitMs = 0
+	}
 	if _, err := s.pool.Exec(ctx, `
-		INSERT INTO traffic(task_id, host, method, url, status_code, denied, deny_reason, req_body, resp_body, duration_ms, intent_id, source, auth_context)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'egress',$12)`,
+		INSERT INTO traffic(task_id, host, method, url, status_code, denied, deny_reason, req_body, resp_body, duration_ms, intent_id, source, auth_context, throttle_wait_ms)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'egress',$12,$13)`,
 		taskID, req.Host, req.Method, req.URL, req.StatusCode, req.Denied, req.DenyReason,
-		truncBody(req.ReqBody), truncRespBody(req.URL, req.RespBody), req.DurationMs, intentID, normalizeTrafficAuthContext(req.AuthContext)); err != nil {
+		truncBody(req.ReqBody), truncRespBody(req.URL, req.RespBody), req.DurationMs, intentID, normalizeTrafficAuthContext(req.AuthContext), req.ThrottleWaitMs); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

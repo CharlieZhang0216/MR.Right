@@ -260,7 +260,7 @@ func TestAuthContextReportTraffic(t *testing.T) {
 				want = authContextTestDigest(authContextTestReportToken, r.Header.Values("Authorization"), r.Header.Values("Cookie"))
 			}
 			p.reportTraffic(r, proxyCred{taskID: "auth-context-task", ok: true}, r.URL.Host,
-				http.StatusCreated, false, "", []byte("request-body"), []byte("response-body"), 7*time.Millisecond)
+				http.StatusCreated, false, "", []byte("request-body"), []byte("response-body"), 7*time.Millisecond, 0)
 			rep := authContextTestReceive(t, reports)
 			if rep.AuthContext != want {
 				t.Fatalf("report digest = %q, want %q", rep.AuthContext, want)
@@ -280,7 +280,7 @@ func TestAuthContextReportConnectOpaque(t *testing.T) {
 		if denied {
 			reason = "test-deny"
 		}
-		p.reportConnect(proxyCred{taskID: "auth-context-task", ok: true}, "target.invalid:443", denied, reason)
+		p.reportConnect(proxyCred{taskID: "auth-context-task", ok: true}, "target.invalid:443", denied, reason, 0)
 		rep := authContextTestReceive(t, reports)
 		if rep.AuthContext != "" {
 			t.Fatalf("opaque CONNECT context must be unknown, got %q", rep.AuthContext)

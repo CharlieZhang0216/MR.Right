@@ -39,13 +39,13 @@ missing = sorted(k for k in keys if k not in en_keys)
 #   1. NAV / TASK_TABS:  label:'仪表盘'
 #   2. VIEW_TITLES:      dashboard:'仪表盘'
 #   3. stLabel / about:  ['待启动','Created']  (zh,en 成对数组)
-#   4. 语义映射表:       CELL_KIND / DIM_LABEL / BLOCK_KIND / SYS_MSG / SYS_MSG_PREFIX
+#   4. 语义映射表:       CELL_KIND / DIM_LABEL / BLOCK_KIND / SYS_MSG / SYS_MSG_PREFIX / Q_STATUS
 #      这些表的值在运行时经 t(meta.label) / t(SYS_MSG[s]) 间接引用。
 #      不识别它们会把线上真在用的译文误报成「可清理」, 照着删就砸翻译。
 CJK = re.compile(r"[一-鿿]")
 dynamic = set()
 # 映射表内的中文字面量(键或值)一律视为已引用
-for tbl in ("CELL_KIND", "DIM_LABEL", "BLOCK_KIND", "EVIDENCE_ROLE", "NOTIFY_KIND_LABEL", "NOTIFY_EVENT_LABEL", "NOTIFY_STATUS_LABEL", "ACT_KIND_LABEL", "GRAPH_REL_LABEL", "GRAPH_STATE_LABEL", "SYS_MSG", "SYS_MSG_ENUM", "SYS_MSG_PREFIX", "SYS_MSG_RES"):
+for tbl in ("CELL_KIND", "DIM_LABEL", "BLOCK_KIND", "EVIDENCE_ROLE", "NOTIFY_KIND_LABEL", "NOTIFY_EVENT_LABEL", "NOTIFY_STATUS_LABEL", "ACT_KIND_LABEL", "GRAPH_REL_LABEL", "GRAPH_STATE_LABEL", "SYS_MSG", "SYS_MSG_ENUM", "SYS_MSG_PREFIX", "SYS_MSG_RES", "Q_STATUS", "NOISE_LABEL"):
     m = re.search(r"^const " + tbl + r"\s*=\s*[\{\[]", html, re.M)
     if not m:
         continue
@@ -60,7 +60,7 @@ for tbl in ("CELL_KIND", "DIM_LABEL", "BLOCK_KIND", "EVIDENCE_ROLE", "NOTIFY_KIN
 for pat in (
     r"label:\s*'([^']+)'",
     r"group:\s*'([^']+)'",
-    r"(?:dashboard|tasks|task_detail|approvals|findings|traffic|rules|settings):\s*'([^']+)'",
+    r"(?:dashboard|tasks|task_detail|approvals|questions|findings|traffic|rules|settings):\s*'([^']+)'",
     r"\[\s*'([^']+)'(?:\s*,\s*'[^']*')?\s*\]",
     r",\s*'([^']+)'\s*\]",
     r"\?\s*'([^']+)'\s*:",

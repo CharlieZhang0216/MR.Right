@@ -290,6 +290,7 @@ hr.sep{border:0;border-top:1px solid var(--bd);margin:var(--sp-4) 0}
 .k-observation{background:var(--bg-3);color:var(--tx-2)}
 .k-writeback{background:var(--ok-bg);color:var(--ok)}
 .k-approval_wait,.k-approval{background:var(--err-bg);color:var(--err)}
+.k-operator_question{background:var(--pur-bg);color:var(--pur)}
 .k-finish{background:var(--acc-bg);color:var(--acc)}
 .k-system{background:var(--bg-3);color:var(--tx-3)}
 .k-error{background:var(--err-bg);color:var(--err)}
@@ -303,6 +304,7 @@ hr.sep{border:0;border-top:1px solid var(--bd);margin:var(--sp-4) 0}
 .ev-k-tool_call{border-left-color:var(--warn)}
 .ev-k-writeback{border-left-color:var(--ok)}
 .ev-k-approval_wait,.ev-k-approval{border-left-color:var(--err)}
+.ev-k-operator_question{border-left-color:var(--pur)}
 .ev-k-finish{border-left-color:var(--acc)}
 .ev-k-error{border-left-color:var(--err)}
 .live-dot{width:7px;height:7px;border-radius:var(--r-full);background:var(--ok);display:inline-block;animation:pulse 1.6s infinite}
@@ -580,6 +582,7 @@ const ICONS = {
   lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   save:'<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
   more:'<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  chat:'<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
   flag:'<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
   inbox:'<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
 };
@@ -875,6 +878,7 @@ const SYS_MSG = {
   'not-applicable disposition reopened by contradicting traffic':'不适用声明被矛盾流量重开',
   'inherited global asset knowledge from earlier tasks (same authorized scope)':'已继承同授权范围的跨任务资产知识',
   'peer trace search':'检索同伴 worker 过程观察',
+  'operator question expired (no answer within window)':'人工提问超时（窗口内无人回答）',
 };
 // 有限枚举的动态消息(后端字符串拼接, 但取值集合封闭): 整条精确映射
 const SYS_MSG_ENUM = {
@@ -884,6 +888,7 @@ const SYS_MSG_ENUM = {
   'task running':'任务运行中', 'task created':'任务已创建',
   'approval approved':'审批已放行', 'approval denied':'审批已拒绝',
   'fact established':'事实已确立', 'fact invalidated':'事实已推翻',
+  'operator question answered':'人工提问已回答', 'operator question skipped':'人工提问已跳过',
 };
 // 开放尾巴的消息(错误诊断等): 前缀翻译 + 原始诊断信息保留
 const SYS_MSG_PREFIX = [
@@ -919,6 +924,17 @@ function stLabel(s){
   return LANG==='zh'?m[0]:m[1];
 }
 const ST_CLASS = {created:'b-plain', running:'b-ok', done:'b-acc', stopped:'b-warn', failed:'b-err'};
+/* Noise Governor 档位语义(与 egress parseNoiseProfile 一一对应)。
+   relaxed 是默认=现行为, 徽章只在显式收紧时醒目提示。 */
+const NOISE_LABEL = {relaxed:'不限速', moderate:'适中节流', strict:'严格节流'};
+function noiseBadge(profile){
+  const p=String(profile||'relaxed').toLowerCase();
+  const label=NOISE_LABEL[p]||p;
+  const cls=p==='strict'?'b-warn':p==='moderate'?'b-info':'b-plain';
+  const hint=p==='relaxed'?t('出网不限速（默认，现行为）')
+    :t('超限请求排队等待不丢弃；429/503 自动退避；等待时长诚实留痕（平台约束，不是目标防御）');
+  return `<span class="bdg ${cls}" title="${esc(hint)}">${ic('clock','ic ic-sm')}${t('出网节流')} · ${esc(t(label))}</span>`;
+}
 function sevBadge(s){ const k=String(s||'info').toLowerCase(); return `<span class="bdg ${esc(SEV_CLASS[k]||'b-info')}"><span class="dot"></span>${esc(SEV_LABEL[k]||k)}</span>`; }
 /* ---- 漏洞分档(P1-5, 与 server listTasks 的 severity_counts 对齐) ----
    只渲染五档已知严重度, 零档省略; 后端没给分档时回落到总数, 绝不捏造分布。 */
@@ -991,13 +1007,14 @@ const NAV = [
   {group:'测试执行', groupEn:'Testing', items:[
     {id:'tasks', label:'任务', icon:'target'},
     {id:'approvals', label:'审批', icon:'hand', countKey:'approvals'},
+    {id:'questions', label:'人工问答', icon:'chat', countKey:'questions'},
     {id:'findings', label:'漏洞库', icon:'bug'}]},
   {group:'治理与审计', groupEn:'Governance', items:[
     {id:'traffic', label:'流量留痕', icon:'globe'},
     {id:'rules', label:'拦截规则', icon:'shield'}]},
   {group:'系统', groupEn:'System', items:[{id:'settings', label:'设置', icon:'gear'}]},
 ];
-const VIEW_TITLES = {dashboard:'仪表盘', tasks:'任务', task_detail:'任务详情', approvals:'审批',
+const VIEW_TITLES = {dashboard:'仪表盘', tasks:'任务', task_detail:'任务详情', approvals:'审批', questions:'人工问答',
   findings:'漏洞库', traffic:'流量留痕', rules:'拦截规则', settings:'设置'};
 function renderNav(){
   $('#sb-nav').innerHTML = NAV.map(g=>`
@@ -1104,7 +1121,7 @@ function nav(view, arg){
   c.innerHTML = skel(3);
   window.scrollTo(0,0);
   const V = {dashboard:viewDashboard, tasks:viewTasks, task_detail:viewTaskDetail,
-    approvals:viewApprovals, findings:viewFindings, traffic:viewTraffic,
+    approvals:viewApprovals, questions:viewQuestions, findings:viewFindings, traffic:viewTraffic,
     rules:viewRules, settings:viewSettings};
   (V[view]||viewDashboard)(arg);
   refreshCounts();
@@ -1124,6 +1141,13 @@ async function refreshCounts(){
     const n = Number(apps&&apps.matched)||0;
     const el = $('.cnt[data-cnt="approvals"]');
     if(el){ el.textContent = n; el.classList.toggle('hidden', n===0); }
+  }catch(e){}
+  try{
+    // Operator Handoff: pending 计数同样走服务端全量, worker 挂起等人不能漏报。
+    const qs = await api('/api/questions?status=pending&limit=1');
+    const qn = Number(qs&&qs.pending)||0;
+    const qel = $('.cnt[data-cnt="questions"]');
+    if(qel){ qel.textContent = qn; qel.classList.toggle('hidden', qn===0); }
   }catch(e){}
 }
 
@@ -1518,6 +1542,15 @@ function openNewTaskModal(){
         <label class="lbl" for="nt-extend">${t('扩展轮数')} <span class="hint">${t('覆盖空白未填满时自动追加（0 = 关闭）')}</span></label>
         <input class="inp" id="nt-extend" type="number" min="0" max="6" value="2" style="width:120px">
       </div>
+      <div class="field">
+        <label class="lbl" for="nt-noise">${t('出网节流')} <span class="hint">${t('默认不限速（现行为）；脆弱目标建议收紧')}</span></label>
+        <select class="sel" id="nt-noise" style="width:auto;min-width:280px">
+          <option value="relaxed" selected>${t('不限速（默认）')}</option>
+          <option value="moderate">${t('适中 · 60 请求/分 · 并发 10')}</option>
+          <option value="strict">${t('严格 · 20 请求/分 · 并发 3')}</option>
+        </select>
+        <div class="fld-help">${t('收紧后超限请求排队等待（不丢弃），目标返回 429/503 时自动退避（5s/30s/120s）。节流等待会诚实标注在流量留痕中——它是平台约束，不是目标防御。')}</div>
+      </div>
       <div class="fld-help">${t('建议：业务逻辑靶场 rounds≥5、turns≥14（多步交互需要更深预算）；经典漏洞靶场 rounds=4、turns=10 即可。')}</div>
       <div class="field mt-3">
         <label class="sw"><input type="checkbox" id="nt-start" checked><span class="track"></span><span class="txt">${t('创建后立即启动')}</span></label>
@@ -1581,6 +1614,7 @@ async function polishIntent(){
     const b=d.budget||{};
     setIf('#nt-rounds', b.max_rounds); setIf('#nt-workers', b.workers);
     setIf('#nt-turns', b.max_turns); setIf('#nt-extend', b.extend_rounds);
+    setIf('#nt-noise', b.noise);
     refreshAuthGate();
     const notesEl=$('#nt-polish-notes');
     if(notesEl){
@@ -1617,7 +1651,8 @@ async function submitTask(){
     const r = await api('/api/tasks',{method:'POST',body:JSON.stringify({
       title, goal: fullGoal, scope,
       budget:{max_rounds:+$('#nt-rounds').value||5, workers:+$('#nt-workers').value||2,
-              max_turns:+$('#nt-turns').value||14, extend_rounds:+$('#nt-extend').value||0},
+              max_turns:+$('#nt-turns').value||14, extend_rounds:+$('#nt-extend').value||0,
+              noise:($('#nt-noise')&&$('#nt-noise').value)||'relaxed'},
       start:$('#nt-start').checked,
       preauth_writes: $('#nt-preauth')?.checked || undefined,
       acknowledged: ext ? true : undefined,
@@ -1647,6 +1682,7 @@ const TASK_TABS = [
   {id:'assets', label:'资产', icon:'box'},
   {id:'traffic', label:'流量', icon:'globe'},
   {id:'approvals', label:'审批', icon:'hand'},
+  {id:'questions', label:'人工问答', icon:'chat'},
   {id:'intents', label:'意图', icon:'layers'},
   {id:'graph', label:'攻击链图', icon:'layers'},
   {id:'model', label:'应用模型', icon:'box'},
@@ -1655,7 +1691,7 @@ const TASK_TABS = [
    上一个任务的流量/发现/活动/图 —— 数据泄漏到错误的任务上下文里。 */
 function clearTaskCache(){
   for(const k of ['task','tf','ta','tt','tmeta','tacts','tactMeta','tmodel','tplan',
-    'tappr','intents','tgraph','tgraphTask','actUnread','actFilter','evDetailResp',
+    'tappr','tq','intents','tgraph','tgraphTask','actUnread','actFilter','evDetailResp',
     'lastRetestIntent']){
     delete CUR.cache[k];
   }
@@ -1717,24 +1753,27 @@ async function viewTaskDetail(id){
 async function loadTaskCounts(tid){
   // token 消耗随任务刷新同步更新(running 任务的 llm_usage 持续增长)
   api(`/api/tasks/${tid}`).then(tk=>{ if(tk&&tk.id){ CUR.cache.task=tk; } }).catch(()=>{});
-  const [f,ap,as,tr,acts,mdl,pln] = await Promise.all([
+  const [f,ap,as,tr,acts,mdl,pln,qs] = await Promise.all([
     api(`/api/tasks/${tid}/findings`).catch(()=>[]),
     api('/api/approvals').catch(()=>[]),
     api(`/api/tasks/${tid}/assets`).catch(()=>[]),
     api(`/api/traffic?task_id=${tid}`).catch(()=>({items:[]})),
     api(`/api/tasks/${tid}/activity`).catch(()=>({items:[]})),
     api(`/api/tasks/${tid}/model`).catch(()=>({has_model:false})),
-    api(`/api/tasks/${tid}/plan`).catch(()=>({has_plan:false}))]);
+    api(`/api/tasks/${tid}/plan`).catch(()=>({has_plan:false})),
+    api(`/api/questions?task_id=${tid}`).catch(()=>({items:[]}))]);
   const actItems=listItems(acts);
   CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=listItems(tr); CUR.cache.tmeta=tr||{};
   CUR.cache.tacts=actItems; CUR.cache.tactMeta=acts||{};
   CUR.cache.tmodel=mdl||{has_model:false}; CUR.cache.tplan=pln||{has_plan:false};
   CUR.cache.tappr=(ap||[]).filter(x=>x.task_id===tid);
+  CUR.cache.tq=listItems(qs);
   CUR.cache.intents=extractIntents(actItems);
   const set=(k,v)=>{ const el=$(`.n[data-tn="${k}"]`); if(el){ el.textContent=v; el.classList.toggle('hidden',!v); } };
   set('findings',f.length); set('assets',as.length); set('traffic',(tr&&tr.total)||0);
   // 活动角标用服务端全量, 不拿窗口行数冒充
   set('approvals',CUR.cache.tappr.length); set('activity',(acts&&acts.total)||actItems.length); set('intents',CUR.cache.intents.length);
+  set('questions',(CUR.cache.tq||[]).filter(x=>x.status==='pending').length);
   if(CUR.view==='task_detail') renderTaskPane();
 }
 function extractIntents(acts){
@@ -1757,7 +1796,7 @@ function renderTaskPane(){
   const pane=$('#task-pane'); if(!pane) return;
   const tk=CUR.cache.task; if(!tk) return;
   const R={overview:paneOverview, activity:paneActivity, findings:paneFindings, assets:paneAssets,
-    traffic:paneTraffic, approvals:paneApprovals, intents:paneIntents, graph:paneGraph, model:paneModel};
+    traffic:paneTraffic, approvals:paneApprovals, questions:paneQuestions, intents:paneIntents, graph:paneGraph, model:paneModel};
   // 防御: 单个 pane 渲染异常不允许白屏整个任务详情(滚动升级/脏数据兜底)
   try{
     pane.innerHTML=(R[CUR.taskTab]||paneOverview)(tk);
@@ -1811,6 +1850,7 @@ function paneOverview(tk){
           <span class="bdg b-plain">${t('扩展轮')} ${budget.extend_rounds||0}</span>
           <span class="bdg b-plain">${t('并发 worker')} ${budget.workers||'—'}</span>
           <span class="bdg b-plain">${t('单 worker 轮数')} ${budget.max_turns||'—'}</span>
+          ${noiseBadge(budget.noise)}
           ${tk.preauth_writes===true
             ?`<span class="bdg b-pur" title="${esc(t('创建任务时显式开启：授权范围内写操作免逐条审批（deny 与越界出网不受影响）'))}${tk.preauth_writes_at?' · '+esc(fmtTime(tk.preauth_writes_at)):''}">${ic('zap','ic ic-sm')}${t('无人值守写放行')}</span>`
             :tk.preauth_writes===false
@@ -1985,7 +2025,7 @@ function severityBars(sev,total){
    ============================================================ */
 const ACT_KIND_LABEL = {
   plan:'规划', tool_call:'工具调用', observation:'执行结果', writeback:'发现回写',
-  approval_wait:'等待审批', approval:'审批裁决', finish:'任务收尾', system:'系统', error:'错误',
+  approval_wait:'等待审批', approval:'审批裁决', operator_question:'人工提问', finish:'任务收尾', system:'系统', error:'错误',
 };
 function actKindLabel(k){ return ACT_KIND_LABEL[k]?t(ACT_KIND_LABEL[k]):(k||'—'); }
 /* activityQuery: 组装服务端查询串。空值一律省略, 不下发无意义参数。 */
@@ -2192,6 +2232,8 @@ function connectStream(tid){
     }
     const st=$('#stream-state'); if(st) st.textContent=t('实时连接中');
     refreshLightCounts();
+    // handoff 提问/回答/过期都会发活动帧 —— 拉最新问答, 角标与面板实时跟随
+    if(d.kind==='operator_question' || (d.payload&&d.payload.question_id)) refreshTaskQuestions();
   });
   es.addEventListener('task', e=>{
     let d; try{ d=JSON.parse(e.data); }catch(err){ return; }
@@ -2241,6 +2283,10 @@ function renderEvent(d){
     case 'approval':
       body=`<div class="ev-b"><span class="bdg ${p.decision==='approved'?'b-ok':'b-err'}">${esc(p.decision||'')}</span>
         <span class="dim">${esc(p.command||'')}</span></div>`; break;
+    case 'operator_question':
+      body=`<div class="ev-b"><span class="bdg b-pur">${ic('chat','ic ic-sm')}${t('等待人工回答')}</span>
+        <span>${esc(truncate(p.question||'',300))}</span>
+        <div class="dim" style="margin-top:2px"><a onclick="switchTaskTab('questions')" style="cursor:pointer">${t('前往「人工问答」回答 →')}</a></div></div>`; break;
     case 'finish':
       body=`<div class="ev-b">${ic('flag','ic ic-sm')} ${esc(truncate(p.summary||'',600))}</div>`; break;
     case 'error':
@@ -2563,8 +2609,10 @@ async function openTrafficDetail(id){
     <div class="row wrap" style="gap:var(--sp-2)">
       <span class="bdg ${d.denied?'b-err':'b-ok'}">${d.denied?t('平台拦截'):t('放行')}</span>
       <span class="bdg b-plain">${d.status_code||'—'}</span>
-      <span class="dim">${esc(d.host||'')} · ${d.duration_ms||0}ms · ${fmtFull(d.created_at)}</span></div>
+      <span class="dim">${esc(d.host||'')} · ${d.duration_ms||0}ms · ${fmtFull(d.created_at)}</span>
+      ${d.intent_id?`<span class="bdg b-plain mono" title="${esc(t('已认证代理身份携带的意图归属（证据溯源）'))}">${t('意图')} ${esc(String(d.intent_id).slice(0,8))}</span>`:''}</div>
     ${d.denied&&d.deny_reason?`<div class="alert al-err mt-2">${ic('shield')}<div>${esc(d.deny_reason)}${t('（平台约束，不是目标防御）')}</div></div>`:''}
+    ${d.throttle_wait_ms>0?`<div class="alert al-info mt-2">${ic('clock')}<div>${t('平台节流排队等待 {n}ms 后真实转发（平台约束，不是目标防御，也不是拦截）。',{n:num(d.throttle_wait_ms)})}</div></div>`:''}
     <div class="mono dim mt-2" style="word-break:break-all">${esc(d.url||'')}</div>
     ${body(t('请求体'), d.req_body, d.req_len, d.req_truncated)}
     ${body(t('响应体'), d.resp_body, d.resp_len, d.resp_truncated)}`,
@@ -2654,7 +2702,8 @@ function paneTraffic(){
           <td class="mono">${esc(x.method||'')}</td>
           <td class="mono trunc" style="max-width:150px" title="${esc(x.host)}">${esc(x.host||'')}</td>
           <td class="mono trunc" style="max-width:340px" title="${esc(x.url)}">${esc(truncate(path||x.url||'',90))}
-            ${x.denied&&x.deny_reason?`<div class="dim">⛔ ${esc(x.deny_reason)}</div>`:''}</td>
+            ${x.denied&&x.deny_reason?`<div class="dim">⛔ ${esc(x.deny_reason)}</div>`:''}
+            ${x.throttle_wait_ms>0?`<div class="dim" title="${esc(t('平台节流排队等待（不是目标防御，请求已真实转发）'))}">${ic('clock','ic ic-sm')} ${t('节流等待')} ${num(x.throttle_wait_ms)}ms</div>`:''}</td>
           <td class="num">${x.status_code||'—'}</td>
           <td class="num dim">${x.resp_len==null?'—':num(x.resp_len)}</td>
           <td class="num">${x.duration_ms||0}ms</td>
@@ -2698,6 +2747,16 @@ function paneApprovals(){
           <button class="btn btn-sm btn-ok" onclick="decideApproval('${x.id}','approved')">${ic('check','ic ic-sm')}${t('放行')}</button>
           <button class="btn btn-sm btn-danger" onclick="decideApproval('${x.id}','denied')">${ic('x','ic ic-sm')}${t('拒绝')}</button>`:'<span class="dim">—</span>'}</td>
       </tr>`).join('')}</tbody></table></div>
+  </div>`;
+}
+function paneQuestions(){
+  const qs=CUR.cache.tq||[];
+  if(!qs.length) return `<div class="card-b">${emptyState('chat', t('本次任务未发起人工提问'),
+    t('worker 遇到无法自主获取的凭据 / 验证码 / MFA / scope 决策时，会提问并挂起等待你的回答。'))}</div>`;
+  const pend=qs.filter(x=>x.status==='pending').length;
+  return `<div class="card-b">
+    ${pend?`<div class="alert al-warn">${ic('chat')}<div><b>${t('{n} 个问题等待回答',{n:pend})}</b> —— ${t('worker 已挂起。30 分钟无人回答将超时，该测试面标注为未覆盖（不伪造答案）。')}</div></div>`:''}
+    ${qs.map(q=>questionCard(q)).join('')}
   </div>`;
 }
 function paneIntents(){
@@ -2944,6 +3003,140 @@ async function decideAllPending(decision){
   }
   toast(t('批量完成：成功 {ok}{fail}',{ok, fail:fail?', '+t('失败 {n}',{n:fail}):''}), fail?'warn':'ok');
   refreshCounts(); viewApprovals();
+}
+
+/* ============================================================
+   人工问答(Operator Handoff)
+   ★ 与审批的区别: 审批批/拒一个动作; handoff 是自由文本问答(凭据/验证码/
+     MFA/scope 决策)。worker 提问后挂起长轮询, 回答后原文回传续跑; 超时
+     expired / 跳过 skipped 诚实降级 —— 把该面标注未覆盖, 绝不伪造答案。
+   ★ pending 计数走服务端全量, 不数窗口行(与审批同一条诚实性红线)。
+   ============================================================ */
+const Q_FILTER={status:'pending'};
+const Q_STATUS={pending:['待回答','b-warn'], answered:['已回答','b-ok'], skipped:['已跳过','b-plain'], expired:['已过期','b-err']};
+/* Q_DRAFTS: 回答草稿按问题 id 留存 —— SSE/轮询触发的重渲染绝不吃掉
+   用户打了一半的回答(与活动流「不抢滚动条」同一条不打断原则)。 */
+const Q_DRAFTS={};
+function qStatusBadge(s){ const m=Q_STATUS[s]||[s,'b-plain']; return `<span class="bdg ${m[1]}">${s==='pending'?'<span class="dot"></span>':''}${esc(t(m[0]))}</span>`; }
+async function viewQuestions(){
+  setTitle(t('人工问答'));
+  setActions(`<button class="btn" onclick="viewQuestions()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>`);
+  let qs; try{ qs=await api('/api/questions'); }catch(e){ qs={items:[]}; }
+  const items=listItems(qs);
+  CUR.cache.questions=items;
+  CUR.cache.qMeta={total:Number(qs&&qs.total)||items.length, pending:Number(qs&&qs.pending)||0};
+  const tasks=CUR.cache.tasks||await api('/api/tasks').catch(()=>[]);
+  CUR.cache.tasks=tasks;
+  const tmap={}; (tasks||[]).forEach(tk=>tmap[tk.id]=tk.title);
+  CUR.cache.taskMap=tmap;
+  const pendN=CUR.cache.qMeta.pending;
+  $('#content').innerHTML=`
+    ${pendN?`<div class="alert al-warn">${ic('chat')}<div>
+      <b>${t('{n} 个问题等待你的回答',{n:pendN})}</b> —— ${t('worker 已挂起等待人工输入（凭据 / 验证码 / MFA / scope 决策）。回答后原文回传，worker 立即续跑；30 分钟无人回答将超时，该测试面标注为未覆盖（不会伪造答案）。')}</div></div>`
+    :`<div class="alert al-ok">${ic('check')}<div>${t('没有待回答的问题。worker 遇到无法自主获取的凭据 / 验证码 / scope 决策时，会实时提问到这里。')}</div></div>`}
+    <div class="card">
+      <div class="card-h">
+        <h3>${ic('chat','ic ic-sm')}${t('问答队列')}</h3><div class="sp"></div>
+        <div class="row wrap" style="gap:var(--sp-2)">
+          ${['pending','answered','skipped','expired',''].map(s=>`<button class="chip ${Q_FILTER.status===s?'on':''}"
+            onclick="Q_FILTER.status='${s}';renderQuestionRows()">${s===''?t('全部'):t((Q_STATUS[s]||[s])[0])}</button>`).join('')}
+        </div>
+      </div>
+      <div class="card-b" id="q-rows"></div>
+    </div>`;
+  hydrateIcons($('#content'));
+  renderQuestionRows();
+  addTimer(refreshQuestionsLive, 8000);
+}
+function renderQuestionRows(){
+  const items=CUR.cache.questions||[];
+  const tmap=CUR.cache.taskMap||{};
+  const rows=items.filter(q=>!Q_FILTER.status||q.status===Q_FILTER.status);
+  const box=$('#q-rows'); if(!box) return;
+  if(!rows.length){ box.innerHTML=emptyState('chat', t('没有符合条件的问题'),''); hydrateIcons(box); return; }
+  const meta=CUR.cache.qMeta||{};
+  const truncNote=(meta.total>items.length)?`<div class="dim" style="padding:var(--sp-2) 0">${t('仅显示最近 {w} 条 / 全量 {n} 条（待回答问题始终优先展示）',{w:num(items.length),n:num(meta.total)})}</div>`:'';
+  box.innerHTML=truncNote+rows.map(q=>questionCard(q,tmap[q.task_id])).join('');
+  hydrateIcons(box);
+}
+/* questionCard: 单个问题卡片(全局队列与任务详情共用)。pending 展开回答框,
+   终局态展示答案/跳过/过期原文。所有人工可见文本一律 esc 防注入。 */
+function questionCard(q, taskTitle){
+  const pend=q.status==='pending';
+  const ctx=q.context?`<div class="dim" style="margin-top:6px;font-size:var(--fs-xs);white-space:pre-wrap;word-break:break-word">${ic('info','ic ic-sm')} ${esc(q.context)}</div>`:'';
+  const head=`<div class="row wrap sb" style="gap:var(--sp-2);align-items:baseline">
+      <div class="strong" style="flex:1;min-width:0;word-break:break-word">${esc(q.question)}</div>
+      ${qStatusBadge(q.status)}</div>
+    <div class="row wrap dim" style="gap:var(--sp-3);margin-top:6px;font-size:var(--fs-xs)">
+      ${taskTitle?`<span>${ic('target','ic ic-sm')} <a onclick="openTask('${q.task_id}')" style="cursor:pointer">${esc(truncate(taskTitle,28))}</a></span>`:`<span class="mono">${esc(q.task_id||'—')}</span>`}
+      ${q.intent_id?`<span class="mono">${t('意图')} ${esc(String(q.intent_id).slice(0,8))}</span>`:''}
+      <span>${ic('clock','ic ic-sm')} ${fmtTime(q.created_at)}</span>
+      ${q.answered_by?`<span>${t('回答人')} ${esc(q.answered_by)}</span>`:''}</div>${ctx}`;
+  let foot='';
+  if(pend){
+    foot=`<div style="margin-top:var(--sp-3)">
+      <textarea class="ta" id="q-ans-${q.id}" style="min-height:56px" oninput="Q_DRAFTS['${q.id}']=this.value"
+        placeholder="${esc(t('输入回答（凭据 / 验证码 / 决策说明），原文回传给 worker…'))}">${esc(Q_DRAFTS[q.id]||'')}</textarea>
+      <div class="row wrap" style="gap:var(--sp-2);margin-top:var(--sp-2)">
+        <button class="btn btn-sm btn-primary" onclick="submitAnswer('${q.id}')">${ic('check','ic ic-sm')}${t('发送回答')}</button>
+        <button class="btn btn-sm" onclick="skipQuestion('${q.id}')">${ic('x','ic ic-sm')}${t('跳过（标注未覆盖）')}</button>
+        <span class="dim" style="font-size:var(--fs-xs);align-self:center">${t('跳过 = 明确告知 worker 无法提供，该面按未覆盖处理，绝不伪造答案')}</span>
+      </div></div>`;
+  }else if(q.status==='answered'){
+    foot=`<div class="alert al-ok" style="margin-top:var(--sp-3)">${ic('check')}<div><b>${t('已回答')}</b><div class="mono" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(q.answer)}</div></div></div>`;
+  }else if(q.status==='skipped'){
+    foot=`<div class="dim" style="margin-top:var(--sp-3)">${ic('x','ic ic-sm')} ${t('操作员已跳过 —— worker 将把该测试面标注为未覆盖（inconclusive），不会伪造答案。')}</div>`;
+  }else if(q.status==='expired'){
+    foot=`<div class="dim" style="margin-top:var(--sp-3)">${ic('clock','ic ic-sm')} ${t('等待超时（30 分钟无人回答）—— worker 已把该测试面标注为未覆盖，未伪造答案。')}</div>`;
+  }
+  return `<div class="card" style="margin-bottom:var(--sp-3);${pend?'border-color:var(--warn)':''}"><div class="card-b">${head}${foot}</div></div>`;
+}
+async function submitAnswer(id){
+  const el=$('#q-ans-'+id); const answer=el?el.value.trim():'';
+  if(!answer){ toast(t('回答不能为空（或选择跳过）'),'warn'); return; }
+  try{
+    await api(`/api/questions/${id}/answer`,{method:'POST',body:JSON.stringify({answer})});
+    delete Q_DRAFTS[id];
+    toast(t('已回答，worker 将继续执行'),'ok');
+    afterQuestionChange();
+  }catch(e){ toast(t('回答失败：{msg}',{msg:e.message}),'err'); }
+}
+async function skipQuestion(id){
+  if(!await confirmModal(t('跳过这个问题'),
+    t('跳过后 worker 会把该测试面标注为未覆盖（inconclusive），不会伪造答案。确认无法提供所需信息？'),
+    t('确认跳过'), true)) return;
+  try{
+    await api(`/api/questions/${id}/answer`,{method:'POST',body:JSON.stringify({skip:true})});
+    delete Q_DRAFTS[id];
+    toast(t('已跳过，worker 将标注该面未覆盖'),'ok');
+    afterQuestionChange();
+  }catch(e){ toast(t('操作失败：{msg}',{msg:e.message}),'err'); }
+}
+function afterQuestionChange(){
+  refreshCounts();
+  if(CUR.view==='questions') viewQuestions();
+  else if(CUR.view==='task_detail'){ loadTaskCounts(CUR.taskId); }
+}
+/* refreshQuestionsLive: 问答视图驻留时轮询刷新(新问题实时可见)。
+   草稿经 Q_DRAFTS 保留, 重渲染不打断输入。 */
+async function refreshQuestionsLive(){
+  if(CUR.view!=='questions') return;
+  let qs; try{ qs=await api('/api/questions'); }catch(e){ return; }
+  const items=listItems(qs);
+  CUR.cache.questions=items;
+  CUR.cache.qMeta={total:Number(qs&&qs.total)||items.length, pending:Number(qs&&qs.pending)||0};
+  renderQuestionRows();
+}
+/* refreshTaskQuestions: 任务详情驻留时, SSE 帧提示问答状态变化后拉最新。 */
+function refreshTaskQuestions(){
+  const tid=CUR.taskId; if(!tid || CUR.view!=='task_detail') return;
+  api(`/api/questions?task_id=${tid}`).then(qs=>{
+    CUR.cache.tq=listItems(qs);
+    const n=(CUR.cache.tq||[]).filter(x=>x.status==='pending').length;
+    const el=$('.n[data-tn="questions"]');
+    if(el){ el.textContent=n; el.classList.toggle('hidden',!n); }
+    if(CUR.taskTab==='questions') renderTaskPane();
+  }).catch(()=>{});
 }
 
 /* ============================================================
@@ -3236,7 +3429,8 @@ function renderTrafficRows(){
         <td class="mono">${esc(x.method||'')}</td>
         <td class="mono trunc" style="max-width:150px" title="${esc(x.host)}">${esc(x.host||'')}</td>
         <td class="mono trunc" style="max-width:320px" title="${esc(x.url)}">${esc(truncate(path||x.url||'',88))}
-          ${x.denied&&x.deny_reason?`<div class="dim">⛔ ${esc(x.deny_reason)}</div>`:''}</td>
+          ${x.denied&&x.deny_reason?`<div class="dim">⛔ ${esc(x.deny_reason)}</div>`:''}
+          ${x.throttle_wait_ms>0?`<div class="dim" title="${esc(t('平台节流排队等待（不是目标防御，请求已真实转发）'))}">${ic('clock','ic ic-sm')} ${t('节流等待')} ${num(x.throttle_wait_ms)}ms</div>`:''}</td>
         <td class="dim trunc" style="max-width:150px">${x.task_id?`<a onclick="event.stopPropagation();openTask('${esc(x.task_id)}')" style="cursor:pointer">${esc(truncate(tmap[x.task_id]||x.task_id.slice(0,8),20))}</a>`:'—'}</td>
         <td class="num">${x.status_code||'—'}</td>
         <td class="num dim">${x.resp_len==null?'—':num(x.resp_len)}</td>

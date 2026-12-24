@@ -232,42 +232,45 @@ func (s *Server) trafficDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	const maxBody = 64 << 10 // 64KiB: 足够看清结构, 又不至于把抽屉撑爆
 	var out struct {
-		ID         int64     `json:"id"`
-		TaskID     string    `json:"task_id"`
-		Host       string    `json:"host"`
-		Method     string    `json:"method"`
-		URL        string    `json:"url"`
-		StatusCode int       `json:"status_code"`
-		Denied     bool      `json:"denied"`
-		DenyReason string    `json:"deny_reason"`
-		DurationMS int64     `json:"duration_ms"`
-		CreatedAt  time.Time `json:"created_at"`
-		Source     string    `json:"source"`
-		ReqBody    string    `json:"req_body"`
-		RespBody   string    `json:"resp_body"`
-		ReqLen     int       `json:"req_len"`
-		RespLen    int       `json:"resp_len"`
+		ID             int64     `json:"id"`
+		TaskID         string    `json:"task_id"`
+		IntentID       string    `json:"intent_id"`
+		Host           string    `json:"host"`
+		Method         string    `json:"method"`
+		URL            string    `json:"url"`
+		StatusCode     int       `json:"status_code"`
+		Denied         bool      `json:"denied"`
+		DenyReason     string    `json:"deny_reason"`
+		DurationMS     int64     `json:"duration_ms"`
+		CreatedAt      time.Time `json:"created_at"`
+		Source         string    `json:"source"`
+		ReqBody        string    `json:"req_body"`
+		RespBody       string    `json:"resp_body"`
+		ReqLen         int       `json:"req_len"`
+		RespLen        int       `json:"resp_len"`
+		ThrottleWaitMS int64     `json:"throttle_wait_ms"`
 	}
 	ctx := r.Context()
 	err = s.pool.QueryRow(ctx, `
-		SELECT id, task_id, host, method, url, status_code, denied, deny_reason,
+		SELECT id, task_id, intent_id, host, method, url, status_code, denied, deny_reason,
 		       duration_ms, created_at, source,
-		       left(req_body,$2), left(resp_body,$2), length(req_body), length(resp_body)
+		       left(req_body,$2), left(resp_body,$2), length(req_body), length(resp_body), throttle_wait_ms
 		FROM traffic WHERE id=$1`, id, maxBody).Scan(
-		&out.ID, &out.TaskID, &out.Host, &out.Method, &out.URL, &out.StatusCode,
+		&out.ID, &out.TaskID, &out.IntentID, &out.Host, &out.Method, &out.URL, &out.StatusCode,
 		&out.Denied, &out.DenyReason, &out.DurationMS, &out.CreatedAt, &out.Source,
-		&out.ReqBody, &out.RespBody, &out.ReqLen, &out.RespLen)
+		&out.ReqBody, &out.RespBody, &out.ReqLen, &out.RespLen, &out.ThrottleWaitMS)
 	if err != nil {
 		writeErr(w, 404, "traffic record not found")
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"id": out.ID, "task_id": out.TaskID, "host": out.Host, "method": out.Method,
+		"id": out.ID, "task_id": out.TaskID, "intent_id": out.IntentID, "host": out.Host, "method": out.Method,
 		"url": out.URL, "status_code": out.StatusCode, "denied": out.Denied,
 		"deny_reason": out.DenyReason, "duration_ms": out.DurationMS,
 		"created_at": out.CreatedAt, "source": out.Source,
 		"req_body": out.ReqBody, "resp_body": out.RespBody,
 		"req_len": out.ReqLen, "resp_len": out.RespLen,
+		"throttle_wait_ms": out.ThrottleWaitMS,
 		// 截断必须显式可见 —— 半截响应体被当成完整响应会制造错误结论。
 		"req_truncated":  out.ReqLen > maxBody,
 		"resp_truncated": out.RespLen > maxBody,

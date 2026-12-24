@@ -36,6 +36,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/internal/llm", internal(s.internalLLM))
 	// ★ P1 worker 过程级 trace 共享(只读, task 由 intent 推导, 不跨任务)
 	mux.HandleFunc("POST /api/internal/traces", internal(s.internalTraces))
+	// Operator Handoff: worker 提问(立即返回) + 长轮询取答案
+	mux.HandleFunc("POST /api/internal/ask", internal(s.internalAsk))
+	mux.HandleFunc("POST /api/internal/ask/wait", internal(s.internalAskWait))
 
 	// 业务 API (JWT)
 	mux.HandleFunc("GET /api/tasks", s.requireAuth(s.listTasks))
@@ -70,6 +73,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/audit/head", s.requireAuth(s.auditHead))
 	mux.HandleFunc("GET /api/approvals", s.requireAuth(s.listApprovals))
 	mux.HandleFunc("POST /api/approvals/{id}/decision", s.requireAuth(s.decideApproval))
+	// Operator Handoff: 问答队列与回答(自由文本, 区别于审批的批/拒)
+	mux.HandleFunc("GET /api/questions", s.requireAuth(s.listQuestions))
+	mux.HandleFunc("POST /api/questions/{id}/answer", s.requireAuth(s.answerQuestion))
 	mux.HandleFunc("GET /api/rules", s.requireAuth(s.listRules))
 	mux.HandleFunc("POST /api/rules/{id}/toggle", s.requireAuth(s.toggleRule))
 	mux.HandleFunc("GET /api/traffic", s.requireAuth(s.listTraffic))

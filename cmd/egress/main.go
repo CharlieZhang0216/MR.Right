@@ -65,6 +65,7 @@ type rule struct {
 type scopeTask struct {
 	TaskID string   `json:"task_id"`
 	Scope  []string `json:"scope"`
+	Noise  string   `json:"noise"` // Noise Governor 档位(relaxed/moderate/strict), 控制面下发
 }
 
 type Proxy struct {
@@ -85,11 +86,18 @@ type Proxy struct {
 	// host 反查归属, 双任务并发互扩白名单)。数据面凭据携带 taskID,
 	// 放行和留痕只使用验证过的任务身份；无身份留痕保持未归属。
 	taskScopes []taskScope
+
+	// Noise Governor: 任务级节流状态(档位经 internalScopes 下发)。
+	noiseMu    sync.Mutex
+	noiseGates map[string]*noiseGate
+	// noiseOverride: 测试/运维覆写生效参数(生产恒 nil → 用档位参数)。
+	noiseOverride map[string]noiseLimits
 }
 
 type taskScope struct {
 	taskID  string
 	entries []scope.Entry
+	noise   string
 }
 
 func main() {
@@ -163,7 +171,7 @@ func (p *Proxy) scopes() {
 		p.scopeAt = time.Now()
 		var perTask []taskScope
 		for _, t := range tasks {
-			perTask = append(perTask, taskScope{taskID: t.TaskID, entries: scope.Parse(t.Scope)})
+			perTask = append(perTask, taskScope{taskID: t.TaskID, entries: scope.Parse(t.Scope), noise: t.Noise})
 		}
 		p.taskScopes = perTask
 	}
@@ -247,14 +255,22 @@ func (p *Proxy) fetchRules() ([]rule, error) {
 // SOCKS4a USERID 携带 "taskID:token"(nmap/proxychains)。
 // 身份即授权边界: 放行决策只查该任务自己的 scope, 并发任务互不扩权。
 type proxyCred struct {
-	taskID string
-	ok     bool // 凭据合法且任务在运行中 scope 列表里
+	taskID   string
+	intentID string // 可选: user 形如 "taskID.intentID" 时携带, 仅用于留痕归属
+	ok       bool   // 凭据合法且任务在运行中 scope 列表里
 }
 
 // verifyCred: 校验 taskID+token。token 比对用恒定时间语义(长度先比, 内容
 // subtle 比对可后续加固; internal 网内威胁模型有限)。任务必须出现在
 // 当前运行中 scope 列表 —— 停止/伪造的任务 ID 一律拒绝。
+// ★ intent 后缀: user 可写 "taskID.intentID"(taskID 是 UUID 无点, 首个 '.'
+// 分隔)。授权仍只按 taskID 查 scope —— intent 后缀不扩权, 仅供留痕归属;
+// intent 真实性由控制面校验(属于该任务才接受)。
 func (p *Proxy) verifyCred(taskID, token string) proxyCred {
+	intentID := ""
+	if i := strings.IndexByte(taskID, '.'); i > 0 {
+		taskID, intentID = taskID[:i], taskID[i+1:]
+	}
 	if taskID == "" || token == "" || token != p.cfg.internalTok {
 		return proxyCred{}
 	}
@@ -263,7 +279,7 @@ func (p *Proxy) verifyCred(taskID, token string) proxyCred {
 	defer p.scopeMu.RUnlock()
 	for _, ts := range p.taskScopes {
 		if ts.taskID == taskID {
-			return proxyCred{taskID: taskID, ok: true}
+			return proxyCred{taskID: taskID, intentID: intentID, ok: true}
 		}
 	}
 	return proxyCred{}
@@ -421,6 +437,14 @@ func (p *Proxy) attrTask(cred proxyCred, _ string) string {
 	return ""
 }
 
+// attrIntent: intent 归属与 task 归属同口径 —— 只认已认证代理身份。
+func (p *Proxy) attrIntent(cred proxyCred) string {
+	if cred.ok {
+		return cred.intentID
+	}
+	return ""
+}
+
 func (p *Proxy) ruleDeny(host string) string {
 	host = strings.ToLower(host)
 	for _, r := range p.rules() {
@@ -523,7 +547,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, deny := p.resolveAndAuthorize(net.JoinHostPort(hostOnly(host), port), cred); deny != "" {
-		p.reportTraffic(r, cred, host, 0, true, deny, nil, nil, time.Since(start))
+		p.reportTraffic(r, cred, host, 0, true, deny, nil, nil, time.Since(start), 0)
 		log.Printf("[egress] DENY %s %s (%s)", r.Method, r.URL, deny)
 		if !cred.ok {
 			w.Header().Set("Proxy-Authenticate", `Basic realm="mrright-egress"`)
@@ -533,6 +557,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "403 blocked by egress policy: "+deny, http.StatusForbidden)
 		return
 	}
+
+	// Noise Governor: scope ACL 通过后、转发前准入(排队不丢请求)。
+	// relaxed 直通零开销; 等待时长诚实入留痕。
+	throttleWait := p.noiseWait(r.Context(), cred, 0)
+	defer p.noiseDone(cred)
 
 	// 复制请求(留 body); 身份随 context 传给 pinnedDial 做二次校验
 	var reqBody []byte
@@ -547,14 +576,15 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.Client.Do(out)
 	if err != nil {
-		p.reportTraffic(r, cred, host, 0, false, "", reqBody, nil, time.Since(start))
+		p.reportTraffic(r, cred, host, 0, false, "", reqBody, nil, time.Since(start), throttleWait)
 		http.Error(w, "egress upstream error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	p.reportTraffic(r, cred, host, resp.StatusCode, false, "", reqBody, respBody, time.Since(start))
+	p.noiseFeedback(cred, resp.StatusCode)
+	p.reportTraffic(r, cred, host, resp.StatusCode, false, "", reqBody, respBody, time.Since(start), throttleWait)
 
 	// 回写给沙箱内工具
 	for k, vs := range resp.Header {
@@ -573,7 +603,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	cred := p.credFromRequest(r)
 	ips, deny := p.resolveAndAuthorize(host, cred)
 	if deny != "" {
-		p.reportConnect(cred, host, true, deny)
+		p.reportConnect(cred, host, true, deny, 0)
 		log.Printf("[egress] DENY CONNECT %s (%s)", host, deny)
 		if !cred.ok {
 			w.Header().Set("Proxy-Authenticate", `Basic realm="mrright-egress"`)
@@ -583,6 +613,10 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "403 blocked by egress policy: "+deny, http.StatusForbidden)
 		return
 	}
+	// Noise Governor: 隧道建立同样准入(排队不丢)。TLS 隧道内状态码不可见,
+	// 退避回喂只对明文 HTTP 路径生效 —— 这是诚实的能力边界, 不伪造反馈。
+	throttleWait := p.noiseWait(r.Context(), cred, 0)
+	defer p.noiseDone(cred)
 	// 钉死已校验 IP: 防客户端在 ACL 后二次解析到不同 IP(rebinding)
 	_, port := splitHostPort(host)
 	if port == "" {
@@ -597,7 +631,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if target == nil {
-		p.reportConnect(cred, host, false, "")
+		p.reportConnect(cred, host, false, "", throttleWait)
 		http.Error(w, "connect failed: "+fmt.Sprint(err), http.StatusBadGateway)
 		return
 	}
@@ -613,7 +647,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-	p.reportConnect(cred, host, false, "")
+	p.reportConnect(cred, host, false, "", throttleWait)
 	// ★ 明文 HTTP-over-CONNECT 嗅探留痕(回归修复): worker 用 python
 	// http.client.set_tunnel 走 CONNECT 隧道发明文 HTTP 时, 旧实现只记
 	// 隧道元数据(无路径/状态/响应体) → 真实业务请求全部不可佐证,
@@ -671,29 +705,37 @@ func (p *Proxy) sniffTunnel(client, target net.Conn, cred proxyCred, host string
 		reqBody, _ := io.ReadAll(io.LimitReader(req.Body, int64(p.cfg.maxBodyStore)))
 		req.Body.Close()
 		start := time.Now()
+		// Noise Governor: 隧道内每个明文 HTTP 请求同样准入(排队不丢),
+		// 响应状态码回喂退避阶梯。等待时长诚实入留痕。
+		throttleWait := p.noiseWait(context.Background(), cred, 0)
 		// 重建请求发给目标(绝对 URI → origin-form)
 		reqBuf.Reset()
 		req.URL.Scheme = ""
 		req.URL.Host = ""
 		req.RequestURI = ""
 		if err := req.Write(reqBuf); err != nil {
+			p.noiseDone(cred)
 			return
 		}
 		if _, err := target.Write(reqBuf.Bytes()); err != nil {
+			p.noiseDone(cred)
 			return
 		}
 		// 读响应(从 respCh 汇聚的字节流)
 		respBytes := readTunnelResponse(respCh)
 		code, respBody := parseRespHead(respBytes)
+		p.noiseFeedback(cred, code)
+		p.noiseDone(cred)
 		path := req.URL.Path
 		if req.URL.RawQuery != "" {
 			path += "?" + req.URL.RawQuery
 		}
 		p.postReport(trafficReport{
-			TaskID: p.attrTask(cred, host), Host: host,
+			TaskID: p.attrTask(cred, host), IntentID: p.attrIntent(cred), Host: host,
 			Method: req.Method, URL: "http://" + host + path, StatusCode: code,
 			ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.respBodyLimit(req.URL.Path)),
 			DurationMs: time.Since(start).Milliseconds(), AuthContext: p.authContext(req),
+			ThrottleWaitMs: throttleWait.Milliseconds(),
 		})
 	}
 }
@@ -962,9 +1004,13 @@ func (p *Proxy) proxySOCKS(c net.Conn, cred proxyCred, host, port, proto string)
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0}) // rejected/failed
 		}
-		p.postReport(trafficReport{TaskID: p.attrTask(cred, target), Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
+		p.postReport(trafficReport{TaskID: p.attrTask(cred, target), IntentID: p.attrIntent(cred), Host: target, Method: proto, URL: "tcp://" + target, Denied: true, DenyReason: deny})
 		return
 	}
+	// Noise Governor: 连接级准入(排队不丢)。SOCKS 载荷不透明, 无状态码
+	// 回喂 —— 退避只对可见状态码的 HTTP 路径生效, 不伪造反馈。
+	throttleWait := p.noiseWait(context.Background(), cred, 0)
+	defer p.noiseDone(cred)
 	d := &net.Dialer{Timeout: 10 * time.Second}
 	var up net.Conn
 	var err error
@@ -979,7 +1025,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, cred proxyCred, host, port, proto string)
 		} else {
 			c.Write([]byte{0, 0x5B, 0, 0, 0, 0, 0, 0})
 		}
-		p.postReport(trafficReport{TaskID: p.attrTask(cred, target), Host: target, Method: proto, URL: "tcp://" + target})
+		p.postReport(trafficReport{TaskID: p.attrTask(cred, target), IntentID: p.attrIntent(cred), Host: target, Method: proto, URL: "tcp://" + target, ThrottleWaitMs: throttleWait.Milliseconds()})
 		return
 	}
 	if proto == "SOCKS5" {
@@ -987,7 +1033,7 @@ func (p *Proxy) proxySOCKS(c net.Conn, cred proxyCred, host, port, proto string)
 	} else {
 		c.Write([]byte{0, 0x5A, 0, 0, 0, 0, 0, 0}) // granted
 	}
-	p.postReport(trafficReport{TaskID: p.attrTask(cred, target), Host: target, Method: proto, URL: "tcp://" + target})
+	p.postReport(trafficReport{TaskID: p.attrTask(cred, target), IntentID: p.attrIntent(cred), Host: target, Method: proto, URL: "tcp://" + target, ThrottleWaitMs: throttleWait.Milliseconds()})
 	c.SetDeadline(time.Time{})
 	// 阻塞双向拷贝: 返回即 defer 关闭连接, 不能只起 goroutine 就走
 	done := make(chan struct{})
@@ -1044,6 +1090,7 @@ func (p *Proxy) runRelay() {
 
 type trafficReport struct {
 	TaskID      string `json:"task_id"`
+	IntentID    string `json:"intent_id,omitempty"` // 已认证代理身份携带的 intent(留痕归属)
 	Host        string `json:"host"`
 	Method      string `json:"method"`
 	URL         string `json:"url"`
@@ -1054,6 +1101,9 @@ type trafficReport struct {
 	RespBody    string `json:"resp_body"`
 	DurationMs  int64  `json:"duration_ms"`
 	AuthContext string `json:"auth_context"`
+	// ThrottleWaitMs: Noise Governor 排队等待时长(平台约束, 诚实标注)。
+	// 0 = 未节流; >0 = 排队后真实转发, 不是 denied 也不是目标响应的一部分。
+	ThrottleWaitMs int64 `json:"throttle_wait_ms,omitempty"`
 }
 
 // authContext fingerprints only target authentication headers, never proxy
@@ -1077,13 +1127,14 @@ func (p *Proxy) authContext(r *http.Request) string {
 	return fmt.Sprintf("hmac-sha256:%x", mac.Sum(nil))
 }
 
-func (p *Proxy) reportTraffic(r *http.Request, cred proxyCred, host string, code int, denied bool, ruleName string, reqBody, respBody []byte, dur time.Duration) {
+func (p *Proxy) reportTraffic(r *http.Request, cred proxyCred, host string, code int, denied bool, ruleName string, reqBody, respBody []byte, dur time.Duration, throttleWait time.Duration) {
 	rep := trafficReport{
-		TaskID: p.attrTask(cred, host),
+		TaskID: p.attrTask(cred, host), IntentID: p.attrIntent(cred),
 		Host:   host, Method: r.Method, URL: r.URL.String(), StatusCode: code,
 		Denied: denied, DenyReason: ruleName,
 		ReqBody: clip(reqBody, p.cfg.maxBodyStore), RespBody: clip(respBody, p.respBodyLimit(r.URL.Path)),
 		DurationMs: dur.Milliseconds(), AuthContext: p.authContext(r),
+		ThrottleWaitMs: throttleWait.Milliseconds(),
 	}
 	p.postReport(rep)
 }
@@ -1102,8 +1153,8 @@ func (p *Proxy) respBodyLimit(path string) int {
 	return p.cfg.maxBodyStore
 }
 
-func (p *Proxy) reportConnect(cred proxyCred, host string, denied bool, ruleName string) {
-	p.postReport(trafficReport{TaskID: p.attrTask(cred, host), Host: host, Method: "CONNECT", URL: "https://" + host, Denied: denied, DenyReason: ruleName})
+func (p *Proxy) reportConnect(cred proxyCred, host string, denied bool, ruleName string, throttleWait time.Duration) {
+	p.postReport(trafficReport{TaskID: p.attrTask(cred, host), IntentID: p.attrIntent(cred), Host: host, Method: "CONNECT", URL: "https://" + host, Denied: denied, DenyReason: ruleName, ThrottleWaitMs: throttleWait.Milliseconds()})
 }
 
 func (p *Proxy) postReport(rep trafficReport) error {

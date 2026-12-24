@@ -545,6 +545,9 @@ Each turn respond with ONLY a JSON object, one of:
    "facts":[{"key":"session.alice","value":"session_token=abc123","evidence":"POST /auth/login -> 302 Set-Cookie: session_token=abc123"}],
    "dispositions":[{"dimension":"surface:/api/invoices","reason":"route family absent: GET/POST /api/invoices and 6 subpaths all 404 on the real app","method":"GET","url":"http://target/api/invoices"}]}
 3) Search peer workers' traces: {"action":"search_traces","query":"<substring>","kind":"observation|tool_call|system|finish","limit":20,"thought":"<why>"}
+4) Ask the human operator (ONLY for things you cannot obtain yourself): {"action":"ask_operator","question":"<one specific question>","context":"<what you observed and why you need it>"}
+   Use for: test credentials you don't have, CAPTCHA/OTP/MFA codes, scope decisions (follow an external redirect?), destructive-proof approval alternatives.
+   Do NOT use for things you can test yourself (endpoint behavior, payloads, enumeration). The session pauses until the operator answers; if nobody answers it expires and you must report that surface as NOT covered — never fabricate an answer. Ask at most 2 questions per objective; batch related needs into one question.
 
 Rules:
 - Be methodical but EFFICIENT: recon -> probe -> verify. You have a limited turn budget (shown below); aim to report within it.
@@ -779,8 +782,22 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 			})
 			msgs = append(msgs, map[string]string{"role": "user", "content": obs})
 
+		case "ask_operator":
+			// ★ Operator Handoff: 挂起等人工回答。消耗一个 turn, 不烧命令预算。
+			// 空问题不发(浪费操作员注意力); 超时诚实降级。
+			if strings.TrimSpace(action.Question) == "" {
+				msgs = append(msgs, map[string]string{"role": "user", "content": "ask_operator requires a non-empty question."})
+				continue
+			}
+			status, answer := c.askOperator(intentID, action.Question, action.Context)
+			obs := handoffObservation(status, answer)
+			c.step(intentID, "observation", map[string]any{
+				"msg": "operator handoff", "status": status, "question": clip(action.Question, 200),
+			})
+			msgs = append(msgs, map[string]string{"role": "user", "content": obs})
+
 		default:
-			msgs = append(msgs, map[string]string{"role": "user", "content": "Invalid action. Respond with {\"action\":\"bash\",...}, {\"action\":\"search_traces\",...} or {\"action\":\"report\",...}."})
+			msgs = append(msgs, map[string]string{"role": "user", "content": "Invalid action. Respond with {\"action\":\"bash\",...}, {\"action\":\"search_traces\",...}, {\"action\":\"ask_operator\",...} or {\"action\":\"report\",...}."})
 		}
 	}
 	// ★ 预算耗尽兜底 report(2026-11-18 极限深测驱动): 三轮实测 ~70 个意图耗死,
@@ -979,17 +996,26 @@ func (c *Client) execGuarded(intentID, cmd string) guardOutcome {
 
 func (c *Client) execBash(intentID, cmd string) (string, int) {
 	ctxCmd := exec.Command("bash", "-c", cmd)
-	ctxCmd.Env = os.Environ() // 继承 HTTP_PROXY 等
-	// ★ 进程组隔离(回归修复): 超时只 Kill bash 父进程时, sleep/python 等
-	// 子进程泄漏成孤儿继续跑(acme-portal 回归实测两个 sleep 130 孤儿)。
-	// Setpgid 让整棵进程树同组, 超时时杀 -pgid 全组。
-	ctxCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// ★ 并行隔离: 每意图独立工作目录, 防止并发 worker 的 cookie jar /
 	// 临时脚本(如 /tmp/cookies.txt, race.py)互相覆盖。目录名取意图 ID。
 	workDir := filepath.Join("/tmp/mrr-work", intentID)
 	if err := os.MkdirAll(workDir, 0755); err == nil {
 		ctxCmd.Dir = workDir
 	}
+	// ★ 意图级代理身份(留痕归属): bash 子进程的代理凭据换成
+	// taskID.intentID:token —— egress 认证后把 intent 随留痕上报,
+	// 服务端显式归属。此前双 worker 并行时时间窗启发式把全部流量
+	// 记给一个意图(实测 seq2 全 0), 覆盖矩阵 tested 判定失真。
+	pcPath := filepath.Join(workDir, "proxychains.conf")
+	if err := writeIntentProxychains(pcPath, proxychainsHost, proxychainsPort,
+		c.cfg.TaskID+"."+intentID, c.cfg.Token); err != nil {
+		pcPath = "" // 写失败降级: 沿用任务级全局配置(归属降级, 不阻塞执行)
+	}
+	ctxCmd.Env = intentProxyEnv(os.Environ(), c.cfg.TaskID, intentID, pcPath)
+	// ★ 进程组隔离(回归修复): 超时只 Kill bash 父进程时, sleep/python 等
+	// 子进程泄漏成孤儿继续跑(acme-portal 回归实测两个 sleep 130 孤儿)。
+	// Setpgid 让整棵进程树同组, 超时时杀 -pgid 全组。
+	ctxCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var buf bytes.Buffer
 	ctxCmd.Stdout = &buf
 	ctxCmd.Stderr = &buf
@@ -1089,6 +1115,66 @@ func (c *Client) step(intentID, kind string, payload map[string]any) {
 	c.post("/api/internal/step", map[string]any{
 		"task_id": c.cfg.TaskID, "intent_id": intentID, "kind": kind, "payload": payload,
 	})
+}
+
+// askOperator: 提问 + 长轮询等答案(单次 ≤30s, 循环重发直到终局)。
+// 控制面 30min 总窗口超时 → expired; 网络错误重试有界, 最终诚实降级。
+func (c *Client) askOperator(intentID, question, context string) (string, string) {
+	c.step(intentID, "operator_question", map[string]any{"question": clip(question, 300), "context": clip(context, 300)})
+	rb, code, err := c.post("/api/internal/ask", map[string]string{
+		"task_id": c.cfg.TaskID, "intent_id": intentID, "question": question, "context": context,
+	})
+	if err != nil || code != 200 {
+		return "unavailable", ""
+	}
+	var ask struct {
+		ID string `json:"id"`
+	}
+	json.Unmarshal(rb, &ask)
+	if ask.ID == "" {
+		return "unavailable", ""
+	}
+	// 长轮询循环: 控制面单次最多等 30s; 本地兜底 35min(> 控制面 30min TTL)。
+	deadline := time.Now().Add(35 * time.Minute)
+	errStreak := 0
+	for time.Now().Before(deadline) {
+		rb, code, err := c.post("/api/internal/ask/wait", map[string]any{"id": ask.ID, "wait_ms": 30000})
+		if err != nil || code != 200 {
+			errStreak++
+			if errStreak >= 5 {
+				return "unavailable", ""
+			}
+			time.Sleep(3 * time.Second)
+			continue
+		}
+		errStreak = 0
+		var w struct {
+			Status string `json:"status"`
+			Answer string `json:"answer"`
+		}
+		json.Unmarshal(rb, &w)
+		if w.Status != "pending" && w.Status != "" {
+			return w.Status, w.Answer
+		}
+	}
+	return "expired", ""
+}
+
+// handoffObservation: 把 handoff 终局转成给 LLM 的观察文本。
+// 回答原文照传(标注来源); skip/expired/unavailable 诚实降级 ——
+// 指示把该面标注未覆盖, 绝不伪造答案或把平台状态当目标结论。
+func handoffObservation(status, answer string) string {
+	switch status {
+	case "answered":
+		return "== OPERATOR ANSWER (from the human operator, not from the target) ==\n" + answer +
+			"\n== END ANSWER ==\nUse this to continue your objective. Treat it as operator-provided input; verify on the target where applicable."
+	case "skipped":
+		return "[OPERATOR SKIP] The operator chose to skip this question. Do NOT retry asking it. Continue without this input; if the objective cannot proceed without it, report the affected surface as not covered (inconclusive), never as safe."
+	case "expired":
+		return "[OPERATOR HANDOFF EXPIRED] No answer arrived within the waiting window. Do NOT fabricate an answer or keep waiting. Continue with what you can test; report the blocked surface as NOT covered (inconclusive) in your final report."
+	default: // unavailable / unknown
+		return "[OPERATOR HANDOFF UNAVAILABLE] The control plane could not deliver this question. Do NOT fabricate an answer. Continue with what you can test; report the blocked surface as NOT covered (inconclusive)."
+	}
 }
 
 // searchTraces: 检索同伴 worker 的过程观察(P1)。返回给 LLM 的观察文本。
@@ -1191,6 +1277,9 @@ type action struct {
 	Query string `json:"query"`
 	Kind  string `json:"kind"`
 	Limit int    `json:"limit"`
+	// ★ Operator Handoff: ask_operator 动作的提问参数
+	Question string `json:"question"`
+	Context  string `json:"context"`
 }
 
 func parseAction(text string) action {
@@ -1279,6 +1368,10 @@ func atoiOr(s string, def int) int {
 // 经 egress 的 SOCKS5(:1080) 出网 —— 纳入与 HTTP 代理同一套 scope ACL 与全量留痕。
 // proxychains-ng 要求代理地址为数字 IP(首跳不允许域名), 故先解析 SOCKS 地址中的主机名。
 // 配置写到 /tmp 并通过 PROXYCHAINS_CONF_FILE 暴露给子进程(execBash 继承 os.Environ)。
+// proxychainsHost/Port: setupProxychains 解析后的 SOCKS 首跳(数字 IP)。
+// execBash 据此为每意图写独立 proxychains.conf(意图级身份)。
+var proxychainsHost, proxychainsPort = "egress", "1080"
+
 func setupProxychains() {
 	socks := envOr("MRRIGHT_SOCKS", "socks5h://egress:1080")
 	host := "egress"
@@ -1301,9 +1394,23 @@ func setupProxychains() {
 			proxyHost = ips[0]
 		}
 	}
+	proxychainsHost, proxychainsPort = proxyHost, port
 	// ★ ADR-015: egress SOCKS5 只接受 user/pass 认证(taskID:token),
 	// proxychains-ng 语法: socks5 <ip> <port> <user> <pass>
 	user, pass := envOr("MRRIGHT_PROXY_USER", ""), envOr("MRRIGHT_PROXY_PASS", "")
+	const path = "/tmp/proxychains.conf"
+	if err := writeIntentProxychains(path, proxyHost, port, user, pass); err != nil {
+		fmt.Printf("[runner] proxychains.conf write failed: %v\n", err)
+		return
+	}
+	// 暴露给子进程: proxychains4 读取该文件(execBash 会按意图覆盖)
+	os.Setenv("PROXYCHAINS_CONF_FILE", path)
+	fmt.Printf("[runner] proxychains configured: socks5 %s %s (%s)\n", proxyHost, port, path)
+}
+
+// writeIntentProxychains: 写一份 proxychains 配置。user 可为
+// "taskID"(任务级, 全局默认)或 "taskID.intentID"(意图级, execBash 注入)。
+func writeIntentProxychains(path, host, port, user, pass string) error {
 	auth := ""
 	if user != "" && pass != "" {
 		auth = " " + user + " " + pass
@@ -1315,13 +1422,44 @@ quiet_mode
 
 [ProxyList]
 socks5 %s %s%s
-`, proxyHost, port, auth)
-	const path = "/tmp/proxychains.conf"
-	if err := os.WriteFile(path, []byte(conf), 0644); err != nil {
-		fmt.Printf("[runner] proxychains.conf write failed: %v\n", err)
-		return
+`, host, port, auth)
+	return os.WriteFile(path, []byte(conf), 0644)
+}
+
+// intentProxyEnv: 把任务级代理身份改写为意图级(taskID → taskID.intentID)。
+// 只动代理凭据相关变量; 空 intent 原样返回(不产生 "task." 噪声)。
+// pcPath 非空时覆盖 PROXYCHAINS_CONF_FILE 指向意图专属配置。
+func intentProxyEnv(base []string, taskID, intentID, pcPath string) []string {
+	if intentID == "" || taskID == "" {
+		return base
 	}
-	// 暴露给子进程: proxychains4 读取该文件
-	os.Setenv("PROXYCHAINS_CONF_FILE", path)
-	fmt.Printf("[runner] proxychains configured: socks5 %s %s (%s)\n", proxyHost, port, path)
+	oldCred := taskID + ":"
+	newCred := taskID + "." + intentID + ":"
+	out := make([]string, 0, len(base)+1)
+	seenPC := false
+	for _, e := range base {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok {
+			out = append(out, e)
+			continue
+		}
+		switch k {
+		case "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "MRRIGHT_SOCKS":
+			v = strings.ReplaceAll(v, oldCred, newCred)
+		case "MRRIGHT_PROXY_USER":
+			if v == taskID {
+				v = taskID + "." + intentID
+			}
+		case "PROXYCHAINS_CONF_FILE":
+			if pcPath != "" {
+				v = pcPath
+			}
+			seenPC = true
+		}
+		out = append(out, k+"="+v)
+	}
+	if pcPath != "" && !seenPC {
+		out = append(out, "PROXYCHAINS_CONF_FILE="+pcPath)
+	}
+	return out
 }
