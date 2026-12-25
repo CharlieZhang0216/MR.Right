@@ -121,9 +121,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.metrics))
 
 	// 静态前端
-	// ★ 缓存策略: 前端文件无内容哈希文件名, 一律 no-cache —— 浏览器每次条件请求,
-	//   未变更返回 304(省带宽), 变更立即拿新版。缺省(仅 Last-Modified)会触发浏览器
-	//   启发式缓存, 发版后用户仍看到旧副本(生产事故级体验问题)。
+	// ★ 缓存策略: 前端文件无内容哈希文件名, 一律 no-store —— no-cache 仍允许
+	//   浏览器启发式缓存/复用旧副本, 发版后客户看到旧 UI(2026-12-26 实测:
+	//   归档后列表不刷新, 根因是浏览器复用旧 index.html)。no-store 强制每次
+	//   取新; 单文件前端体积小, 带宽代价可忽略。
 	webDir := "web"
 	if _, err := os.Stat(filepath.Join(webDir, "index.html")); err == nil {
 		mux.Handle("/", noCacheHeaders(http.FileServer(http.FS(dirFS(webDir)))))
@@ -138,7 +139,7 @@ func (s *Server) Routes() http.Handler {
 
 func noCacheHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		next.ServeHTTP(w, r)
 	})

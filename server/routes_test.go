@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -57,5 +58,23 @@ func TestEvidenceAndRetestRoutesAreWired(t *testing.T) {
 			t.Errorf("%s %s must be routed and auth-guarded (want 401), got %d — "+
 				"a missing registration falls through to the static handler", c.method, c.path, rec.Code)
 		}
+	}
+}
+
+// ★ 静态前端缓存契约: 无内容哈希文件名, 必须 no-store ——
+// no-cache 仍允许浏览器启发式缓存/旧副本复用, 发版后客户看到旧 UI
+// (2026-12-26 实测: 归档后列表不刷新, 根因是浏览器复用旧 index.html)。
+func TestStaticFrontendNoStore(t *testing.T) {
+	h := noCacheHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	cc := rec.Header().Get("Cache-Control")
+	if !strings.Contains(cc, "no-store") {
+		t.Fatalf("static frontend must be no-store (got %q); heuristic caching serves stale UI after deploy", cc)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("nosniff must be preserved")
 	}
 }
