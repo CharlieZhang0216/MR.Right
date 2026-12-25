@@ -34,6 +34,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/internal/finish", internal(s.internalFinish))
 	mux.HandleFunc("POST /api/internal/traffic", requireInternalToken(s.cfg.EgressToken, s.internalTraffic))
 	mux.HandleFunc("POST /api/internal/llm", internal(s.internalLLM))
+	// ★ 证据存证(#196): 沙箱 --rm 即焚, 截图经此持久化到控制面。
+	mux.HandleFunc("POST /api/internal/artifact", internal(s.internalArtifact))
 	// ★ P1 worker 过程级 trace 共享(只读, task 由 intent 推导, 不跨任务)
 	mux.HandleFunc("POST /api/internal/traces", internal(s.internalTraces))
 	// Operator Handoff: worker 提问(立即返回) + 长轮询取答案
@@ -53,6 +55,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/facts", s.requireAuth(s.taskFactsAPI))
 	mux.HandleFunc("GET /api/tasks/{id}/dispositions", s.requireAuth(s.taskDispositionsAPI))
 	mux.HandleFunc("GET /api/tasks/{id}/assets", s.requireAuth(s.taskAssets))
+	mux.HandleFunc("GET /api/tasks/{id}/artifacts/{aid}", s.requireAuth(s.taskArtifact))
 	mux.HandleFunc("GET /api/tasks/{id}/findings", s.requireAuth(s.taskFindings))
 	mux.HandleFunc("GET /api/tasks/{id}/graph", s.requireAuth(s.taskGraph))
 	mux.HandleFunc("GET /api/tasks/{id}/report", s.requireAuth(s.exportReport))
@@ -76,6 +79,19 @@ func (s *Server) Routes() http.Handler {
 	// Operator Handoff: 问答队列与回答(自由文本, 区别于审批的批/拒)
 	mux.HandleFunc("GET /api/questions", s.requireAuth(s.listQuestions))
 	mux.HandleFunc("POST /api/questions/{id}/answer", s.requireAuth(s.answerQuestion))
+	// Chat steering: 操作员引导(建议非授权, 消费留痕)
+	mux.HandleFunc("POST /api/tasks/{id}/hints", s.requireAuth(s.createHint))
+	mux.HandleFunc("GET /api/tasks/{id}/hints", s.requireAuth(s.listHints))
+	// LLM Recording: 全对话留痕(截断+脱敏后), 按任务隔离
+	mux.HandleFunc("GET /api/tasks/{id}/llm-messages", s.requireAuth(s.listLLMMessages))
+	// ★ MCP(#197): 工具发现只读; 调用过 guard 裁决(deny 拦/approve 审批)。
+	mux.HandleFunc("GET /api/mcp/tools", s.requireAuth(s.mcpTools))
+	mux.HandleFunc("POST /api/mcp/call", s.requireAuth(s.mcpCall))
+	// SKILL.md 技能库: 可复用方法论(建议非授权), builtin 不可删可停用
+	mux.HandleFunc("GET /api/skills", s.requireAuth(s.listSkills))
+	mux.HandleFunc("POST /api/skills", s.requireAuth(s.createSkill))
+	mux.HandleFunc("POST /api/skills/{id}/toggle", s.requireAuth(s.toggleSkill))
+	mux.HandleFunc("DELETE /api/skills/{id}", s.requireAuth(s.deleteSkill))
 	mux.HandleFunc("GET /api/rules", s.requireAuth(s.listRules))
 	mux.HandleFunc("POST /api/rules/{id}/toggle", s.requireAuth(s.toggleRule))
 	mux.HandleFunc("GET /api/traffic", s.requireAuth(s.listTraffic))

@@ -911,4 +911,135 @@ window.I18N_EN = {
   "换个关键词或放宽类型过滤；该任务尚无任何过程留痕时也会显示为空。":
     "Try different keywords or relax the kind filter; this also shows empty when the task has no process traces yet.",
   "过程检索失败：{msg}": "Trace search failed: {msg}",
+  "修复建议": "Remediation",
+  "执行面评估提供，实施前请结合业务上下文复核":
+    "Assessed by the executor; review against your business context before applying.",
+  "下一步做什么": "What to do next",
+  "点击「启动」开始测试 —— 平台会先侦察建模，再派发攻击意图。":
+    "Click Start to begin — the platform reconnoiters and models the app first, then dispatches attack intents.",
+  "启动前确认授权范围与凭据已填写完整，测试全程不会超出 scope。":
+    "Before starting, confirm the authorized scope and credentials are complete; testing never goes beyond the scope.",
+  "留意「审批」与「问答」标签页的红点 —— worker 挂起等待时，你的决策决定测试能否继续。":
+    "Watch the red badges on the Approvals and Q&A tabs — when a worker pauses, your decision keeps the test moving.",
+  "「活动流」可实时观察每一步命令与响应；「流量」页逐条留痕全部出网请求。":
+    "The Activity stream shows every command and response live; the Traffic tab logs every outbound request.",
+  "发现漏洞后可随时打开抽屉查看证据链，无需等任务结束。":
+    "Open any finding drawer to inspect its evidence chain at any time — no need to wait for the task to finish.",
+  "导出报告：概览页右上角「导出报告」支持中英双语 HTML/Markdown，含修复建议与可复现证据。":
+    "Export the report: the Export button on the overview offers bilingual HTML/Markdown with remediation and reproducible evidence.",
+  "对确认漏洞绑定证据后可发起「重测」或「对照验证」，用真实流量复核结论。":
+    "With bound evidence, launch Retest or Skeptic verification on confirmed findings to re-check conclusions with real traffic.",
+  "「事实与声明」页记录了哪些攻击面已测、哪些不适用 —— 未覆盖的面不代表安全。":
+    "The Facts & Dispositions tab records which surfaces were tested and which are not applicable — uncovered surfaces are not certified secure.",
+  "创建任务后，平台将在授权范围内自主规划、执行并留下完整证据链。":
+    "Once a task is created, the platform plans and executes autonomously within the authorized scope, leaving a complete evidence chain.",
+  "引导": "Steering",
+  "像聊天一样引导测试方向": "Steer the test like a chat",
+  "例如「优先测支付回调的验签」「试试礼品卡叠加场景」。引导会在下一轮规划时被采纳并同步给执行 worker；它是建议不是授权 —— 不会扩大测试范围，也不会绕过审批。":
+    "e.g. \"prioritize payment-callback signature checks\" or \"try gift-card stacking\". Hints are picked up at the next planning round and shared with workers; they are suggestions, not authorization — they never expand scope or bypass approvals.",
+  "输入引导，例如：重点看优惠券能否重复核销…": "Type a hint, e.g. check whether coupons can be redeemed twice…",
+  "发送引导": "Send hint",
+  "{n} 条引导待采纳，将在下一轮规划时生效": "{n} hint(s) pending — they take effect at the next planning round",
+  "还没有引导记录": "No hints yet",
+  "任务运行中随时可以补充方向建议；已采纳的引导会标注消费轮次，全程可审。":
+    "Add direction suggestions any time while the task runs; adopted hints are stamped with the round that consumed them, fully auditable.",
+  "已采纳 · 第 {n} 轮": "Adopted · round {n}",
+  "待采纳": "Pending",
+  "请先输入引导内容": "Type a hint first",
+  "引导已下达，下一轮规划时采纳": "Hint delivered — it will be adopted at the next planning round",
+  "引导发送失败：{msg}": "Failed to send hint: {msg}",
+  "暂停": "Pause",
+  "继续": "Resume",
+  "暂停（在飞测试跑完后挂起）": "Pause (in-flight tests finish first)",
+  "已暂停：在飞测试跑完写回后挂起，点「继续」从断点续跑": "Paused: in-flight tests finish and write back, then the task suspends. Click Resume to continue from the breakpoint.",
+  "已继续：从轮次断点续跑，预算不重复计算": "Resumed: continuing from the round breakpoint; budget is not double-counted.",
+  "操作完成": "Done",
+  "需要临时让出资源或核对方向时，可「暂停」—— 在飞测试跑完写回后挂起，「继续」从断点续跑；也可在「引导」页随时补充测试方向。":
+    "Need to free resources or re-check direction? Pause — in-flight tests finish and write back before suspending, and Resume continues from the breakpoint. You can also add steering hints any time on the Steering tab.",
+  "任务已暂停：在飞测试会跑完并写回证据，之后不再派发新意图。":
+    "Task paused: in-flight tests finish and write back their evidence; no new intents are dispatched afterwards.",
+  "点右上角「继续」从轮次断点续跑，预算不重复计算；「停止」则彻底终止。":
+    "Click Resume (top right) to continue from the round breakpoint without double-counting budget; Stop terminates for good.",
+  "暂停期间可在「引导」页补充方向建议，续跑后下一轮规划即采纳。":
+    "While paused, add direction suggestions on the Steering tab — they are adopted at the first planning round after resume.",
+  "LLM 记录加载失败：{msg}": "Failed to load LLM records: {msg}",
+  "任务启动后，规划与执行的每次模型调用都会在此留痕；尚未产生调用时显示为空。":
+    "Once the task starts, every model call made by planning and execution is recorded here; it shows empty until the first call happens.",
+  "展开对话留痕（系统提示 / 消息 / 模型回复，已脱敏）":
+    "Expand conversation record (system prompt / messages / model response, redacted)",
+  "建模器": "Modeler",
+  "暂无 LLM 对话记录": "No LLM conversation records yet",
+  "最近 {n} 条调用 · 输入 {a} · 输出 {b} · 缓存命中 {k}":
+    "Latest {n} calls · prompt {a} · completion {b} · cached {k}",
+  "模型回复": "Model response",
+  "每一次 LLM 决策都可回看": "Every LLM decision is reviewable",
+  "消息": "Messages",
+  "系统提示": "System prompt",
+  "缓存命中": "Cached",
+  "缓存命中 {k}": "cached {k}",
+  "规划器 / 建模器 / 执行 worker 的每次模型调用都完整留痕：系统提示、消息与回复入库前已脱敏（密钥与凭据打码），超长内容显式标注截断。缓存命中 tokens 单独计量 —— 该部分计费约为常规输入的 1/10。":
+    "Every model call by the planner / modeler / worker is fully recorded: system prompts, messages and responses are redacted before storage (keys and credentials masked), and oversized content is explicitly marked as truncated. Cached tokens are metered separately — that portion is billed at roughly 1/10 of regular input.",
+  "0 = 不限": "0 = unlimited",
+  "token 硬顶": "Token cap",
+  "token 硬顶按任务累计计量（含规划/建模/执行）。达到上限后不再发起新的模型调用：已有发现保留并按部分覆盖收尾，不会伪造结论。":
+    "Token caps are metered cumulatively per task (planning / modeling / execution included). Once a cap is reached no new model calls are made: existing findings are kept and the task closes as partial coverage — nothing is fabricated.",
+  "任务级累计 token 硬顶：达界后不再发起新模型调用，已有发现保留并按部分覆盖收尾":
+    "Task-level cumulative token cap: no new model calls once reached; existing findings are kept and the task closes as partial coverage",
+  "输入 token 硬顶": "Prompt token cap",
+  "输出 token 硬顶": "Completion token cap",
+  "停用后不再参与任务匹配": "Disabled skills no longer match tasks",
+  "创建技能": "Create skill",
+  "删除技能": "Delete skill",
+  "启用中": "Enabled",
+  "平台内置方法论：不可删除，可停用": "Built-in platform methodology: cannot be deleted, can be disabled",
+  "技能创建失败：{msg}": "Failed to create skill: {msg}",
+  "技能已创建": "Skill created",
+  "技能已删除": "Skill deleted",
+  "技能库": "Skills",
+  "技能库加载失败：{msg}": "Failed to load skills: {msg}",
+  "技能是 SKILL.md 格式的方法论：触发词命中任务目标时自动注入规划器。它是建议不是授权 —— 不会扩大测试范围，也不会绕过审批与拦截规则。内置技能不可删除，可停用。":
+    "Skills are methodologies in SKILL.md format: when trigger words match a task's goal they are injected into the planner automatically. They are suggestions, not authorization — they never expand scope or bypass approvals and interception rules. Built-in skills cannot be deleted, only disabled.",
+  "技能状态已更新": "Skill state updated",
+  "把测试方法论沉淀成可复用技能": "Turn testing methodology into reusable skills",
+  "新建技能": "New skill",
+  "新建技能（SKILL.md）": "New skill (SKILL.md)",
+  "暂无技能": "No skills yet",
+  "查看方法论正文": "View methodology body",
+  "格式：--- 包裹的 front matter（name 必填；triggers/phases 逗号分隔；boundaries 边界声明）+ Markdown 方法论正文。触发词命中任务目标时注入规划器。":
+    "Format: front matter wrapped in --- (name required; triggers/phases comma-separated; boundaries statement) + Markdown methodology body. Injected into the planner when trigger words match the task goal.",
+  "点「新建技能」粘贴 SKILL.md（front matter 声明 name/triggers/phases，正文写方法论步骤）。":
+    "Click New skill and paste a SKILL.md (front matter declares name/triggers/phases; the body holds the methodology steps).",
+  "请先粘贴 SKILL.md 内容": "Paste the SKILL.md content first",
+  "查看截图": "View screenshot",
+  "页面截图": "Page screenshot",
+  "来源页面": "Source page",
+  "截图由沙箱 headless 浏览器渲染并经 egress 代理留痕，已持久化为证据。":
+    "Rendered by the sandbox headless browser through the recording egress proxy and persisted as evidence.",
+  "截图加载失败：{msg}": "Failed to load screenshot: {msg}",
+  "协议格式": "Protocol format",
+  "兼容": "compatible",
+  "兼容（默认）": "compatible (default)",
+  "原生 Messages": "native Messages",
+  "Anthropic 原生协议走 /v1/messages（system 顶层参数、x-api-key 鉴权、缓存命中单列计量）；经 OpenAI 兼容网关转发会丢失原生缓存字段。混链故障切换时各条目按自己的协议生效。":
+    "The Anthropic native protocol uses /v1/messages (top-level system parameter, x-api-key auth, cache hits metered separately); forwarding through an OpenAI-compatible gateway drops native cache fields. In a mixed failover chain each entry uses its own protocol.",
+  "仅作用于上方单模型配置；已添加模型池条目时，按各条目自己的协议生效。":
+    "Applies only to the single-model configuration above; when pool entries exist, each entry's own protocol takes effect.",
+  "MCP 工具服务": "MCP tool service",
+  "连接外部 MCP（Model Context Protocol）工具服务，发现并调用其工具。":
+    "Connect an external MCP (Model Context Protocol) tool service to discover and call its tools.",
+  "streamable HTTP 端点（POST JSON-RPC）。留空 = 不启用。":
+    "Streamable HTTP endpoint (POST JSON-RPC). Leave empty to disable.",
+  "鉴权 Token（可选）": "Auth token (optional)",
+  "已保存则留空不修改；以 Bearer 头发送。":
+    "Leave empty to keep the saved value; sent as a Bearer header.",
+  "MCP 配置已保存": "MCP configuration saved",
+  "发现工具": "Discover tools",
+  "正在发现工具…": "Discovering tools…",
+  "已发现 {n} 个工具": "Discovered {n} tools",
+  "该服务未声明任何工具。": "This service declares no tools.",
+  "工具发现失败：{msg}": "Tool discovery failed: {msg}",
+  "工具调用仍过 guard 裁决：deny 规则直接拦截，approve 规则走人工审批——MCP 不是绕过审批的后门。":
+    "Tool calls still pass guard adjudication: deny rules block outright, approve rules go to human approval — MCP is not a backdoor around approvals.",
+  "调用经 POST /api/mcp/call，仍受 guard 规则与人工审批约束。":
+    "Calls go through POST /api/mcp/call and remain subject to guard rules and human approval.",
 };

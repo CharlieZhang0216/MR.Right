@@ -72,6 +72,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			ExtendRounds int    `json:"extend_rounds"` // ADR-010 动态扩展轮(0=默认2, 负数=禁用)
 			Modeling     string `json:"modeling"`      // ADR-016 Phase A 建模("off"=禁用, 默认启用)
 			Noise        string `json:"noise"`         // Noise Governor 档位(relaxed/moderate/strict, 默认 relaxed=现行为)
+			// #194 token 硬顶: 任务级累计输入/输出上限, 0=不限(默认零回归)
+			MaxInputTokens  int64 `json:"max_input_tokens"`
+			MaxOutputTokens int64 `json:"max_output_tokens"`
 		} `json:"budget"`
 		Start         bool   `json:"start"`
 		Acknowledged  bool   `json:"acknowledged"`   // 外部目标授权断言(必勾)
@@ -184,23 +187,25 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	// ★ token 消耗(按角色分项): 任务 dashboard 展示 planner/worker 各自
 	// 与合计的 prompt/completion token 及调用次数。数据源 llm_usage 留痕。
 	usage := map[string]any{}
-	var totalP, totalC, totalN int64
+	var totalP, totalC, totalK, totalN int64
 	if rows, err := s.pool.Query(r.Context(), `
-		SELECT role, coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0), count(*)
+		SELECT role, coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0),
+		  coalesce(sum(cached_tokens),0), count(*)
 		FROM llm_usage WHERE task_id=$1 GROUP BY role`, id); err == nil {
 		for rows.Next() {
 			var role string
-			var p, c, n int64
-			if rows.Scan(&role, &p, &c, &n) == nil {
-				usage[role] = map[string]any{"prompt_tokens": p, "completion_tokens": c, "calls": n}
+			var p, c, k, n int64
+			if rows.Scan(&role, &p, &c, &k, &n) == nil {
+				usage[role] = map[string]any{"prompt_tokens": p, "completion_tokens": c, "cached_tokens": k, "calls": n}
 				totalP += p
 				totalC += c
+				totalK += k
 				totalN += n
 			}
 		}
 		rows.Close()
 	}
-	usage["total"] = map[string]any{"prompt_tokens": totalP, "completion_tokens": totalC, "calls": totalN}
+	usage["total"] = map[string]any{"prompt_tokens": totalP, "completion_tokens": totalC, "cached_tokens": totalK, "calls": totalN}
 	writeJSON(w, 200, map[string]any{
 		"id": id, "title": title, "goal": goal, "scope": jsonRaw(scopeB), "status": status,
 		"budget": jsonRaw(budget), "result": result, "created_at": created, "updated_at": updated,
@@ -214,19 +219,47 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) controlTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	req, err := decode[struct {
-		Action string `json:"action"` // start|stop
+		Action string `json:"action"` // start|stop|pause|resume
 	}](r)
 	if err != nil {
 		writeErr(w, 400, "bad request")
 		return
 	}
+	ctx := r.Context()
 	switch req.Action {
 	case "start":
 		// 已有意图 = 续跑(stop→start / failed 重启), 轮次从水位续接(ADR-015b)
-		s.startPlannerFrom(id, s.resumeRound(r.Context(), id))
+		s.startPlannerFrom(id, s.resumeRound(ctx, id))
 		writeJSON(w, 200, map[string]any{"ok": true})
 	case "stop":
 		s.stopPlanner(id)
+		writeJSON(w, 200, map[string]any{"ok": true})
+	case "pause":
+		// ★ 软停(借鉴 ARTEX pause): 只有 running 可 pause(CAS 白名单)。
+		// 在飞意图跑完写回(drain), 不再派新意图; resume 从水位续跑。
+		tag, err := s.pool.Exec(ctx, `UPDATE tasks SET status='paused', updated_at=now() WHERE id=$1 AND status='running'`, id)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			writeErr(w, 409, "only running tasks can be paused")
+			return
+		}
+		s.pauseTask(id)
+		writeJSON(w, 200, map[string]any{"ok": true})
+	case "resume":
+		// 只有 paused 可 resume; 复用 start 的水位续接(预算不翻倍)。
+		var st string
+		if err := s.pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id=$1`, id).Scan(&st); err != nil {
+			writeErr(w, 404, "task not found")
+			return
+		}
+		if st != "paused" {
+			writeErr(w, 409, "only paused tasks can be resumed")
+			return
+		}
+		s.startPlannerFrom(id, s.resumeRound(ctx, id))
 		writeJSON(w, 200, map[string]any{"ok": true})
 	default:
 		writeErr(w, 400, "unknown action")
@@ -248,7 +281,7 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	for _, tbl := range []string{"traffic", "activity", "approvals", "llm_usage", "notify_events", "operator_questions"} {
+	for _, tbl := range []string{"traffic", "activity", "approvals", "llm_usage", "notify_events", "operator_questions", "operator_hints", "llm_messages"} {
 		if _, err := tx.Exec(ctx, `DELETE FROM `+tbl+` WHERE task_id=$1`, id); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -389,7 +422,7 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 	// ★ P1-4: 结构化证据绑定一次查回(避免 N+1), 未绑定的发现回传空数组。
 	bindings := s.loadEvidenceBindings(r.Context(), id)
 	rows, err := s.pool.Query(r.Context(),
-		`SELECT id, task_id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, evidence_version, skeptic_verdict, skeptic_reason, created_at
+		`SELECT id, task_id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, evidence_version, skeptic_verdict, skeptic_reason, created_at, cwe, cvss, remediation
 		 FROM findings WHERE task_id=$1 ORDER BY created_at`, id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -404,7 +437,9 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 		var skVerdict *string
 		var evVersion int
 		var ts time.Time
-		if err := rows.Scan(&fid, &ftask, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &contradicted, &cnote, &evVersion, &skVerdict, &skReason, &ts); err != nil {
+		var cwe, remediation string
+		var cvss float64
+		if err := rows.Scan(&fid, &ftask, &intentID, &title, &sev, &detail, &ev, &status, &verified, &corroborated, &contradicted, &cnote, &evVersion, &skVerdict, &skReason, &ts, &cwe, &cvss, &remediation); err != nil {
 			continue
 		}
 		binds := bindings[fid]
@@ -420,6 +455,8 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 			"evidence_version": evVersion, "evidence_bindings": binds,
 			// Skeptic 机器裁决(未跑过为 null, 前端不得伪造徽章)。
 			"skeptic_verdict": skVerdict, "skeptic_reason": skReason,
+			// 专业化字段(worker 写回原值; 平台推导只在报告层做, API 不伪造)。
+			"cwe": cwe, "cvss": cvss, "remediation": remediation,
 		})
 	}
 	writeJSON(w, 200, out)

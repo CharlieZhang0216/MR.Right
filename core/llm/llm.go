@@ -23,6 +23,9 @@ type Config struct {
 	// 思考吃光, content 为空(finish=length)。low 档把思考压到 ~1/3 且
 	// 决策质量足够; 这是 provider 侧参数, 不认识它的网关会忽略, 无兼容风险。
 	ReasoningEffort string
+	// Format: 协议格式。""/"openai" = /chat/completions(缺省, 零回归);
+	// "anthropic" = 原生 /v1/messages(#197, 见 anthropic.go)。
+	Format string
 }
 
 type Message struct {
@@ -33,6 +36,9 @@ type Message struct {
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
+	// ★ cached_tokens(借鉴 ARTEX Recording): 命中 provider 缓存的 prompt
+	// token 数(成本约常规 1/10)。无 details 归零 —— 不编造缓存命中。
+	CachedTokens int `json:"cached_tokens"`
 }
 
 type Response struct {
@@ -77,6 +83,9 @@ type chatResp struct {
 	Usage struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
+		PromptTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Model string `json:"model"`
 	Error *struct {
@@ -114,6 +123,10 @@ func (p *Provider) completeOnce(ctx context.Context, system string, msgs []Messa
 	if err := ctx.Err(); err != nil {
 		return nil, failureCanceled, err
 	}
+	// ★ #197: anthropic 原生协议分流; 缺省/openai 走既有路径(字节级不变)。
+	if p.cfg.Format == "anthropic" {
+		return p.completeAnthropic(ctx, system, msgs, maxTokens)
+	}
 	all := make([]Message, 0, len(msgs)+1)
 	if system != "" {
 		all = append(all, Message{Role: "system", Content: system})
@@ -150,9 +163,17 @@ func (p *Provider) completeOnce(ctx context.Context, system string, msgs []Messa
 	if len(cr.Choices) == 0 {
 		return nil, failureTransient, fmt.Errorf("llm empty choices")
 	}
+	cached := cr.Usage.PromptTokensDetails.CachedTokens
+	if cached < 0 {
+		cached = 0
+	}
+	if cached > cr.Usage.PromptTokens {
+		cached = cr.Usage.PromptTokens // 脏网关钳制: 缓存命中不可能超过 prompt 总量
+	}
 	return &Response{
-		Text:  cr.Choices[0].Message.Content,
-		Usage: Usage{PromptTokens: cr.Usage.PromptTokens, CompletionTokens: cr.Usage.CompletionTokens},
+		Text: cr.Choices[0].Message.Content,
+		Usage: Usage{PromptTokens: cr.Usage.PromptTokens, CompletionTokens: cr.Usage.CompletionTokens,
+			CachedTokens: cached},
 		Model: cr.Model,
 	}, failureNone, nil
 }

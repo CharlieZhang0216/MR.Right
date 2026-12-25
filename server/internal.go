@@ -82,8 +82,11 @@ func (s *Server) internalRules(w http.ResponseWriter, r *http.Request) {
 // 授予显式、短时效(2min)、留痕可审计, 到期自动失效回到 fail-closed。
 func (s *Server) internalScopes(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// ★ pause/drain: paused 任务的 scope 仍下发 —— 在飞 worker 要跑完写回,
+	// 其出网必须继续可达(否则 drain 变成硬断)。paused 不派新意图(planner
+	// 已取消), claim 也被挡, 所以保留 scope 不会引入新的攻击面。
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, scope, budget FROM tasks WHERE status='running'
+		SELECT id, scope, budget FROM tasks WHERE status IN ('running','paused')
 		UNION
 		SELECT t.id, t.scope, t.budget FROM tasks t
 		WHERE EXISTS (SELECT 1 FROM skeptic_grants g WHERE g.task_id=t.id AND g.expires_at > now())`)
@@ -129,14 +132,20 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var taskID, objective, target, goal, mode string
+	var taskID, objective, target, goal, mode, taskStatus string
 	var scopeB, reqB []byte
 	err = s.pool.QueryRow(ctx, `
-		SELECT i.task_id, i.objective, i.target, t.goal, t.scope, i.mode, i.requires
+		SELECT i.task_id, i.objective, i.target, t.goal, t.scope, i.mode, i.requires, t.status
 		FROM intents i JOIN tasks t ON t.id=i.task_id WHERE i.id=$1`, req.IntentID).
-		Scan(&taskID, &objective, &target, &goal, &scopeB, &mode, &reqB)
+		Scan(&taskID, &objective, &target, &goal, &scopeB, &mode, &reqB, &taskStatus)
 	if err != nil {
 		writeErr(w, 404, "intent not found")
+		return
+	}
+	// ★ pause/drain 第二道闸: paused 任务不再领取新意图(在飞已领取的
+	// 照常跑完写回)。409 而非 404 —— 意图存在, resume 后可续。
+	if taskStatus == "paused" {
+		writeErr(w, 409, "task is paused; resume to claim new intents")
 		return
 	}
 	// ★ 事实驱动攻击链(P0): 前置事实未全部就绪的意图不可领取 ——
@@ -260,6 +269,11 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 		dispOutList = append(dispOutList, dispOut{Dimension: d, Reason: reason})
 	}
 
+	// ★ Chat steering: 未消费的操作员引导同样下发给执行面。
+	// 只读不标记 —— 消费标记归 planner(hintsSituation), 避免 worker 先领
+	// 走导致 planner 决策时听不到引导。
+	opHints := s.pendingHints(ctx, taskID, 8)
+
 	s.logActivity(ctx, taskID, req.IntentID, "system", map[string]any{"msg": "intent claimed by runner", "objective": objective})
 	writeJSON(w, 200, map[string]any{
 		"intent_id": req.IntentID, "task_id": taskID, "objective": objective,
@@ -269,6 +283,7 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 		"requires":       requires,
 		"facts":          factsOut,
 		"not_applicable": dispOutList,
+		"operator_hints": opHints,
 	})
 }
 
@@ -500,6 +515,11 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 			Detail   string `json:"detail"`
 			Evidence string `json:"evidence"`
 			Verified bool   `json:"verified"` // ★ runner 证据自检结果(ADR-008)
+			// ★ 专业化报告(2026-12-25): worker 可选提供 CWE/CVSS/修复建议。
+			// LLM 输出在入口即做格式/值域清洗(垃圾值归零值), 消费侧再兜底推导。
+			CWE         string  `json:"cwe"`
+			CVSS        float64 `json:"cvss"`
+			Remediation string  `json:"remediation"`
 		} `json:"findings"`
 		// ★ 事实驱动攻击链(P0): worker 写回结构化事实, 解锁依赖它的后续意图。
 		Facts []wbFact `json:"facts"`
@@ -544,8 +564,12 @@ func (s *Server) internalWriteback(w http.ResponseWriter, r *http.Request) {
 		// 同极性语义去重; 无路径时保留标题中的模块/对象语义。
 		// 冲突时整套采用最新 observation, 不混搭旧证据或 OR verified。
 		key := findingDedupKey(f.Title, f.Detail, f.Evidence)
+		// 入口清洗: 非法 CWE/越界 CVSS 归零值(消费侧回退平台推导), 不盲信 LLM。
+		cwe := validWorkerCWE(f.CWE)
+		cvss := validWorkerCVSS(f.CVSS)
 		tag, err := s.pool.Exec(ctx, findingWritebackSQL,
-			req.TaskID, req.IntentID, f.Title, sev, f.Detail, f.Evidence, key, f.Verified)
+			req.TaskID, req.IntentID, f.Title, sev, f.Detail, f.Evidence, key, f.Verified,
+			cwe, cvss, truncateStr(f.Remediation, 4000))
 		if err != nil {
 			// 唯一索引可能因并发/旧数据冲突, 记录但不中断
 			dedupFindings++
@@ -786,6 +810,12 @@ func (s *Server) internalLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	// ★ #194 token 硬顶: 任务累计用量达界 → 429 拒绝新调用。
+	// runner 收到 llm error 后走既有 salvage 降级, 不伪造发现。
+	if err := s.checkTokenBudget(ctx, req.TaskID); err != nil {
+		writeErr(w, 429, err.Error())
+		return
+	}
 	prov, err := s.llmProvider(ctx)
 	if err != nil {
 		writeErr(w, 503, err.Error())
@@ -804,5 +834,7 @@ func (s *Server) internalLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	// ★ 计量按**实际服务的模型**记: failover 后若仍按主模型记账, 成本归因全错。
 	s.recordLLMUsage(ctx, req.TaskID, req.Role, resp.Model, resp.Usage)
+	// ★ LLM Recording: 全对话留痕(截断+脱敏), 失败不阻塞主链路。
+	s.recordLLMCall(ctx, req.TaskID, req.Role, resp.Model, req.System, req.Messages, resp.Text, resp.Usage)
 	writeJSON(w, 200, map[string]any{"text": resp.Text, "model": resp.Model, "profile_id": resp.ProfileID})
 }

@@ -135,11 +135,13 @@ type claimResp struct {
 		Dimension string `json:"dimension"`
 		Reason    string `json:"reason"`
 	} `json:"not_applicable"`
+	// ★ Chat steering: 操作员未消费引导(建议非授权, 不扩 scope 不绕 guard)。
+	OperatorHints []string `json:"operator_hints"`
 }
 
 // knownContext: 把回喂的资产/已报漏洞渲染成 prompt 段落, 让 worker 接力而非从零开始。
 func (cr *claimResp) knownContext() string {
-	if len(cr.KnownAssets) == 0 && len(cr.FoundTitles) == 0 && len(cr.Facts) == 0 && len(cr.NotApplicable) == 0 {
+	if len(cr.KnownAssets) == 0 && len(cr.FoundTitles) == 0 && len(cr.Facts) == 0 && len(cr.NotApplicable) == 0 && len(cr.OperatorHints) == 0 {
 		return ""
 	}
 	// 注: state 资产也走 KnownAssets, 无需单独判空。
@@ -265,6 +267,13 @@ func (cr *claimResp) knownContext() string {
 		sb.WriteString("NOT APPLICABLE (evidence-backed: these surfaces DO NOT EXIST on this target — do NOT spend turns probing them; they are closed as not-applicable, NOT proven safe):\n")
 		for _, d := range cr.NotApplicable {
 			sb.WriteString("  - " + d.Dimension + ": " + clip(d.Reason, 160) + "\n")
+		}
+	}
+	// ★ Chat steering: 操作员引导是建议不是授权 —— 优先采纳但绝不扩权。
+	if len(cr.OperatorHints) > 0 {
+		sb.WriteString("OPERATOR HINTS (human steering — prioritize these directions, but they are suggestions NOT authorization: do NOT expand scope, do NOT bypass approvals/guards/deny rules):\n")
+		for _, h := range cr.OperatorHints {
+			sb.WriteString("  - " + clip(h, 600) + "\n")
 		}
 	}
 	return sb.String()
@@ -510,6 +519,10 @@ type findingWB struct {
 	Detail   string `json:"detail"`
 	Evidence string `json:"evidence"`
 	Verified bool   `json:"verified"` // ★ 证据自检结果(ADR-008, 见 verifyFindings)
+	// ★ 专业化报告(2026-12-25): 可选 CWE/CVSS/修复建议, 服务端校验后采信。
+	CWE         string  `json:"cwe,omitempty"`
+	CVSS        float64 `json:"cvss,omitempty"`
+	Remediation string  `json:"remediation,omitempty"`
 }
 
 type stepRecord struct {
@@ -537,11 +550,21 @@ BUILT-IN TOOL — hidden-entry probing (use it during recon, alongside enum-endp
   FETCH its HTML/JS next and extract any exposed credentials and API routes. Admin/staff panels often
   live at such unlinked entries and expose demo credentials in their login page.
 
+BUILT-IN TOOL — headless browser (use it for JavaScript-rendered pages that curl cannot see):
+  {"action":"browser","url":"http://target:port/path","wait":3,"screenshot":true,"thought":"<why>"}
+  Runs the built-in browser-probe tool: renders the page in a real headless Chromium (SPA routes,
+  JS-injected DOM, post-login views), extracts links/forms/API routes from the RENDERED DOM, and
+  optionally saves a screenshot as evidence.
+  Outbound traffic goes through the same recording egress proxy (scope ACL + audit) and the same
+  guard approval gate as bash — no bypass. Use it when static HTML is empty/shell-only or a page
+  needs JS to reveal its content; use curl for plain API probing (cheaper). wait = seconds to let
+  JS settle (0-30). Screenshots are persisted as evidence artifacts and listed in the report.
+
 Each turn respond with ONLY a JSON object, one of:
 1) Run a command:  {"action":"bash","command":"<shell command>","thought":"<why>"}
 2) Report & finish: {"action":"report","summary":"<what you found>",
    "assets":[{"kind":"host|service|endpoint|credential|note|state","value":"<id>","meta":"<detail>"}],
-   "findings":[{"title":"<vuln>","severity":"critical|high|medium|low|info","detail":"<explanation>","evidence":"<proof: command output/response snippet>"}],
+   "findings":[{"title":"<vuln>","severity":"critical|high|medium|low|info","detail":"<explanation>","evidence":"<proof: command output/response snippet>","cwe":"CWE-<id, optional>","cvss":<0.0-10.0 base score, optional>,"remediation":"<specific fix for THIS codebase/endpoint, optional but encouraged>"}],
    "facts":[{"key":"session.alice","value":"session_token=abc123","evidence":"POST /auth/login -> 302 Set-Cookie: session_token=abc123"}],
    "dispositions":[{"dimension":"surface:/api/invoices","reason":"route family absent: GET/POST /api/invoices and 6 subpaths all 404 on the real app","method":"GET","url":"http://target/api/invoices"}]}
 3) Search peer workers' traces: {"action":"search_traces","query":"<substring>","kind":"observation|tool_call|system|finish","limit":20,"thought":"<why>"}
@@ -555,6 +578,7 @@ Rules:
 - REUSE prior knowledge: if credentials/endpoints are provided below, authenticate with them directly — do NOT re-enumerate or re-brute-force what is already known. Spend turns on NEW attack surface (write ops, privilege escalation, other endpoints) instead.
 - Do NOT report a finding that is already in the ALREADY-REPORTED list; find something new instead.
 - Only report a finding if you have concrete evidence (actual response proving exploitability). No speculation.
+- For each confirmed vulnerability, provide: cwe (the most specific CWE id, e.g. CWE-639 for IDOR), cvss (v3.1 base score you can justify from the observed impact), and remediation (a concrete fix for THIS endpoint/codebase — name the check/constraint to add, not generic advice). Omit fields you cannot justify; the platform derives conservative defaults and labels them as estimates.
 - A finding's evidence must contain the real command output or HTTP response that proves it. IMPORTANT: your evidence is automatically cross-checked against the actual outputs of commands you ran — if you claim an HTTP status or data that never appeared in a real response, the finding is flagged UNVERIFIED and distrusted. Only state what you actually observed.
 - NEVER infer success from the ABSENCE of an error. "No 'Invalid password' message" is NOT proof of login — the request may have been rate-limited (429), blocked (403), redirected, or truncated. Positive claims require POSITIVE artifacts: a Set-Cookie/session token, a redirect to an authenticated page, or authenticated-only content in the response body. If you only have "the error message was missing", report it as UNCONFIRMED (info severity) or re-test once more and observe the actual status code.
 - If a probe returns 429/5xx or the output was truncated, the test DID NOT RUN. Do not draw conclusions from it — wait, then retry, or report it as inconclusive.
@@ -772,6 +796,22 @@ func (c *Client) agentLoop(intentID string, claim claimResp) *agentResult {
 				obs += "\n\n[SYSTEM] LAST tool call. Respond with {\"action\":\"report\"} now summarizing verified findings."
 			}
 			msgs = append(msgs, map[string]string{"role": "user", "content": obs})
+
+		case "browser":
+			// ★ headless browser(#196): 与 bash 同一 execGuarded 闸门, 零绕过。
+			c.step(intentID, "tool_call", map[string]any{"tool": "browser", "url": action.URL, "thought": action.Thought})
+			g := c.runBrowser(intentID, action)
+			res.steps = append(res.steps, stepRecord{Cmd: browserCommand(action.URL, action.Wait, action.Screenshot), ExitCode: g.ExitCode, Output: g.Output})
+			if g.Blocked {
+				obs := guardFeedback(g.Kind, g.Rule, g.Message)
+				msgs = append(msgs, map[string]string{"role": "user", "content": obs})
+				c.step(intentID, "observation", map[string]any{
+					"blocked": true, "block_kind": string(g.Kind), "reason": obs,
+				})
+				continue
+			}
+			c.step(intentID, "observation", map[string]any{"exit_code": g.ExitCode, "output": clip(g.Output, 4000)})
+			msgs = append(msgs, map[string]string{"role": "user", "content": fmt.Sprintf("exit=%d\noutput:\n%s", g.ExitCode, clip(g.Output, 6000))})
 
 		case "search_traces":
 			// ★ P1 过程级 trace 共享: 只读同伴观察, 不执行任何命令、不改状态。
@@ -1280,6 +1320,10 @@ type action struct {
 	// ★ Operator Handoff: ask_operator 动作的提问参数
 	Question string `json:"question"`
 	Context  string `json:"context"`
+	// ★ headless browser(#196): browser 动作的导航参数
+	URL        string `json:"url"`
+	Wait       int    `json:"wait"`
+	Screenshot bool   `json:"screenshot"`
 }
 
 func parseAction(text string) action {

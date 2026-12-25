@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   title      text NOT NULL,
   goal       text NOT NULL DEFAULT '',
   scope      jsonb NOT NULL DEFAULT '[]',   -- ["mr-range", "10.0.0.5"]
-  status     text NOT NULL DEFAULT 'created', -- created|running|done|failed|stopped
+  status     text NOT NULL DEFAULT 'created', -- created|running|paused|done|failed|stopped
   budget     jsonb NOT NULL DEFAULT '{}',   -- {"max_rounds":5,"workers":2,"max_turns":14}
   result     text NOT NULL DEFAULT '',
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -444,6 +444,10 @@ CREATE INDEX IF NOT EXISTS llm_profiles_priority_idx ON llm_profiles(priority, c
 -- (v4-pro 实测 reasoning 2 万字符, content 为空)。每 profile 可独立设档。
 -- 空 = 不发送 reasoning_effort 字段(provider 默认); 取值 low|high|max。
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS reasoning_effort text NOT NULL DEFAULT '';
+-- 协议格式(#197): ''/'openai' = /chat/completions(缺省零回归);
+-- 'anthropic' = 原生 /v1/messages(system 顶层参数, x-api-key 鉴权,
+-- cache_read 单列计入缓存命中)。混链 failover 可用。
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS format text NOT NULL DEFAULT '';
 
 -- ============ 迁移: 通知推送 (P2-7) ============
 -- 三表分离: channels(配置) / events(待投递事实) / deliveries(每渠道投递结果)。
@@ -641,6 +645,126 @@ DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='operator_questions' AND policyname='tenant_isolation') THEN
     CREATE POLICY tenant_isolation ON operator_questions
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
+
+-- ============ 迁移: 专业化渗透报告 (2026-12-25 CWE/CVSS/修复建议) ============
+-- worker 可显式写回缺陷分类/严重度评分/对症修复建议(执行面上下文更准);
+-- 均为 LLM 输出, 消费侧(report_pro.go)格式/值域校验后采信, 缺失/非法时
+-- 平台按漏洞类别保守推导并显式标注「估计」。cvss=0 表示未提供(非"零风险")。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cwe         text    NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss        double precision NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS remediation text    NOT NULL DEFAULT '';
+
+-- ============ 迁移: Chat steering 操作员引导 (2026-12-25) ============
+-- 操作员对运行中任务下达自然语言引导(借鉴 ARTEX chat steering)。
+-- hint 是「建议」不是「授权」: 不改 scope、不绕审批/guard;
+-- consumed_round=0 表示待消费, planner 每轮决策前注入并标记消费轮次,
+-- worker claim 时同样下发。谁在何时说了什么全程留痕(activity+审计链)。
+CREATE TABLE IF NOT EXISTS operator_hints (
+  id             text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id      text NOT NULL DEFAULT 't-default',
+  task_id        text NOT NULL,
+  text           text NOT NULL,
+  consumed_round int  NOT NULL DEFAULT 0,
+  created_by     text NOT NULL DEFAULT '',
+  created_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS operator_hints_task_idx ON operator_hints(task_id, created_at DESC);
+ALTER TABLE operator_hints ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='operator_hints' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON operator_hints
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
+
+-- ============ 迁移: LLM Recording + cached_tokens (2026-12-25) ============
+-- 全对话留痕(借鉴 ARTEX Recording): 「模型为什么这么判」可审。
+-- 入库前截断+脱敏(provider key 与任务凭据不得明文落库)。
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cached_tokens int NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS llm_messages (
+  id            bigserial PRIMARY KEY,
+  tenant_id     text NOT NULL DEFAULT 't-default',
+  task_id       text NOT NULL DEFAULT '',
+  role          text NOT NULL DEFAULT '',
+  model         text NOT NULL DEFAULT '',
+  system_prompt text NOT NULL DEFAULT '',
+  messages      text NOT NULL DEFAULT '',   -- JSON 数组(截断+脱敏后)
+  response      text NOT NULL DEFAULT '',
+  prompt_tokens     int NOT NULL DEFAULT 0,
+  completion_tokens int NOT NULL DEFAULT 0,
+  cached_tokens     int NOT NULL DEFAULT 0,
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS llm_messages_task_idx ON llm_messages(task_id, created_at DESC);
+ALTER TABLE llm_messages ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='llm_messages' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON llm_messages
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
+
+-- ============ 迁移: SKILL.md 技能系统 (2026-12-25) ============
+-- 可复用测试方法论(借鉴 ARTEX Skills): Markdown + front matter 触发词,
+-- 按任务 objective 关键词匹配注入 planner situation。
+-- 技能是「方法论建议」不是「授权」: 不改 scope、不绕审批/guard。
+-- builtin 技能由平台内置(代码种子, 不可删), 用户技能可增删改。
+CREATE TABLE IF NOT EXISTS skills (
+  id          text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id   text NOT NULL DEFAULT 't-default',
+  name        text NOT NULL,
+  description text NOT NULL DEFAULT '',
+  triggers    text NOT NULL DEFAULT '[]',  -- JSON 数组: objective 匹配关键词
+  phases      text NOT NULL DEFAULT '[]',  -- JSON 数组: 适用阶段(recon/model/attack/verify)
+  boundaries  text NOT NULL DEFAULT '',    -- 边界声明(注入时随附)
+  body        text NOT NULL DEFAULT '',    -- Markdown 方法论正文
+  builtin     boolean NOT NULL DEFAULT false,
+  enabled     boolean NOT NULL DEFAULT true,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS skills_enabled_idx ON skills(enabled, builtin);
+ALTER TABLE skills ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='skills' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON skills
+      USING (tenant_id = current_setting('app.tenant_id', true))
+      WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+  END IF;
+END $$;
+
+-- ============ 迁移: 证据存证 artifact (2026-12-25, #196 headless browser) ============
+-- 沙箱容器 --rm 即焚: 截图等证据文件只留 workDir 路径等于没存。
+-- runner 经内部 artifact API 上传, 控制面落盘 DataDir/artifacts/<task>/ 并登记元数据;
+-- 前端经 JWT API 按任务隔离取图。内容魔数校验(只收真实 PNG), 2MB 上限。
+CREATE TABLE IF NOT EXISTS task_artifacts (
+  id           text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  tenant_id    text NOT NULL DEFAULT 't-default',
+  task_id      text NOT NULL,
+  intent_id    text NOT NULL DEFAULT '',
+  kind         text NOT NULL DEFAULT 'screenshot',
+  name         text NOT NULL DEFAULT '',
+  content_type text NOT NULL DEFAULT 'image/png',
+  size         int NOT NULL DEFAULT 0,
+  path         text NOT NULL,              -- DataDir 相对路径(不暴露绝对路径)
+  meta         text NOT NULL DEFAULT '{}', -- JSON: 页面 URL 等溯源信息
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS task_artifacts_task_idx ON task_artifacts(task_id, created_at DESC);
+ALTER TABLE task_artifacts ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename='task_artifacts' AND policyname='tenant_isolation') THEN
+    CREATE POLICY tenant_isolation ON task_artifacts
       USING (tenant_id = current_setting('app.tenant_id', true))
       WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
   END IF;

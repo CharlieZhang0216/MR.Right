@@ -77,6 +77,7 @@ type modelDecision struct {
 	Reason   string
 	usage    llm.Usage
 	model    string // 实际服务的模型
+	rawText  string // LLM 原始输出(Recording 留痕用)
 }
 
 const modelerSystem = `You are the application modeler of Mr.Right, an autonomous penetration-testing platform operating ONLY against explicitly authorized targets.
@@ -147,6 +148,13 @@ func (s *Server) runModelingPhase(ctx context.Context, taskID string, prov *llm.
 			return round, false
 		default:
 		}
+		// ★ #194 token 硬顶: 建模也烧 token —— 达界即停止建模,
+		// 带已有模型进入渗透(planner 决策闸门会同样命中并收尾)。
+		if err := s.checkTokenBudget(ctx, taskID); err != nil {
+			s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "modeling halted: " + err.Error()})
+			d := s.loadAppModel(ctx, taskID)
+			return round, d != nil && d.modelComplete()
+		}
 		situation := s.buildSituation(ctx, taskID, scope, round)
 		draft := s.loadAppModel(ctx, taskID)
 		if draft != nil {
@@ -163,6 +171,9 @@ func (s *Server) runModelingPhase(ctx context.Context, taskID string, prov *llm.
 			return round, draft != nil && draft.modelComplete()
 		}
 		s.recordLLMUsage(ctx, taskID, "modeler", dec.model, dec.usage)
+		// ★ LLM Recording: 建模对话留痕(截断+脱敏)。
+		s.recordLLMCall(ctx, taskID, "modeler", dec.model, modelerSystem,
+			[]llm.Message{{Role: "user", Content: situation}}, dec.rawText, dec.usage)
 		s.saveAppModel(ctx, taskID, &dec.Model, dec.Complete)
 		s.logActivity(ctx, taskID, "", "model", map[string]any{
 			"round": round, "complete": dec.Complete, "reasoning": dec.Reason,
@@ -654,7 +665,7 @@ Modeling round: %d
 			valid = append(valid, in)
 		}
 	}
-	return &modelDecision{Model: out.Model, Complete: out.Complete, Next: valid, Reason: out.Reasoning, usage: resp.Usage, model: resp.Model}, nil
+	return &modelDecision{Model: out.Model, Complete: out.Complete, Next: valid, Reason: out.Reasoning, usage: resp.Usage, model: resp.Model, rawText: resp.Text}, nil
 }
 
 // ---------- 消费侧: situation 段落 ----------

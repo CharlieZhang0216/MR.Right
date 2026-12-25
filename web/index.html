@@ -39,6 +39,9 @@
   --low:#4c9aff; --low-bg:rgba(76,154,255,.13);
   --info:#9babb9; --info-bg:rgba(155,171,185,.12);
   --pur:#b58cff; --pur-bg:rgba(181,140,255,.13);
+  /* 品牌渐变(活泼主视觉, 双主题单一来源): 蓝→紫→品红的明快三段 */
+  --grad-brand:linear-gradient(120deg,#4c9aff 0%,#8b5cf6 55%,#d946ef 110%);
+  --grad-brand-soft:linear-gradient(120deg,rgba(76,154,255,.16),rgba(139,92,246,.14) 55%,rgba(217,70,239,.12));
   --sh-1:0 1px 2px rgba(0,0,0,.4);
   --sh-2:0 4px 12px rgba(0,0,0,.36);
   --sh-3:0 12px 32px rgba(0,0,0,.5);
@@ -58,6 +61,9 @@
   --low:#0b62d6; --low-bg:rgba(11,98,214,.09);
   --info:#5a6b7d; --info-bg:rgba(90,107,125,.1);
   --pur:#7a4fd0; --pur-bg:rgba(122,79,208,.1);
+  /* 浅色主题渐变: 饱和度略深保证白底对比度 */
+  --grad-brand:linear-gradient(120deg,#0b62d6 0%,#7a4fd0 55%,#c026d3 110%);
+  --grad-brand-soft:linear-gradient(120deg,rgba(11,98,214,.09),rgba(122,79,208,.08) 55%,rgba(192,38,211,.07));
   --sh-1:0 1px 2px rgba(16,24,40,.06);
   --sh-2:0 4px 12px rgba(16,24,40,.08);
   --sh-3:0 12px 32px rgba(16,24,40,.14);
@@ -108,7 +114,8 @@ code,kbd,pre{font-family:var(--mono)}
   transition:all var(--dur-fast) var(--ease);border:1px solid transparent;position:relative;user-select:none;
   width:100%;background:none;text-align:left}
 .nav-i:hover{background:var(--bg-hover);color:var(--tx)}
-.nav-i.active{background:var(--acc-bg);color:var(--acc);border-color:var(--acc-bd);font-weight:var(--fw-semi)}
+.nav-i.active{background:var(--grad-brand-soft);color:var(--acc);border-color:var(--acc-bd);font-weight:var(--fw-semi)}
+.nav-i.active::before{content:'';position:absolute;left:-1px;top:20%;bottom:20%;width:3px;border-radius:var(--r-full);background:var(--grad-brand)}
 .nav-i .lbl{flex:1;white-space:nowrap;overflow:hidden}
 #sidebar.collapsed .nav-i .lbl,#sidebar.collapsed .nav-i .cnt{display:none}
 #sidebar.collapsed .nav-i{justify-content:center;padding:8px 0}
@@ -148,8 +155,8 @@ code,kbd,pre{font-family:var(--mono)}
 .btn:hover:not(:disabled){background:var(--bg-hover);border-color:var(--bd-strong);text-decoration:none}
 .btn:active:not(:disabled){transform:translateY(1px)}
 .btn:disabled{opacity:.45;cursor:not-allowed}
-.btn-primary{background:var(--acc);border-color:var(--acc);color:#fff}
-.btn-primary:hover:not(:disabled){background:var(--acc-hover);border-color:var(--acc-hover)}
+.btn-primary{background:var(--grad-brand);border-color:transparent;color:#fff;box-shadow:0 2px 10px var(--acc-bg)}
+.btn-primary:hover:not(:disabled){filter:brightness(1.12);border-color:transparent;box-shadow:0 4px 14px var(--acc-bg)}
 .btn-danger{background:var(--err);border-color:var(--err);color:#fff}
 .btn-danger:hover:not(:disabled){filter:brightness(1.1)}
 .btn-ok{background:var(--ok);border-color:var(--ok);color:#fff}
@@ -236,14 +243,28 @@ table.tb tbody tr:last-child td{border-bottom:0}
 table.tb td.num{text-align:right;font-family:var(--mono);font-size:var(--fs-xs)}
 table.tb .rowlink{cursor:pointer}
 .t-empty{padding:var(--sp-12) var(--sp-6);text-align:center;color:var(--tx-3)}
-.t-empty .ic{width:38px;height:38px;stroke-width:1.2;margin-bottom:var(--sp-3);opacity:.55}
+/* 插画式图标气泡: 渐变软底 + 圆泡, 空态不再是冷灰图标 */
+.t-empty .e-ic{width:64px;height:64px;margin:0 auto var(--sp-4);border-radius:var(--r-full);
+  background:var(--grad-brand-soft);border:1px solid var(--acc-bd);
+  display:flex;align-items:center;justify-content:center;color:var(--acc)}
+.t-empty .e-ic .ic{width:30px;height:30px;stroke-width:1.5;margin:0;opacity:.9}
 .t-empty p{font-size:var(--fs-sm);max-width:420px;margin:0 auto;line-height:1.7}
+/* 客户下一步指引卡: 渐变描边软底, 人话引导 */
+.guide-card{background:var(--grad-brand-soft);border:1px solid var(--acc-bd);border-radius:var(--r-lg);
+  padding:var(--sp-4) var(--sp-5);margin-bottom:var(--sp-4)}
+.guide-card .g-t{display:flex;align-items:center;gap:var(--sp-2);font-weight:var(--fw-semi);color:var(--tx);margin-bottom:var(--sp-2)}
+.guide-card .g-t .ic{color:var(--acc)}
+.guide-card ol{margin:0;padding-left:var(--sp-5);color:var(--tx-2);font-size:var(--fs-sm);line-height:1.9}
+.guide-card ol b{color:var(--tx)}
 /* ============================================================ KPI */
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:var(--sp-4);margin-bottom:var(--sp-4)}
 .kpi{background:var(--bg-1);border:1px solid var(--bd);border-radius:var(--r-lg);padding:var(--sp-4) var(--sp-5);
   position:relative;overflow:hidden;box-shadow:var(--sh-1);transition:transform var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
 .kpi:hover{transform:translateY(-2px);box-shadow:var(--sh-2)}
 .kpi::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--kc,var(--acc))}
+/* 彩色氛围底晕: 右上角柔和 radial, 用 KPI 自己的语义色, 活泼但不抢数字 */
+.kpi::after{content:'';position:absolute;right:-26px;top:-26px;width:110px;height:110px;border-radius:var(--r-full);
+  background:radial-gradient(circle,color-mix(in srgb,var(--kc,var(--acc)) 14%,transparent),transparent 70%);pointer-events:none}
 .kpi .top{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2)}
 .kpi .l{font-size:var(--fs-xs);color:var(--tx-2);font-weight:var(--fw-medium);text-transform:uppercase;letter-spacing:.4px}
 .kpi .ic{color:var(--kc,var(--acc));opacity:.85}
@@ -274,7 +295,8 @@ hr.sep{border:0;border-top:1px solid var(--bd);margin:var(--sp-4) 0}
   border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;display:flex;align-items:center;gap:6px;
   transition:all var(--dur-fast) var(--ease);background:none;border-top:0;border-left:0;border-right:0}
 .tab:hover{color:var(--tx);background:var(--bg-hover)}
-.tab.on{color:var(--acc);border-bottom-color:var(--acc);font-weight:var(--fw-semi)}
+.tab.on{color:var(--acc);font-weight:var(--fw-semi);position:relative}
+.tab.on::after{content:'';position:absolute;left:10px;right:10px;bottom:-1px;height:2.5px;border-radius:var(--r-full);background:var(--grad-brand)}
 .tab .n{background:var(--bg-3);color:var(--tx-2);font-size:10px;padding:0 5px;border-radius:var(--r-full);font-weight:var(--fw-bold)}
 .tab.on .n{background:var(--acc-bg);color:var(--acc)}
 /* ============================================================ 活动流 */
@@ -919,11 +941,11 @@ function sysMsg(m){
 }
 
 function stLabel(s){
-  const m = {created:['待启动','Created'], running:['运行中','Running'], done:['已完成','Done'],
+  const m = {created:['待启动','Created'], running:['运行中','Running'], paused:['已暂停','Paused'], done:['已完成','Done'],
              stopped:['已停止','Stopped'], failed:['失败','Failed']}[s]||[s,s];
   return LANG==='zh'?m[0]:m[1];
 }
-const ST_CLASS = {created:'b-plain', running:'b-ok', done:'b-acc', stopped:'b-warn', failed:'b-err'};
+const ST_CLASS = {created:'b-plain', running:'b-ok', paused:'b-warn', done:'b-acc', stopped:'b-warn', failed:'b-err'};
 /* Noise Governor 档位语义(与 egress parseNoiseProfile 一一对应)。
    relaxed 是默认=现行为, 徽章只在显式收紧时醒目提示。 */
 const NOISE_LABEL = {relaxed:'不限速', moderate:'适中节流', strict:'严格节流'};
@@ -972,7 +994,7 @@ function trustBadge(f){
   return `<span class="bdg b-warn" title="${esc(t('证据未经交叉验证，采信前请人工复核'))}">${ic('alert','ic ic-sm')}${t('未验证')}</span>`;
 }
 function emptyState(iconName, title, hint){
-  return `<div class="t-empty">${ic(iconName)}<p class="strong" style="color:var(--tx-2);margin-bottom:4px">${esc(title)}</p><p>${esc(hint||'')}</p></div>`;
+  return `<div class="t-empty"><div class="e-ic">${ic(iconName)}</div><p class="strong" style="color:var(--tx-2);margin-bottom:4px">${esc(title)}</p><p>${esc(hint||'')}</p></div>`;
 }
 function skel(n=3){ return Array(n).fill(`<div class="skel skel-card"></div>`).join(''); }
 function addTimer(fn, ms){ const id=setInterval(fn,ms); CUR.timers.push(id); return id; }
@@ -1011,11 +1033,12 @@ const NAV = [
     {id:'findings', label:'漏洞库', icon:'bug'}]},
   {group:'治理与审计', groupEn:'Governance', items:[
     {id:'traffic', label:'流量留痕', icon:'globe'},
-    {id:'rules', label:'拦截规则', icon:'shield'}]},
+    {id:'rules', label:'拦截规则', icon:'shield'},
+    {id:'skills', label:'技能库', icon:'doc'}]},
   {group:'系统', groupEn:'System', items:[{id:'settings', label:'设置', icon:'gear'}]},
 ];
 const VIEW_TITLES = {dashboard:'仪表盘', tasks:'任务', task_detail:'任务详情', approvals:'审批', questions:'人工问答',
-  findings:'漏洞库', traffic:'流量留痕', rules:'拦截规则', settings:'设置'};
+  findings:'漏洞库', traffic:'流量留痕', rules:'拦截规则', skills:'技能库', settings:'设置'};
 function renderNav(){
   $('#sb-nav').innerHTML = NAV.map(g=>`
     <div class="sb-group">
@@ -1122,7 +1145,7 @@ function nav(view, arg){
   window.scrollTo(0,0);
   const V = {dashboard:viewDashboard, tasks:viewTasks, task_detail:viewTaskDetail,
     approvals:viewApprovals, questions:viewQuestions, findings:viewFindings, traffic:viewTraffic,
-    rules:viewRules, settings:viewSettings};
+    rules:viewRules, skills:viewSkills, settings:viewSettings};
   (V[view]||viewDashboard)(arg);
   refreshCounts();
 }
@@ -1443,7 +1466,11 @@ function renderTaskRows(){
         <div class="row end" style="gap:4px">
           <button class="btn btn-sm btn-icon" title="${t('查看详情')}" onclick="openTask('${tk.id}')">${ic('eye','ic ic-sm')}</button>
           ${tk.status==='running'
-            ? `<button class="btn btn-sm btn-icon" title="${t('停止')}" onclick="ctrlTask('${tk.id}','stop')">${ic('stop','ic ic-sm')}</button>`
+            ? `<button class="btn btn-sm btn-icon" title="${t('暂停（在飞测试跑完后挂起）')}" onclick="ctrlTask('${tk.id}','pause')">${ic('clock','ic ic-sm')}</button>
+               <button class="btn btn-sm btn-icon" title="${t('停止')}" onclick="ctrlTask('${tk.id}','stop')">${ic('stop','ic ic-sm')}</button>`
+            : tk.status==='paused'
+            ? `<button class="btn btn-sm btn-icon btn-primary" title="${t('继续')}" onclick="ctrlTask('${tk.id}','resume')">${ic('play','ic ic-sm')}</button>
+               <button class="btn btn-sm btn-icon" title="${t('停止')}" onclick="ctrlTask('${tk.id}','stop')">${ic('stop','ic ic-sm')}</button>`
             : `<button class="btn btn-sm btn-icon btn-primary" title="${t('启动')}" onclick="ctrlTask('${tk.id}','start')">${ic('play','ic ic-sm')}</button>`}
           <div class="menu">
             <button class="btn btn-sm btn-icon" title="${t('更多')}" onclick="toggleMenu(this)">${ic('more','ic ic-sm')}</button>
@@ -1470,7 +1497,10 @@ document.addEventListener('click', e=>{ if(!e.target.closest('.menu')) $$('.menu
 async function ctrlTask(id, action){
   try{
     await api(`/api/tasks/${id}/control`,{method:'POST',body:JSON.stringify({action})});
-    toast(action==='start'?t('任务已启动'):t('任务已停止'),'ok');
+    const msg={start:t('任务已启动'), stop:t('任务已停止'),
+      pause:t('已暂停：在飞测试跑完写回后挂起，点「继续」从断点续跑'),
+      resume:t('已继续：从轮次断点续跑，预算不重复计算')}[action]||t('操作完成');
+    toast(msg,'ok');
     if(CUR.view==='tasks') viewTasks(); else if(CUR.view==='task_detail') openTask(id); else viewDashboard();
   }catch(e){ toast(t('操作失败：{msg}',{msg:e.message}),'err'); }
 }
@@ -1542,6 +1572,13 @@ function openNewTaskModal(){
         <label class="lbl" for="nt-extend">${t('扩展轮数')} <span class="hint">${t('覆盖空白未填满时自动追加（0 = 关闭）')}</span></label>
         <input class="inp" id="nt-extend" type="number" min="0" max="6" value="2" style="width:120px">
       </div>
+      <div class="g2">
+        <div class="field"><label class="lbl" for="nt-maxin">${t('输入 token 硬顶')} <span class="hint">${t('0 = 不限')}</span></label>
+          <input class="inp" id="nt-maxin" type="number" min="0" step="10000" value="0"></div>
+        <div class="field"><label class="lbl" for="nt-maxout">${t('输出 token 硬顶')} <span class="hint">${t('0 = 不限')}</span></label>
+          <input class="inp" id="nt-maxout" type="number" min="0" step="10000" value="0"></div>
+      </div>
+      <div class="fld-help">${t('token 硬顶按任务累计计量（含规划/建模/执行）。达到上限后不再发起新的模型调用：已有发现保留并按部分覆盖收尾，不会伪造结论。')}</div>
       <div class="field">
         <label class="lbl" for="nt-noise">${t('出网节流')} <span class="hint">${t('默认不限速（现行为）；脆弱目标建议收紧')}</span></label>
         <select class="sel" id="nt-noise" style="width:auto;min-width:280px">
@@ -1652,6 +1689,8 @@ async function submitTask(){
       title, goal: fullGoal, scope,
       budget:{max_rounds:+$('#nt-rounds').value||5, workers:+$('#nt-workers').value||2,
               max_turns:+$('#nt-turns').value||14, extend_rounds:+$('#nt-extend').value||0,
+              max_input_tokens:+($('#nt-maxin')&&$('#nt-maxin').value)||0,
+              max_output_tokens:+($('#nt-maxout')&&$('#nt-maxout').value)||0,
               noise:($('#nt-noise')&&$('#nt-noise').value)||'relaxed'},
       start:$('#nt-start').checked,
       preauth_writes: $('#nt-preauth')?.checked || undefined,
@@ -1683,8 +1722,10 @@ const TASK_TABS = [
   {id:'traffic', label:'流量', icon:'globe'},
   {id:'approvals', label:'审批', icon:'hand'},
   {id:'questions', label:'人工问答', icon:'chat'},
+  {id:'chat', label:'引导', icon:'zap'},
   {id:'facts', label:'事实与声明', icon:'key'},
   {id:'traces', label:'过程检索', icon:'search'},
+  {id:'llm', label:'LLM 记录', icon:'cpu'},
   {id:'intents', label:'意图', icon:'layers'},
   {id:'graph', label:'攻击链图', icon:'layers'},
   {id:'model', label:'应用模型', icon:'box'},
@@ -1693,7 +1734,7 @@ const TASK_TABS = [
    上一个任务的流量/发现/活动/图 —— 数据泄漏到错误的任务上下文里。 */
 function clearTaskCache(){
   for(const k of ['task','tf','ta','tt','tmeta','tacts','tactMeta','tmodel','tplan',
-    'tappr','tq','tfacts','tdisp','ttraces','intents','tgraph','tgraphTask','actUnread','actFilter','evDetailResp',
+    'tappr','tq','thints','tfacts','tdisp','ttraces','tllm','intents','tgraph','tgraphTask','actUnread','actFilter','evDetailResp',
     'lastRetestIntent']){
     delete CUR.cache[k];
   }
@@ -1720,7 +1761,11 @@ async function viewTaskDetail(id){
       </div>
     </div>
     ${tk.status==='running'
-      ? `<button class="btn btn-danger" onclick="ctrlTask('${tid}','stop')">${ic('stop','ic ic-sm')}${t('停止')}</button>`
+      ? `<button class="btn" onclick="ctrlTask('${tid}','pause')">${ic('clock','ic ic-sm')}${t('暂停')}</button>
+         <button class="btn btn-danger" onclick="ctrlTask('${tid}','stop')">${ic('stop','ic ic-sm')}${t('停止')}</button>`
+      : tk.status==='paused'
+      ? `<button class="btn btn-primary" onclick="ctrlTask('${tid}','resume')">${ic('play','ic ic-sm')}${t('继续')}</button>
+         <button class="btn btn-danger" onclick="ctrlTask('${tid}','stop')">${ic('stop','ic ic-sm')}${t('停止')}</button>`
       : `<button class="btn btn-primary" onclick="ctrlTask('${tid}','start')">${ic('play','ic ic-sm')}${t('启动')}</button>`}`);
   $('#content').innerHTML = `
     <div class="card">
@@ -1755,7 +1800,7 @@ async function viewTaskDetail(id){
 async function loadTaskCounts(tid){
   // token 消耗随任务刷新同步更新(running 任务的 llm_usage 持续增长)
   api(`/api/tasks/${tid}`).then(tk=>{ if(tk&&tk.id){ CUR.cache.task=tk; } }).catch(()=>{});
-  const [f,ap,as,tr,acts,mdl,pln,qs,fc,dp] = await Promise.all([
+  const [f,ap,as,tr,acts,mdl,pln,qs,fc,dp,ht] = await Promise.all([
     api(`/api/tasks/${tid}/findings`).catch(()=>[]),
     api('/api/approvals').catch(()=>[]),
     api(`/api/tasks/${tid}/assets`).catch(()=>[]),
@@ -1765,7 +1810,8 @@ async function loadTaskCounts(tid){
     api(`/api/tasks/${tid}/plan`).catch(()=>({has_plan:false})),
     api(`/api/questions?task_id=${tid}`).catch(()=>({items:[]})),
     api(`/api/tasks/${tid}/facts`).catch(()=>({facts:[],waiting_intents:[]})),
-    api(`/api/tasks/${tid}/dispositions`).catch(()=>({dispositions:[],derived:[]}))]);
+    api(`/api/tasks/${tid}/dispositions`).catch(()=>({dispositions:[],derived:[]})),
+    api(`/api/tasks/${tid}/hints`).catch(()=>({items:[]}))]);
   const actItems=listItems(acts);
   CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=listItems(tr); CUR.cache.tmeta=tr||{};
   CUR.cache.tacts=actItems; CUR.cache.tactMeta=acts||{};
@@ -1774,12 +1820,14 @@ async function loadTaskCounts(tid){
   CUR.cache.tq=listItems(qs);
   CUR.cache.tfacts=fc||{facts:[],waiting_intents:[]};
   CUR.cache.tdisp=dp||{dispositions:[],derived:[]};
+  CUR.cache.thints=listItems(ht);
   CUR.cache.intents=extractIntents(actItems);
   const set=(k,v)=>{ const el=$(`.n[data-tn="${k}"]`); if(el){ el.textContent=v; el.classList.toggle('hidden',!v); } };
   set('findings',f.length); set('assets',as.length); set('traffic',(tr&&tr.total)||0);
   // 活动角标用服务端全量, 不拿窗口行数冒充
   set('approvals',CUR.cache.tappr.length); set('activity',(acts&&acts.total)||actItems.length); set('intents',CUR.cache.intents.length);
   set('questions',(CUR.cache.tq||[]).filter(x=>x.status==='pending').length);
+  set('chat',(CUR.cache.thints||[]).filter(x=>!x.consumed_round).length);
   set('facts',((CUR.cache.tfacts.facts||[]).length)+((CUR.cache.tdisp.dispositions||[]).length)+((CUR.cache.tdisp.derived||[]).length));
   if(CUR.view==='task_detail') renderTaskPane();
 }
@@ -1803,8 +1851,8 @@ function renderTaskPane(){
   const pane=$('#task-pane'); if(!pane) return;
   const tk=CUR.cache.task; if(!tk) return;
   const R={overview:paneOverview, activity:paneActivity, findings:paneFindings, assets:paneAssets,
-    traffic:paneTraffic, approvals:paneApprovals, questions:paneQuestions, facts:paneFacts, traces:paneTraces,
-    intents:paneIntents, graph:paneGraph, model:paneModel};
+    traffic:paneTraffic, approvals:paneApprovals, questions:paneQuestions, chat:paneChat, facts:paneFacts, traces:paneTraces,
+    llm:paneLLM, intents:paneIntents, graph:paneGraph, model:paneModel};
   // 防御: 单个 pane 渲染异常不允许白屏整个任务详情(滚动升级/脏数据兜底)
   try{
     pane.innerHTML=(R[CUR.taskTab]||paneOverview)(tk);
@@ -1817,6 +1865,34 @@ function renderTaskPane(){
   if(CUR.taskTab==='activity') bindStreamPane();
   if(CUR.taskTab==='graph') loadGraphPane();
   if(CUR.taskTab==='traces' && !CUR.cache.ttraces) loadTaskTraces();
+  if(CUR.taskTab==='llm' && !CUR.cache.tllm) loadTaskLLMMessages();
+}
+/* nextStepsGuide: 面向客户的「下一步做什么」人话指引。随任务状态分支,
+   不是死文案 —— 运行中引导看审批/问答, 终态引导看报告/重测。 */
+function nextStepsGuide(tk){
+  const st=String(tk.status||'');
+  let steps=[];
+  if(st==='created'){
+    steps=[t('点击「启动」开始测试 —— 平台会先侦察建模，再派发攻击意图。'),
+      t('启动前确认授权范围与凭据已填写完整，测试全程不会超出 scope。')];
+  }else if(st==='running'){
+    steps=[t('留意「审批」与「问答」标签页的红点 —— worker 挂起等待时，你的决策决定测试能否继续。'),
+      t('「活动流」可实时观察每一步命令与响应；「流量」页逐条留痕全部出网请求。'),
+      t('发现漏洞后可随时打开抽屉查看证据链，无需等任务结束。'),
+      t('需要临时让出资源或核对方向时，可「暂停」—— 在飞测试跑完写回后挂起，「继续」从断点续跑；也可在「引导」页随时补充测试方向。')];
+  }else if(st==='paused'){
+    steps=[t('任务已暂停：在飞测试会跑完并写回证据，之后不再派发新意图。'),
+      t('点右上角「继续」从轮次断点续跑，预算不重复计算；「停止」则彻底终止。'),
+      t('暂停期间可在「引导」页补充方向建议，续跑后下一轮规划即采纳。')];
+  }else if(st==='done'||st==='stopped'||st==='failed'){
+    steps=[t('导出报告：概览页右上角「导出报告」支持中英双语 HTML/Markdown，含修复建议与可复现证据。'),
+      t('对确认漏洞绑定证据后可发起「重测」或「对照验证」，用真实流量复核结论。'),
+      t('「事实与声明」页记录了哪些攻击面已测、哪些不适用 —— 未覆盖的面不代表安全。')];
+  }else{
+    steps=[t('创建任务后，平台将在授权范围内自主规划、执行并留下完整证据链。')];
+  }
+  return `<div class="guide-card"><div class="g-t">${ic('flag')}${t('下一步做什么')}</div>
+    <ol>${steps.map(s=>`<li>${esc(s)}</li>`).join('')}</ol></div>`;
 }
 function paneOverview(tk){
   const f=CUR.cache.tf||[];
@@ -1833,6 +1909,7 @@ function paneOverview(tk){
   const verifiedN=f.filter(x=>x.corroborated===true).length;
   const unverified=f.filter(x=>x.verified===false && x.corroborated!==true).length;
   return `<div class="card-b">
+    ${nextStepsGuide(tk)}
     <div class="kpis" style="margin-bottom:var(--sp-4)">
       <div class="kpi" style="--kc:var(--crit)"><div class="top"><span class="l">${t('发现')}</span>${ic('bug')}</div>
         <div class="v">${f.length}</div><div class="d">${t('高危 {n}',{n:sev.critical+sev.high})}</div></div>
@@ -1859,6 +1936,9 @@ function paneOverview(tk){
           <span class="bdg b-plain">${t('扩展轮')} ${budget.extend_rounds||0}</span>
           <span class="bdg b-plain">${t('并发 worker')} ${budget.workers||'—'}</span>
           <span class="bdg b-plain">${t('单 worker 轮数')} ${budget.max_turns||'—'}</span>
+          ${(budget.max_input_tokens>0||budget.max_output_tokens>0)
+            ?`<span class="bdg b-warn" title="${esc(t('任务级累计 token 硬顶：达界后不再发起新模型调用，已有发现保留并按部分覆盖收尾'))}">${t('token 硬顶')} ${budget.max_input_tokens>0?fmtTokens(budget.max_input_tokens):'∞'} / ${budget.max_output_tokens>0?fmtTokens(budget.max_output_tokens):'∞'}</span>`
+            :''}
           ${noiseBadge(budget.noise)}
           ${tk.preauth_writes===true
             ?`<span class="bdg b-pur" title="${esc(t('创建任务时显式开启：授权范围内写操作免逐条审批（deny 与越界出网不受影响）'))}${tk.preauth_writes_at?' · '+esc(fmtTime(tk.preauth_writes_at)):''}">${ic('zap','ic ic-sm')}${t('无人值守写放行')}</span>`
@@ -2004,21 +2084,24 @@ function tokenKpi(tk){
   const u=(tk.llm_usage&&tk.llm_usage.total)||null;
   const total=u?(u.prompt_tokens||0)+(u.completion_tokens||0):0;
   const calls=u?(u.calls||0):0;
+  const cached=u?(u.cached_tokens||0):0;
   return `<div class="kpi" style="--kc:var(--warn)"><div class="top"><span class="l">${t('Token 消耗')}</span>${ic('cpu')}</div>
-    <div class="v">${fmtTokens(total)}</div><div class="d">${t('LLM 调用 {n} 次',{n:num(calls)})}</div></div>`;
+    <div class="v">${fmtTokens(total)}</div><div class="d">${t('LLM 调用 {n} 次',{n:num(calls)})}${cached>0?` · ${t('缓存命中 {k}',{k:fmtTokens(cached)})}`:''}</div></div>`;
 }
 function tokenBreakdown(tk){
   const u=tk.llm_usage||{};
-  const roles=['planner','worker'].filter(r=>u[r]);
+  const roles=['planner','modeler','worker'].filter(r=>u[r]);
   if(!roles.length) return `<p class="dim">${t('暂无 LLM 调用记录')}</p>`;
   const total=(u.total&&((u.total.prompt_tokens||0)+(u.total.completion_tokens||0)))||0;
+  const roleLabel={planner:t('规划器'),modeler:t('建模器'),worker:t('执行器')};
+  const roleColor={planner:'var(--pur)',modeler:'var(--info)',worker:'var(--acc)'};
   return roles.map(r=>{
     const x=u[r], sum=(x.prompt_tokens||0)+(x.completion_tokens||0);
     const pct=total?(sum/total*100):0;
-    return `<div class="bar-row"><span class="k">${r==='planner'?t('规划器'):t('执行器')}</span>
-      <span class="tr"><span class="fl" style="width:${pct.toFixed(1)}%;background:${r==='planner'?'var(--pur)':'var(--acc)'}"></span></span>
-      <span class="n" title="${t('输入')} ${num(x.prompt_tokens||0)} / ${t('输出')} ${num(x.completion_tokens||0)}">${fmtTokens(sum)}</span></div>`;
-  }).join('')+`<div class="dim mt-2" style="font-size:var(--fs-xs)">${t('输入')} ${fmtTokens(u.total?u.total.prompt_tokens:0)} · ${t('输出')} ${fmtTokens(u.total?u.total.completion_tokens:0)} · ${t('LLM 调用 {n} 次',{n:num(u.total?u.total.calls:0)})}</div>`;
+    return `<div class="bar-row"><span class="k">${roleLabel[r]}</span>
+      <span class="tr"><span class="fl" style="width:${pct.toFixed(1)}%;background:${roleColor[r]}"></span></span>
+      <span class="n" title="${t('输入')} ${num(x.prompt_tokens||0)} / ${t('输出')} ${num(x.completion_tokens||0)}${(x.cached_tokens||0)>0?' / '+t('缓存命中')+' '+num(x.cached_tokens):''}">${fmtTokens(sum)}</span></div>`;
+  }).join('')+`<div class="dim mt-2" style="font-size:var(--fs-xs)">${t('输入')} ${fmtTokens(u.total?u.total.prompt_tokens:0)} · ${t('输出')} ${fmtTokens(u.total?u.total.completion_tokens:0)} · ${t('LLM 调用 {n} 次',{n:num(u.total?u.total.calls:0)})}${(u.total&&u.total.cached_tokens>0)?` · ${t('缓存命中 {k}',{k:fmtTokens(u.total.cached_tokens)})}`:''}</div>`;
 }
 function severityBars(sev,total){
   return ['critical','high','medium','low','info'].filter(k=>sev[k]>0).map(k=>`
@@ -2308,6 +2391,23 @@ function renderEvent(d){
     ${d.intent_id?`<span class="dim mono">${esc(String(d.intent_id).slice(0,8))}</span>`:''}</div>${body}`;
   return div;
 }
+/* cvssBand: CVSS v3.1 定性分级(与报告层同阈值)。0/缺失=none。 */
+function cvssBand(v){ v=Number(v); if(!(v>0)) return 'none';
+  return v>=9?'critical':v>=7?'high':v>=4?'medium':'low'; }
+/* cvssMeta: worker 写回的专业标注(cwe/cvss)。诚实性: API 原值回传,
+   平台推导只在报告层做 —— 前端缺失/0/越界/垃圾一律不渲染, 不伪造分数。 */
+function cvssMeta(f){
+  const parts=[];
+  const cwe=String(f.cwe||'').toUpperCase().trim();
+  if(/^CWE-\d{1,5}$/.test(cwe)) parts.push(`<span class="bdg b-plain mono">${esc(cwe)}</span>`);
+  const v=Number(f.cvss);
+  if(v>0&&v<=10){
+    const band=cvssBand(v);
+    const cls={critical:'b-err',high:'b-err',medium:'b-warn',low:'b-plain'}[band];
+    parts.push(`<span class="bdg ${cls} mono">CVSS ${v.toFixed(1)} · ${esc(band.toUpperCase())}</span>`);
+  }
+  return parts.join(' ');
+}
 function paneFindings(){
   const f=CUR.cache.tf||[];
   if(!f.length) return `<div class="card-b">${emptyState('bug', t('本次任务暂无漏洞发现'),
@@ -2350,6 +2450,7 @@ function renderFindingDrawer(f, meta){
           <div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-2)">
             ${sevBadge(f.severity)} ${trustBadge(f)}
             <span class="bdg b-plain">${esc(f.status||'open')}</span>
+            ${cvssMeta(f)}
           </div>
           <h3>${esc(f.title)}</h3>
           ${meta?`<div class="dim">${t('任务')}：${esc(meta.task_title||meta.task_id||'')} · ${fmtFull(f.created_at)}</div>`
@@ -2367,6 +2468,9 @@ function renderFindingDrawer(f, meta){
           <div class="row mt-2"><button class="btn btn-sm" onclick="copyText(this.closest('.drawer-b').querySelector('pre').textContent)">${ic('copy','ic ic-sm')}${t('复制证据')}</button></div>`
           :`<p class="dim">${t('（无证据）')}</p>`}
         ${renderEvidenceChain(f)}
+        ${f.remediation?`<div class="sec-t">${t('修复建议')}</div>
+        <p style="white-space:pre-wrap;line-height:1.75">${esc(f.remediation)}</p>
+        <p class="dim" style="font-size:11.5px">${t('执行面评估提供，实施前请结合业务上下文复核')}</p>`:''}
         <div class="sec-t">${t('证据可信度')}</div>
         <div class="col" style="gap:var(--sp-2)">
           <div class="row" style="gap:var(--sp-2)">
@@ -2663,7 +2767,7 @@ function paneAssets(){
     t('探索过程中发现的 host / endpoint / credential / service 等会写入资产图，并在后续轮次回喂给 worker。'))}</div>`;
   const byKind={};
   a.forEach(x=>{ (byKind[x.kind]=byKind[x.kind]||[]).push(x); });
-  const KIND_ICON={host:'net',endpoint:'globe',credential:'key',service:'cpu',note:'doc',file:'file',path:'file',user:'lock'};
+  const KIND_ICON={host:'net',endpoint:'globe',credential:'key',service:'cpu',note:'doc',file:'file',path:'file',user:'lock',screenshot:'eye'};
   return `<div class="card-b">
     <div class="row wrap mb-3" style="gap:var(--sp-2)">
       ${Object.entries(byKind).map(([k,v])=>`<span class="bdg b-plain">${esc(k)} × ${v.length}</span>`).join('')}
@@ -2671,10 +2775,28 @@ function paneAssets(){
     ${Object.entries(byKind).sort((x,y)=>y[1].length-x[1].length).map(([k,v])=>`
       <div class="sec-t">${ic(KIND_ICON[k]||'box','ic ic-sm')}${esc(k)}（${v.length}）</div>
       <div class="tw"><table class="tb"><tbody>
-        ${v.map(x=>`<tr><td style="width:44%"><code class="mono" style="font-size:12px">${esc(x.value)}</code></td>
-          <td class="dim">${esc(x.meta||'')}</td><td class="dim text-r" style="width:96px">${fmtTime(x.created_at)}</td></tr>`).join('')}
+        ${v.map(x=>`<tr><td style="width:44%"><code class="mono" style="font-size:12px">${esc(x.value)}</code>${x.kind==='screenshot'?` <button class="btn btn-ghost" style="padding:2px 8px;font-size:12px" onclick="openScreenshot('${esc(x.value)}', '${esc(shotPageURL(x.meta))}')">${ic('eye','ic ic-sm')}${t('查看截图')}</button>`:''}</td>
+          <td class="dim">${x.kind==='screenshot'?esc(shotPageURL(x.meta)||x.meta||''):esc(x.meta||'')}</td><td class="dim text-r" style="width:96px">${fmtTime(x.created_at)}</td></tr>`).join('')}
       </tbody></table></div>`).join('')}
   </div>`;
+}
+/* shotPageURL: screenshot 资产 meta 里的页面 URL(溯源)。解析失败返回 ''。 */
+function shotPageURL(meta){
+  try{ const m=JSON.parse(meta||'{}'); return typeof m.url==='string'?m.url:''; }catch(e){ return ''; }
+}
+/* openScreenshot: 取证据图(JWT fetch → blob → modal)。裸 <img src> 会 401 裂图,
+   必须带 Authorization 头取 blob。失败诚实 toast, 不开破图 modal。 */
+async function openScreenshot(aid, pageURL){
+  try{
+    const r = await fetch(`/api/tasks/${CUR.taskId}/artifacts/${encodeURIComponent(aid)}`, {headers:{'Authorization':'Bearer '+TOKEN}});
+    if(!r.ok) throw new Error(`HTTP ${r.status}`);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    openModal({title:t('页面截图'), icon:'eye', wide:true, body:`
+      ${pageURL?`<p class="dim mb-3" style="font-size:12px">${t('来源页面')}：<code class="mono">${esc(pageURL)}</code></p>`:''}
+      <img src="${url}" alt="${t('页面截图')}" style="max-width:100%;border-radius:8px;border:1px solid var(--bd-1)">
+      <p class="dim mt-3" style="font-size:12px">${t('截图由沙箱 headless 浏览器渲染并经 egress 代理留痕，已持久化为证据。')}</p>`});
+  }catch(e){ toast(t('截图加载失败：{msg}',{msg:e.message}),'err'); }
 }
 function paneTraffic(){
   const tr=CUR.cache.tt||[];
@@ -2767,6 +2889,58 @@ function paneQuestions(){
     ${pend?`<div class="alert al-warn">${ic('chat')}<div><b>${t('{n} 个问题等待回答',{n:pend})}</b> —— ${t('worker 已挂起。30 分钟无人回答将超时，该测试面标注为未覆盖（不伪造答案）。')}</div></div>`:''}
     ${qs.map(q=>questionCard(q)).join('')}
   </div>`;
+}
+/* ============================================================
+   Chat steering(操作员引导): 随时给任务下达自然语言方向建议。
+   信任边界与后端一致 —— 引导是建议不是授权: 不扩 scope、不绕审批。
+   consumed_round>0 = 已被 planner 在某轮消费(留痕可审)。
+   ============================================================ */
+const HINT_DRAFTS={};
+function hintCard(h){
+  const consumed=h.consumed_round>0;
+  return `<div class="card" style="margin-bottom:var(--sp-2)"><div class="card-b">
+    <div class="row wrap sb" style="gap:var(--sp-2)">
+      <span class="bdg ${consumed?'b-ok':'b-warn'}">${consumed?'': '<span class="dot"></span>'}${consumed?esc(t('已采纳 · 第 {n} 轮',{n:h.consumed_round})):esc(t('待采纳'))}</span>
+      <span class="dim" style="font-size:11.5px">${esc(h.created_by||'—')} · ${fmtTime(h.created_at)}</span>
+    </div>
+    <p style="margin:var(--sp-2) 0 0;white-space:pre-wrap;word-break:break-word">${esc(h.text)}</p>
+  </div></div>`;
+}
+function paneChat(){
+  const hs=CUR.cache.thints||[];
+  const pend=hs.filter(x=>!x.consumed_round).length;
+  const tid=CUR.taskId;
+  return `<div class="card-b">
+    <div class="guide-card" style="margin-bottom:var(--sp-3)">
+      <div class="row" style="gap:var(--sp-2);align-items:flex-start">
+        ${ic('zap')}
+        <div>
+          <p class="strong" style="margin:0 0 4px">${t('像聊天一样引导测试方向')}</p>
+          <p class="dim" style="margin:0;font-size:12.5px">${t('例如「优先测支付回调的验签」「试试礼品卡叠加场景」。引导会在下一轮规划时被采纳并同步给执行 worker；它是建议不是授权 —— 不会扩大测试范围，也不会绕过审批。')}</p>
+        </div>
+      </div>
+    </div>
+    <div class="row" style="gap:var(--sp-2);align-items:flex-end;margin-bottom:var(--sp-3)">
+      <textarea class="ta" id="hint-input" style="min-height:56px;flex:1" oninput="HINT_DRAFTS['${tid}']=this.value"
+        placeholder="${esc(t('输入引导，例如：重点看优惠券能否重复核销…'))}">${esc(HINT_DRAFTS[tid]||'')}</textarea>
+      <button class="btn btn-primary" onclick="sendHint()">${ic('zap','ic ic-sm')}${t('发送引导')}</button>
+    </div>
+    ${pend?`<div class="alert al-info" style="margin-bottom:var(--sp-3)">${ic('clock')}<div>${t('{n} 条引导待采纳，将在下一轮规划时生效',{n:pend})}</div></div>`:''}
+    ${hs.length?hs.map(h=>hintCard(h)).join(''):emptyState('chat', t('还没有引导记录'),
+      t('任务运行中随时可以补充方向建议；已采纳的引导会标注消费轮次，全程可审。'))}
+  </div>`;
+}
+async function sendHint(){
+  const tid=CUR.taskId;
+  const el=$('#hint-input');
+  const text=((el&&el.value)||HINT_DRAFTS[tid]||'').trim();
+  if(!text){ toast(t('请先输入引导内容'),'info'); return; }
+  try{
+    await api(`/api/tasks/${tid}/hints`,{method:'POST',body:JSON.stringify({text})});
+    HINT_DRAFTS[tid]='';
+    toast(t('引导已下达，下一轮规划时采纳'),'ok');
+    await loadTaskCounts(tid);
+  }catch(e){ toast(t('引导发送失败：{msg}',{msg:e.message}),'err'); }
 }
 /* ============================================================
    事实与声明(ADR: facts / surface_dispositions 可审面)
@@ -2888,6 +3062,83 @@ async function submitTraceSearch(){
   if(kEl) TRACE_FILTER.kind=String(kEl.value||'');
   delete CUR.cache.ttraces;
   await loadTaskTraces();
+}
+/* ============================================================
+   LLM 记录(#193, 借鉴 ARTEX Recording): 全对话留痕可审。
+   ★ 后端已脱敏(provider key/凭据打码)+截断标注, 前端只做展示层 esc;
+   ★ messages 列是 JSON 数组文本, 解析失败时如实展示原文, 不静默吞;
+   ★ cached_tokens 单列 —— 缓存命中计费约常规输入 1/10, 成本归因不失真;
+   ★ 展示窗口最近 200 条, 与流量/检索同一条诚实原则。
+   ============================================================ */
+function llmRoleBadge(role){
+  const cls={planner:'b-pur',modeler:'b-info',worker:'b-acc'}[role]||'b-plain';
+  return `<span class="bdg ${cls}">${esc(role||'unknown')}</span>`;
+}
+function llmMessagesPreview(raw){
+  let arr=null;
+  try{ const p=JSON.parse(raw||'[]'); if(Array.isArray(p)) arr=p; }catch(e){}
+  if(!arr) return `<pre class="mono" style="font-size:11.5px;white-space:pre-wrap;word-break:break-word;margin:0;max-height:200px;overflow-y:auto">${esc(raw||'')}</pre>`;
+  return arr.map(m=>`<div style="margin-bottom:6px">
+      <span class="bdg b-plain" style="font-size:10.5px">${esc(m.role||'?')}</span>
+      <pre class="mono" style="font-size:11.5px;white-space:pre-wrap;word-break:break-word;margin:4px 0 0;max-height:200px;overflow-y:auto">${esc(typeof m.content==='string'?m.content:JSON.stringify(m.content))}</pre>
+    </div>`).join('');
+}
+function llmRecordCard(x){
+  const pt=Number(x.prompt_tokens)||0, ct=Number(x.completion_tokens)||0, cached=Number(x.cached_tokens)||0;
+  return `<div class="card" style="margin-bottom:var(--sp-2)"><div class="card-b">
+    <div class="row wrap" style="gap:var(--sp-2);align-items:center">
+      ${llmRoleBadge(x.role)}
+      <span class="mono dim" style="font-size:11.5px">${esc(x.model||'—')}</span>
+      <span class="dim" style="font-size:var(--fs-xs)">${t('输入')} ${fmtTokens(pt)} · ${t('输出')} ${fmtTokens(ct)}${cached>0?` · ${t('缓存命中')} ${fmtTokens(cached)}`:''}</span>
+      <span class="dim" style="font-size:var(--fs-xs);margin-left:auto">${fmtTime(x.created_at)}</span>
+    </div>
+    <details style="margin-top:var(--sp-2)">
+      <summary class="dim" style="cursor:pointer;font-size:var(--fs-xs)">${t('展开对话留痕（系统提示 / 消息 / 模型回复，已脱敏）')}</summary>
+      <div class="col" style="gap:var(--sp-2);margin-top:var(--sp-2)">
+        ${x.system_prompt?`<div><div class="sec-t" style="font-size:11px">${t('系统提示')}</div>
+          <pre class="mono" style="font-size:11.5px;white-space:pre-wrap;word-break:break-word;margin:0;max-height:200px;overflow-y:auto">${esc(x.system_prompt)}</pre></div>`:''}
+        <div><div class="sec-t" style="font-size:11px">${t('消息')}</div>${llmMessagesPreview(x.messages)}</div>
+        <div><div class="sec-t" style="font-size:11px">${t('模型回复')}</div>
+          <pre class="mono" style="font-size:11.5px;white-space:pre-wrap;word-break:break-word;margin:0;max-height:260px;overflow-y:auto">${esc(x.response||'')}</pre></div>
+      </div>
+    </details>
+  </div></div>`;
+}
+function paneLLM(){
+  const head=`<div class="guide-card" style="margin-bottom:var(--sp-3)">
+      <div class="row" style="gap:var(--sp-2);align-items:flex-start">
+        ${ic('cpu')}
+        <div>
+          <p class="strong" style="margin:0 0 4px">${t('每一次 LLM 决策都可回看')}</p>
+          <p class="dim" style="margin:0;font-size:12.5px">${t('规划器 / 建模器 / 执行 worker 的每次模型调用都完整留痕：系统提示、消息与回复入库前已脱敏（密钥与凭据打码），超长内容显式标注截断。缓存命中 tokens 单独计量 —— 该部分计费约为常规输入的 1/10。')}</p>
+        </div>
+      </div>
+    </div>
+    <div class="row" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
+      <button class="btn btn-ghost" onclick="reloadLLMMessages()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>
+    </div>`;
+  const r=CUR.cache.tllm;
+  if(!r) return `<div class="card-b">${head}<p class="dim">${t('加载中…')}</p></div>`;
+  const items=listItems(r);
+  if(!items.length) return `<div class="card-b">${head}${emptyState('cpu', t('暂无 LLM 对话记录'),
+    t('任务启动后，规划与执行的每次模型调用都会在此留痕；尚未产生调用时显示为空。'))}</div>`;
+  const tot=items.reduce((a,x)=>{a.p+=Number(x.prompt_tokens)||0;a.c+=Number(x.completion_tokens)||0;a.k+=Number(x.cached_tokens)||0;return a;},{p:0,c:0,k:0});
+  return `<div class="card-b">${head}
+    <div class="sec-t">${t('最近 {n} 条调用 · 输入 {a} · 输出 {b} · 缓存命中 {k}',{n:num(items.length),a:fmtTokens(tot.p),b:fmtTokens(tot.c),k:fmtTokens(tot.k)})}</div>
+    ${items.map(x=>llmRecordCard(x)).join('')}
+  </div>`;
+}
+async function loadTaskLLMMessages(){
+  const tid=CUR.taskId; if(!tid) return;
+  try{
+    const r=await api(`/api/tasks/${tid}/llm-messages`);
+    CUR.cache.tllm=r||{items:[]};
+    if(CUR.taskTab==='llm') renderTaskPane();
+  }catch(e){ toast(t('LLM 记录加载失败：{msg}',{msg:e.message}),'err'); }
+}
+async function reloadLLMMessages(){
+  delete CUR.cache.tllm;
+  await loadTaskLLMMessages();
 }
 function paneIntents(){
   const its=CUR.cache.intents||[];
@@ -3624,6 +3875,98 @@ async function toggleRule(id){
 }
 
 /* ============================================================
+   技能库(#195, 借鉴 ARTEX Skills): SKILL.md 可复用方法论。
+   ★ 技能是「方法论建议」不是「授权」—— 页面明示不扩 scope/不绕审批;
+   ★ builtin 不可删可停用(平台底线方法论); 用户技能可增删;
+   ★ 触发词按任务 goal 匹配注入 planner, 匹配逻辑在服务端(此处只展示)。
+   ============================================================ */
+function skillCard(sk){
+  const trigs=(sk.triggers||[]).map(x=>`<span class="bdg b-plain" style="font-size:10.5px">${esc(x)}</span>`).join(' ');
+  const phases=(sk.phases||[]).map(x=>`<span class="bdg b-info" style="font-size:10.5px">${esc(x)}</span>`).join(' ');
+  return `<div class="card" style="margin-bottom:var(--sp-2)"><div class="card-b">
+    <div class="row wrap sb" style="gap:var(--sp-2);align-items:center">
+      <div class="row" style="gap:var(--sp-2);align-items:center">
+        <span class="strong">${esc(sk.name)}</span>
+        ${sk.builtin?`<span class="bdg b-pur" title="${esc(t('平台内置方法论：不可删除，可停用'))}">${ic('lock','ic ic-sm')}${t('内置')}</span>`:''}
+        <span class="bdg ${sk.enabled?'b-ok':'b-plain'}">${sk.enabled?t('启用中'):t('已停用')}</span>
+      </div>
+      <div class="row" style="gap:var(--sp-2)">
+        <label class="sw" title="${esc(t('停用后不再参与任务匹配'))}"><input type="checkbox" ${sk.enabled?'checked':''} onchange="toggleSkillUI('${esc(sk.id)}')"><span class="track"></span></label>
+        ${sk.builtin?'':`<button class="btn btn-ghost btn-icon" title="${esc(t('删除技能'))}" onclick="deleteSkillUI('${esc(sk.id)}')">${ic('trash','ic ic-sm')}</button>`}
+      </div>
+    </div>
+    ${sk.description?`<p class="dim" style="margin:var(--sp-2) 0 0;font-size:12.5px">${esc(sk.description)}</p>`:''}
+    <div class="row wrap" style="gap:4px;margin-top:var(--sp-2)">${trigs}</div>
+    ${phases?`<div class="row wrap" style="gap:4px;margin-top:4px">${phases}</div>`:''}
+    ${sk.boundaries?`<div class="dim" style="font-size:11.5px;margin-top:var(--sp-2)">${ic('shield','ic ic-sm')} ${esc(sk.boundaries)}</div>`:''}
+    <details style="margin-top:var(--sp-2)">
+      <summary class="dim" style="cursor:pointer;font-size:var(--fs-xs)">${t('查看方法论正文')}</summary>
+      <pre class="mono" style="font-size:11.5px;white-space:pre-wrap;word-break:break-word;margin:var(--sp-2) 0 0;max-height:260px;overflow-y:auto">${esc(sk.body||'')}</pre>
+    </details>
+  </div></div>`;
+}
+async function viewSkills(){
+  setTitle(t('技能库'));
+  setActions(`<button class="btn" onclick="viewSkills()">${ic('refresh','ic ic-sm')}${t('刷新')}</button>
+    <button class="btn btn-primary" onclick="openSkillModal()">${ic('plus','ic ic-sm')}${t('新建技能')}</button>`);
+  let items=[];
+  try{ const r=await api('/api/skills'); items=listItems(r); }
+  catch(e){ $('#content').innerHTML=`<div class="alert al-err">${ic('alert')}<div>${t('技能库加载失败：{msg}',{msg:esc(e.message)})}</div></div>`; hydrateIcons(); return; }
+  $('#content').innerHTML=`
+    <div class="guide-card" style="margin-bottom:var(--sp-3)">
+      <div class="row" style="gap:var(--sp-2);align-items:flex-start">
+        ${ic('doc')}
+        <div>
+          <p class="strong" style="margin:0 0 4px">${t('把测试方法论沉淀成可复用技能')}</p>
+          <p class="dim" style="margin:0;font-size:12.5px">${t('技能是 SKILL.md 格式的方法论：触发词命中任务目标时自动注入规划器。它是建议不是授权 —— 不会扩大测试范围，也不会绕过审批与拦截规则。内置技能不可删除，可停用。')}</p>
+        </div>
+      </div>
+    </div>
+    ${items.length?items.map(sk=>skillCard(sk)).join(''):emptyState('doc', t('暂无技能'),
+      t('点「新建技能」粘贴 SKILL.md（front matter 声明 name/triggers/phases，正文写方法论步骤）。'))}`;
+  hydrateIcons($('#content'));
+}
+function openSkillModal(){
+  openModal({
+    title:t('新建技能（SKILL.md）'), icon:'doc', wide:true,
+    body:`<div class="fld-help" style="margin-bottom:var(--sp-2)">${t('格式：--- 包裹的 front matter（name 必填；triggers/phases 逗号分隔；boundaries 边界声明）+ Markdown 方法论正文。触发词命中任务目标时注入规划器。')}</div>
+      <textarea class="ta mono" id="skill-md" style="min-height:280px;font-size:12px" placeholder="---
+name: my-methodology
+description: 一句话说明
+triggers: 关键词1, keyword2
+phases: attack, verify
+boundaries: 不扩大 scope, 不绕过审批
+---
+# 方法论步骤
+1. …"></textarea>`,
+    footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
+      <button class="btn btn-primary" id="skill-submit" onclick="submitSkill()">${ic('plus','ic ic-sm')}${t('创建技能')}</button>`,
+    onOpen(){ hydrateIcons(); const el=$('#skill-md'); if(el) el.focus(); }
+  });
+}
+async function submitSkill(){
+  const el=$('#skill-md');
+  const md=((el&&el.value)||'').trim();
+  if(!md){ toast(t('请先粘贴 SKILL.md 内容'),'info'); return; }
+  const btn=$('#skill-submit'); if(btn) btn.disabled=true;
+  try{
+    await api('/api/skills',{method:'POST',body:JSON.stringify({markdown:md})});
+    closeModal(); toast(t('技能已创建'),'ok'); viewSkills();
+  }catch(e){
+    toast(t('技能创建失败：{msg}',{msg:e.message}),'err');
+    if(btn) btn.disabled=false;
+  }
+}
+async function toggleSkillUI(id){
+  try{ await api(`/api/skills/${id}/toggle`,{method:'POST'}); toast(t('技能状态已更新'),'ok'); viewSkills(); }
+  catch(e){ toast(t('操作失败：{msg}',{msg:e.message}),'err'); viewSkills(); }
+}
+async function deleteSkillUI(id){
+  try{ await api(`/api/skills/${id}`,{method:'DELETE'}); toast(t('技能已删除'),'ok'); viewSkills(); }
+  catch(e){ toast(t('删除失败：{msg}',{msg:e.message}),'err'); viewSkills(); }
+}
+
+/* ============================================================
    设置
    ============================================================ */
 /* ============================================================
@@ -3703,6 +4046,13 @@ function openProfileModal(id){
         <option value="max" ${p.reasoning_effort==='max'?'selected':''}>max — ${t('最深思考')}</option>
       </select>
       <div class="fld-help">${t('长思考模型（如 deepseek-v4 系列）默认档的思考会占用输出额度，可能把回答挤空；工具调用密集场景建议 low。不支持该参数的端点会忽略此项。')}</div></div>
+    <div class="field"><label class="lbl">${t('协议格式')}</label>
+      <select class="sel" id="pf-format">
+        <option value="" ${(p.format||'')===''?'selected':''}>OpenAI ${t('兼容（默认）')}</option>
+        <option value="openai" ${p.format==='openai'?'selected':''}>OpenAI ${t('兼容')}</option>
+        <option value="anthropic" ${p.format==='anthropic'?'selected':''}>Anthropic ${t('原生 Messages')}</option>
+      </select>
+      <div class="fld-help">${t('Anthropic 原生协议走 /v1/messages（system 顶层参数、x-api-key 鉴权、缓存命中单列计量）；经 OpenAI 兼容网关转发会丢失原生缓存字段。混链故障切换时各条目按自己的协议生效。')}</div></div>
     <div class="fld-help">${t('数字小者先试。主模型稳定可用时不会被分流到备份。')}</div>`,
     footer:`<button class="btn" onclick="closeModal()">${t('取消')}</button>
             <button class="btn btn-primary" onclick="saveProfile('${id||''}')">${t('保存')}</button>`});
@@ -3714,6 +4064,7 @@ async function saveProfile(id){
     priority:parseInt((($('#pf-prio')||{}).value)||'100',10)||100,
     enabled:((($('#pf-enabled')||{}).value)||'1')==='1',
     reasoning_effort:($('#pf-effort')||{}).value||'',
+    format:($('#pf-format')||{}).value||'',
   };
   try{
     if(id) await api(`/api/llm/profiles/${id}`,{method:'PATCH',body:JSON.stringify(body)});
@@ -3955,6 +4306,15 @@ async function viewSettings(){
               </select>
               <div class="fld-help">${t('仅作用于上方单模型配置；已添加模型池条目时，按各条目自己的档位生效。')}</div>
             </div>
+            <div class="field">
+              <label class="lbl" for="s-format">${t('协议格式')}</label>
+              <select class="sel" id="s-format" style="max-width:380px">
+                <option value="" ${(llm.format||'')===''?'selected':''}>OpenAI ${t('兼容（默认）')}</option>
+                <option value="openai" ${llm.format==='openai'?'selected':''}>OpenAI ${t('兼容')}</option>
+                <option value="anthropic" ${llm.format==='anthropic'?'selected':''}>Anthropic ${t('原生 Messages')}</option>
+              </select>
+              <div class="fld-help">${t('仅作用于上方单模型配置；已添加模型池条目时，按各条目自己的协议生效。')}</div>
+            </div>
             <div class="row"><button class="btn btn-primary" onclick="saveLLM()">${ic('save','ic ic-sm')}${t('保存配置')}</button></div>
           </div>
         </div>
@@ -4003,6 +4363,29 @@ async function viewSettings(){
               <div class="fld-help">${t('作用于清空/truncate/drop/恢复出厂等批量不可逆接口。设为 approve 后规则可停用，但每次调用仍需人工批准；单对象删除接口始终逐条审批，不受此项影响。')}</div>
             </div>
             <button class="btn btn-primary" onclick="saveSettings()">${ic('save','ic ic-sm')}${t('保存策略')}</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h3>${ic('braces','ic ic-sm')}${t('MCP 工具服务')}</h3></div>
+          <div class="card-b">
+            <div class="alert al-info">${ic('info')}<div>
+              ${t('连接外部 MCP（Model Context Protocol）工具服务，发现并调用其工具。')}
+              <b>${t('工具调用仍过 guard 裁决：deny 规则直接拦截，approve 规则走人工审批——MCP 不是绕过审批的后门。')}</b></div></div>
+            <div class="field">
+              <label class="lbl" for="s-mcp-url">MCP Endpoint</label>
+              <input class="inp mono" id="s-mcp-url" value="${esc(settings['mcp.endpoint']||'')}" placeholder="https://mcp.example.com/mcp">
+              <div class="fld-help">${t('streamable HTTP 端点（POST JSON-RPC）。留空 = 不启用。')}</div>
+            </div>
+            <div class="field">
+              <label class="lbl" for="s-mcp-token">${t('鉴权 Token（可选）')}</label>
+              <input class="inp mono" id="s-mcp-token" type="password" autocomplete="off" placeholder="${settings['mcp.token']?'••••••••':'Bearer …'}">
+              <div class="fld-help">${t('已保存则留空不修改；以 Bearer 头发送。')}</div>
+            </div>
+            <div class="row" style="gap:var(--sp-3)">
+              <button class="btn btn-primary" onclick="saveMCP()">${ic('save','ic ic-sm')}${t('保存配置')}</button>
+              <button class="btn" onclick="discoverMCPTools(this)">${ic('search','ic ic-sm')}${t('发现工具')}</button>
+            </div>
+            <div id="mcp-tools" class="mt-3"></div>
           </div>
         </div>
       </div>
@@ -4077,8 +4460,8 @@ async function saveLLM(){
   if(!body.base_url||!body.model){ toast(t('Base URL 与模型不能为空'),'warn'); return; }
   try{
     await api('/api/llm',{method:'PUT',body:JSON.stringify(body)});
-    // 档位走 settings 白名单通道(与审批策略同一入口), 空串=显式清除。
-    await api('/api/settings',{method:'PUT',body:JSON.stringify({'llm.reasoning_effort':($('#s-effort')||{}).value||''})});
+    // 档位/协议走 settings 白名单通道(与审批策略同一入口), 空串=显式清除。
+    await api('/api/settings',{method:'PUT',body:JSON.stringify({'llm.reasoning_effort':($('#s-effort')||{}).value||'','llm.format':($('#s-format')||{}).value||''})});
     toast(t('LLM 配置已保存'),'ok'); viewSettings();
   }
   catch(e){ toast(t('保存失败：{msg}',{msg:e.message}),'err'); }
@@ -4090,6 +4473,37 @@ async function saveSettings(){
       'guard.hard_destruction':$('#s-hard').value})});
     toast(t('审批策略已保存'),'ok');
   }catch(e){ toast(t('保存失败：{msg}',{msg:e.message}),'err'); }
+}
+/* saveMCP: endpoint 必填校验在前端先拦(空=显式清除配置);
+   token 留空=不修改(与 LLM 密钥同范式)。 */
+async function saveMCP(){
+  const ep=($('#s-mcp-url')||{}).value||'';
+  const body={'mcp.endpoint':ep.trim()};
+  const tk=((($('#s-mcp-token')||{}).value)||'').trim();
+  if(tk) body['mcp.token']=tk;
+  try{
+    await api('/api/settings',{method:'PUT',body:JSON.stringify(body)});
+    toast(t('MCP 配置已保存'),'ok'); viewSettings();
+  }catch(e){ toast(t('保存失败：{msg}',{msg:e.message}),'err'); }
+}
+/* discoverMCPTools: 只读发现。未配置/失败诚实提示, 不伪造工具清单。 */
+async function discoverMCPTools(btn){
+  const box=$('#mcp-tools'); if(!box) return;
+  if(btn) btn.disabled=true;
+  box.innerHTML=`<div class="dim">${t('正在发现工具…')}</div>`;
+  try{
+    const r=await api('/api/mcp/tools');
+    const tools=(r&&r.tools)||[];
+    if(!tools.length){ box.innerHTML=`<div class="dim">${t('该服务未声明任何工具。')}</div>`; return; }
+    box.innerHTML=`<div class="sec-t">${t('已发现 {n} 个工具',{n:tools.length})}</div>
+      <div class="tw"><table class="tb"><tbody>
+      ${tools.map(x=>`<tr><td style="width:30%"><code class="mono">${esc(x.name||'')}</code></td>
+        <td class="dim">${esc(x.description||'')}</td></tr>`).join('')}
+      </tbody></table></div>
+      <p class="dim mt-3" style="font-size:12px">${t('调用经 POST /api/mcp/call，仍受 guard 规则与人工审批约束。')}</p>`;
+  }catch(e){
+    box.innerHTML=`<div class="alert al-err">${ic('alert')}<div>${t('工具发现失败：{msg}',{msg:e.message})}</div></div>`;
+  }finally{ if(btn) btn.disabled=false; }
 }
 
 /* ============================================================

@@ -173,7 +173,9 @@ func assertP0ObservationAssignments(t *testing.T) {
 		}
 		assignments[strings.TrimSpace(pair[0])] = strings.TrimSpace(pair[1])
 	}
-	for _, field := range []string{"title", "severity", "detail", "evidence", "intent_id", "verified"} {
+	// cwe/cvss/remediation(2026-12-25 专业化报告)同属 observation 元组:
+	// 新证据整套替换, 不得混搭旧分类/旧修复建议。
+	for _, field := range []string{"title", "severity", "detail", "evidence", "intent_id", "verified", "cwe", "cvss", "remediation"} {
 		if got := assignments[field]; got != "EXCLUDED."+field {
 			t.Errorf("%s must come from the same incoming observation, got %q", field, got)
 		}
@@ -183,7 +185,7 @@ func assertP0ObservationAssignments(t *testing.T) {
 			t.Errorf("new evidence must reset %s to %s, got %q", field, want, got)
 		}
 	}
-	if len(assignments) != 9 {
+	if len(assignments) != 12 {
 		t.Fatalf("unexpected observation assignment count: %v", assignments)
 	}
 }
@@ -200,10 +202,13 @@ func TestFindingWritebackSQL_P0SchemaAndHandlerContract(t *testing.T) {
 		!strings.Contains(findingWritebackSQL, "ON CONFLICT(task_id, dedup_key) WHERE dedup_key <> ''") {
 		t.Fatal("upsert must target the schema's existing partial unique index")
 	}
-	for _, field := range []string{"intent_id", "title", "severity", "detail", "evidence", "verified", "corroborated", "contradicted", "contradiction_note", "dedup_key"} {
+	for _, field := range []string{"intent_id", "title", "severity", "detail", "evidence", "verified", "corroborated", "contradicted", "contradiction_note", "dedup_key", "cwe", "remediation"} {
 		if !regexp.MustCompile(`\b` + field + `\s+(?:text|boolean)\b`).Match(schema) {
 			t.Errorf("upsert references missing schema field %q", field)
 		}
+	}
+	if !regexp.MustCompile(`\bcvss\s+double precision\b`).Match(schema) {
+		t.Error("upsert references missing schema field \"cvss\"")
 	}
 	file, err := parser.ParseFile(token.NewFileSet(), "internal.go", nil, 0)
 	if err != nil {

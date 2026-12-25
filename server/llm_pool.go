@@ -33,7 +33,7 @@ var llmPoolCache poolCache
 // loadLLMProfiles 读取启用中的 profile(链序)。
 func (s *Server) loadLLMProfiles(ctx context.Context) []llm.Profile {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, base_url, api_key, model, priority, enabled, reasoning_effort
+		SELECT id, name, base_url, api_key, model, priority, enabled, reasoning_effort, format
 		FROM llm_profiles WHERE enabled ORDER BY priority, created_at`)
 	if err != nil {
 		return nil
@@ -43,7 +43,7 @@ func (s *Server) loadLLMProfiles(ctx context.Context) []llm.Profile {
 	for rows.Next() {
 		var p llm.Profile
 		var priority int
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &priority, &p.Enabled, &p.ReasoningEffort); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &priority, &p.Enabled, &p.ReasoningEffort, &p.Format); err != nil {
 			continue
 		}
 		out = append(out, p)
@@ -56,7 +56,7 @@ func (s *Server) loadLLMProfiles(ctx context.Context) []llm.Profile {
 func profilesFingerprint(ps []llm.Profile) string {
 	h := sha256.New()
 	for _, p := range ps {
-		h.Write([]byte(p.ID + "\x00" + p.BaseURL + "\x00" + p.APIKey + "\x00" + p.Model + "\x00" + p.ReasoningEffort + "\x01"))
+		h.Write([]byte(p.ID + "\x00" + p.BaseURL + "\x00" + p.APIKey + "\x00" + p.Model + "\x00" + p.ReasoningEffort + "\x00" + p.Format + "\x01"))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -76,6 +76,7 @@ func (s *Server) llmPool(ctx context.Context) (*llm.Pool, error) {
 			Model:           s.setting(ctx, "llm.model", "deepseek-chat"),
 			Enabled:         true,
 			ReasoningEffort: s.setting(ctx, "llm.reasoning_effort", ""),
+			Format:          s.setting(ctx, "llm.format", ""),
 		}}
 	}
 	fp := profilesFingerprint(ps)
@@ -103,7 +104,7 @@ func invalidateLLMPool() {
 func (s *Server) listLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, base_url, api_key, model, priority, enabled, created_at, reasoning_effort
+		SELECT id, name, base_url, api_key, model, priority, enabled, created_at, reasoning_effort, format
 		FROM llm_profiles ORDER BY priority, created_at`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -120,13 +121,14 @@ func (s *Server) listLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		Enabled         bool   `json:"enabled"`
 		CreatedAt       string `json:"created_at"`
 		ReasoningEffort string `json:"reasoning_effort"`
+		Format          string `json:"format"`
 	}
 	out := []item{}
 	for rows.Next() {
 		var it item
 		var key string
 		var ts time.Time
-		if err := rows.Scan(&it.ID, &it.Name, &it.BaseURL, &key, &it.Model, &it.Priority, &it.Enabled, &ts, &it.ReasoningEffort); err != nil {
+		if err := rows.Scan(&it.ID, &it.Name, &it.BaseURL, &key, &it.Model, &it.Priority, &it.Enabled, &ts, &it.ReasoningEffort, &it.Format); err != nil {
 			continue
 		}
 		it.APIKey = mask(key)
@@ -154,6 +156,7 @@ type llmProfileReq struct {
 	Priority        *int    `json:"priority"`
 	Enabled         *bool   `json:"enabled"`
 	ReasoningEffort *string `json:"reasoning_effort"` // nil=不修改; ""=显式清除(用 provider 默认)
+	Format          *string `json:"format"`           // nil=不修改; ""=显式清除(回到 openai 缺省)
 }
 
 // validReasoningEffort: 档位白名单。空串合法(=不发送字段, provider 默认)。
@@ -161,6 +164,16 @@ type llmProfileReq struct {
 func validReasoningEffort(v string) bool {
 	switch v {
 	case "", "low", "high", "max":
+		return true
+	}
+	return false
+}
+
+// validLLMFormat: 协议白名单。空串合法(=openai 缺省, 零回归)。
+// 不认识的值必须拒绝 —— 静默透传会让请求打到错误端点且用户无从知道。
+func validLLMFormat(v string) bool {
+	switch v {
+	case "", "openai", "anthropic":
 		return true
 	}
 	return false
@@ -194,6 +207,14 @@ func (s *Server) createLLMProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		effort = *req.ReasoningEffort
 	}
+	format := ""
+	if req.Format != nil {
+		if !validLLMFormat(*req.Format) {
+			writeErr(w, 400, "format must be '', 'openai' or 'anthropic'")
+			return
+		}
+		format = *req.Format
+	}
 	prio, enabled := 100, true
 	if req.Priority != nil {
 		prio = *req.Priority
@@ -207,9 +228,9 @@ func (s *Server) createLLMProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	var id string
 	if err := s.pool.QueryRow(r.Context(), `
-		INSERT INTO llm_profiles(name, base_url, api_key, model, priority, enabled, reasoning_effort)
-		VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-		name, strings.TrimSpace(req.BaseURL), req.APIKey, strings.TrimSpace(req.Model), prio, enabled, effort).Scan(&id); err != nil {
+		INSERT INTO llm_profiles(name, base_url, api_key, model, priority, enabled, reasoning_effort, format)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+		name, strings.TrimSpace(req.BaseURL), req.APIKey, strings.TrimSpace(req.Model), prio, enabled, effort, format).Scan(&id); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -226,12 +247,12 @@ func (s *Server) updateLLMProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var name, baseURL, key, model, effort string
+	var name, baseURL, key, model, effort, format string
 	var prio int
 	var enabled bool
 	if err := s.pool.QueryRow(ctx, `
-		SELECT name, base_url, api_key, model, priority, enabled, reasoning_effort FROM llm_profiles WHERE id=$1`, id).
-		Scan(&name, &baseURL, &key, &model, &prio, &enabled, &effort); err != nil {
+		SELECT name, base_url, api_key, model, priority, enabled, reasoning_effort, format FROM llm_profiles WHERE id=$1`, id).
+		Scan(&name, &baseURL, &key, &model, &prio, &enabled, &effort, &format); err != nil {
 		writeErr(w, 404, "profile not found")
 		return
 	}
@@ -261,13 +282,20 @@ func (s *Server) updateLLMProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		effort = *req.ReasoningEffort
 	}
+	if req.Format != nil {
+		if !validLLMFormat(*req.Format) {
+			writeErr(w, 400, "format must be '', 'openai' or 'anthropic'")
+			return
+		}
+		format = *req.Format
+	}
 	if baseURL == "" || model == "" {
 		writeErr(w, 400, "base_url and model must not be empty")
 		return
 	}
 	if _, err := s.pool.Exec(ctx, `
-		UPDATE llm_profiles SET name=$2, base_url=$3, api_key=$4, model=$5, priority=$6, enabled=$7, reasoning_effort=$8, updated_at=now()
-		WHERE id=$1`, id, name, baseURL, key, model, prio, enabled, effort); err != nil {
+		UPDATE llm_profiles SET name=$2, base_url=$3, api_key=$4, model=$5, priority=$6, enabled=$7, reasoning_effort=$8, format=$9, updated_at=now()
+		WHERE id=$1`, id, name, baseURL, key, model, prio, enabled, effort, format); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

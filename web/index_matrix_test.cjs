@@ -334,7 +334,7 @@ function overviewCtx(tk, lang) {
   }
   src.push(declaration('t'));
   for (const n of ['esc', 'truncate', 'num', 'fmtTime', 'fmtTokens', 'sevBadge',
-    'trustBadge', 'tokenKpi', 'tokenBreakdown', 'severityBars', 'noiseBadge', 'paneOverview']) {
+    'trustBadge', 'tokenKpi', 'tokenBreakdown', 'severityBars', 'noiseBadge', 'nextStepsGuide', 'paneOverview']) {
     src.push(declaration(n));
   }
   vm.runInContext(src.join('\n'), context);
@@ -1687,7 +1687,7 @@ test('MTX-23: trustBadge renders skeptic verdicts as distinct, explained badges'
 });
 
 test('MTX-23: finding drawer exposes skeptic action gated on bound evidence', () => {
-  const c = evCtx(['renderFindingDrawer', 'skepticNotice', 'trustBadge']);
+  const c = evCtx(['renderFindingDrawer', 'skepticNotice', 'trustBadge', 'cvssMeta', 'cvssBand']);
   c.fmtFull = () => '2026-01-01';
   c.CUR.view = 'task_detail';
   let html = '';
@@ -1734,7 +1734,7 @@ test('MTX-23: skepticNotice states the adjudication boundary (machine verdict, h
 // ============================================================
 
 test('MTX-24: skeptic entry opens a modal offering signal and time-based modes', () => {
-  const c = evCtx(['renderFindingDrawer', 'skepticNotice', 'trustBadge', 'openSkepticModal']);
+  const c = evCtx(['renderFindingDrawer', 'skepticNotice', 'trustBadge', 'openSkepticModal', 'cvssMeta', 'cvssBand']);
   c.fmtFull = () => '2026-01-01';
   c.CUR.view = 'task_detail';
   let html = '';

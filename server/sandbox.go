@@ -120,7 +120,12 @@ func (s *Server) runSandbox(ctx context.Context, taskID string, intentIDs []stri
 		runnerImage,
 	}
 
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	// ★ pause/drain: 沙箱执行与 planner 派单循环解耦 —— planner 被 pause
+	// cancel 后, 在飞容器仍跑完写回(drain); stop/delete 经 stopSandbox 硬杀。
+	// 入参 ctx 只用于启动前的日志/查询; 执行用独立超时 ctx。
+	runCtx, runCancel := sandboxCtx()
+	defer runCancel()
+	cmd := exec.CommandContext(runCtx, "docker", args...)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

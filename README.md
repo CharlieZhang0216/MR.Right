@@ -20,10 +20,11 @@ This is experimental software, not a production security assurance service. A fi
 
 | Area | Current capability |
 |---|---|
-| Planning | Application modeling and module-by-dimension test planning; fact-driven intent chains with evidence-backed applicability closures |
-| Execution | Containerized runners, task-scoped egress checks, command prechecks and approval records; operator handoff for credentials/MFA/scope questions; optional per-task noise profiles |
-| Evidence | Runner self-checks and separate egress-derived corroboration with intent-level traffic attribution, subject to visibility and attribution limits |
-| Review | Bilingual console (facts/dispositions audit and process-trace search included) and HTML, Markdown, and JSON reports |
+| Planning | Application modeling and module-by-dimension test planning; fact-driven intent chains with evidence-backed applicability closures; reusable SKILL.md methodology library; operator chat steering (suggestions, never scope expansion) |
+| Execution | Containerized runners, task-scoped egress checks, command prechecks and approval records; operator handoff for credentials/MFA/scope questions; optional per-task noise profiles; pause/drain/resume; per-task token budget hard caps; optional external MCP tools under the same guard and approval gate |
+| Evidence | Runner self-checks and separate egress-derived corroboration with intent-level traffic attribution, subject to visibility and attribution limits; headless-browser rendering of JavaScript surfaces with persisted screenshot artifacts through the same gates |
+| LLM integration | OpenAI-compatible and Anthropic native protocols per profile with mixed-chain failover; full conversation recording with secret redaction; separate cached-token metering for honest cost attribution |
+| Review | Bilingual console (facts/dispositions audit, process-trace search, LLM records, skills library included) and HTML, Markdown, and JSON reports with plain-language executive summaries, validated CWE/CVSS fields (platform scores labeled as estimates) and evidence appendices |
 
 Runners are untrusted. The server and its Docker socket are trusted, high-privilege components. Existing controls do not guarantee that every command obeys approval, every event is delivered, or a compromised runner cannot disclose task data. See the maintained [architecture and limitations](docs/ARCHITECTURE.md).
 

@@ -219,6 +219,7 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 		"api_key":          mask(s.setting(r.Context(), "llm.api_key", "")),
 		"enabled":          s.setting(r.Context(), "llm.api_key", "") != "",
 		"reasoning_effort": s.setting(r.Context(), "llm.reasoning_effort", ""),
+		"format":           s.setting(r.Context(), "llm.format", ""),
 	}
 	writeJSON(w, 200, masked)
 }

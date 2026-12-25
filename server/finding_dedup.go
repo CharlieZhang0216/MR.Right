@@ -140,8 +140,8 @@ func findingDedupKey(title, detail, evidence string) string {
 // stay intact, while independent audit flags must be recomputed for new evidence.
 // Uses only columns in the existing schema and its partial unique index.
 const findingWritebackSQL = `
-	INSERT INTO findings(task_id, intent_id, title, severity, detail, evidence, dedup_key, verified)
-	VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+	INSERT INTO findings(task_id, intent_id, title, severity, detail, evidence, dedup_key, verified, cwe, cvss, remediation)
+	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 	ON CONFLICT(task_id, dedup_key) WHERE dedup_key <> '' DO UPDATE SET
 		title = EXCLUDED.title,
 		severity = EXCLUDED.severity,
@@ -149,6 +149,9 @@ const findingWritebackSQL = `
 		evidence = EXCLUDED.evidence,
 		intent_id = EXCLUDED.intent_id,
 		verified = EXCLUDED.verified,
+		cwe = EXCLUDED.cwe,
+		cvss = EXCLUDED.cvss,
+		remediation = EXCLUDED.remediation,
 		corroborated = NULL,
 		contradicted = false,
 		contradiction_note = ''`

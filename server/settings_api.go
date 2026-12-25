@@ -22,6 +22,13 @@ var settingsWhitelist = map[string]string{
 	// 长思考模型默认档会把 worker 输出额度吃光(实测 content 为空), low 是
 	// 工具调用密集场景的推荐档。仅影响回落路径, 已配池时此值不参与。
 	"llm.reasoning_effort": "",
+	// llm.format: 单模型回落路径的协议格式(池路径按 profile 各自设置)。
+	//   ""/"openai"(默认) = /chat/completions; "anthropic" = 原生 /v1/messages。
+	"llm.format": "",
+	// mcp.endpoint / mcp.token: MCP streamable HTTP 服务端(#197)。
+	// 空 = 未配置(发现/调用诚实报错)。工具调用仍过 guard 裁决。
+	"mcp.endpoint": "",
+	"mcp.token":    "",
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
@@ -58,12 +65,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "llm.reasoning_effort must be '', 'low', 'high' or 'max'")
 			return
 		}
+		if k == "llm.format" && !validLLMFormat(v) {
+			writeErr(w, 400, "llm.format must be '', 'openai' or 'anthropic'")
+			return
+		}
 		if err := s.setSetting(ctx, k, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		if k == "llm.reasoning_effort" {
-			invalidateLLMPool() // 回落路径的档位变化必须重建池, 否则旧档继续生效
+		if k == "llm.reasoning_effort" || k == "llm.format" {
+			invalidateLLMPool() // 回落路径的档位/协议变化必须重建池, 否则旧配置继续生效
 		}
 		updated = append(updated, k)
 	}

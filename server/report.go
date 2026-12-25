@@ -38,6 +38,11 @@ type reportFinding struct {
 	ContradictionNote string    `json:"contradiction_note"`
 	CreatedAt         time.Time `json:"created_at"`
 	IntentID          string    `json:"intent_id"`
+	// ★ 专业化字段(2026-12-25): worker 可显式写回 CWE/CVSS/修复建议;
+	// 均为 LLM 输出, 消费侧校验后采信, 缺失时平台按类别推导(见 report_pro.go)。
+	CWE         string  `json:"cwe,omitempty"`
+	CVSS        float64 `json:"cvss,omitempty"`
+	Remediation string  `json:"remediation,omitempty"`
 	// ★ 佐证请求留痕(2026-11-20): 从 egress traffic 按证据声称的端点回查
 	// ≤5 条真实请求(method/path/status/时间), 让"已佐证"标签可落到具体留痕,
 	// 客户复测时直接拿到最小请求集。优先 intent_id 精确归属(新留痕),
@@ -76,10 +81,12 @@ type reportTrafficStat struct {
 }
 
 // reportUsage: LLM 成本归因(按角色), 数据源 llm_usage 留痕。
+// Cached: 缓存命中输入 token(计费约常规 1/10), 单列让成本归因不失真。
 type reportUsage struct {
 	Role       string `json:"role"`
 	Prompt     int64  `json:"prompt_tokens"`
 	Completion int64  `json:"completion_tokens"`
+	Cached     int64  `json:"cached_tokens"`
 	Calls      int64  `json:"calls"`
 }
 
@@ -176,8 +183,11 @@ type reportLabels struct {
 	TrustCorroboratedLong, TrustExecutorLong, TrustUnverifiedLong       string
 	TrustContradicted, TrustContradictedLong                            string
 	Description, Evidence, Remediation, DiscoveredAt                    string
+	// ★ 专业化报告(2026-12-25): CWE/CVSS 标注与执行摘要叙事标签
+	CweL, CvssL, CvssEstNote, CvssWorkerSrc, SummaryAction                string
 	KindHost, KindEndpoint, KindCredential, KindService, KindNote       string
 	KindGate, KindSurface, KindVariant, KindEntry, KindState            string
+	KindScreenshot                                                      string
 	// ★ 2026-11-20 新增章节/分区标签
 	SecAuthz, SecCoverage, SecCost                                       string
 	AuthzNoteL, AuthzAcked, AuthzMissing                                 string
@@ -188,7 +198,7 @@ type reportLabels struct {
 	CovNA, CovNANote                                                     string
 	CovNote                                                              string
 	CovModTouched, CovModUntouched, CovModGap, CovPlan, CovModNote       string
-	CostRole, CostPrompt, CostCompletion, CostCalls, CostTotal, CostNone string
+	CostRole, CostPrompt, CostCompletion, CostCached, CostCalls, CostTotal, CostNone, CostCachedNote string
 	ProvTitle, ProvNote                                                  string
 	RemNone, RemRetest                                                   string
 	GateResolved, GateBlocking                                           string
@@ -222,8 +232,13 @@ var labelsZH = reportLabels{
 	TrustUnverifiedLong: "未验证（建议人工复核）",
 	TrustContradicted:   "与流量矛盾", TrustContradictedLong: "证伪结论与流量留痕矛盾（建议重测）",
 	Description: "描述", Evidence: "可复现证据", Remediation: "修复建议", DiscoveredAt: "发现时间",
+	CweL: "缺陷分类", CvssL: "严重度评分",
+	CvssEstNote:   "平台按漏洞类别的保守估计，非目标环境实测，可按业务上下文重评",
+	CvssWorkerSrc: "执行面评估提供，建议按业务上下文复核",
+	SummaryAction: "处置指引",
 	KindHost: "主机", KindEndpoint: "端点", KindCredential: "凭据", KindService: "服务", KindNote: "备注",
 	KindGate: "前置门槛", KindSurface: "业务面", KindVariant: "参数变体", KindEntry: "隐藏入口", KindState: "业务状态",
+	KindScreenshot: "页面截图",
 	SecAuthz: "授权与范围", SecCoverage: "攻击面覆盖度", SecCost: "资源消耗",
 	AuthzNoteL: "授权依据 / 工单号", AuthzAcked: "授权确认时间",
 	AuthzMissing: "未登记授权依据 —— 对外交付前请补录授权说明/工单号（建任务时填写）。",
@@ -239,8 +254,9 @@ var labelsZH = reportLabels{
 	CovNote:       "覆盖判定与 planner 收敛判定同源：关键词命中且无阻塞门槛 = 已覆盖；被前置门槛挡住 ≠ 已验证安全；零流量业务面 = 前端引用但真实流量从未触达的硬缺口。",
 	CovModTouched: "已触达模块", CovModUntouched: "未触达模块", CovModGap: "不可测模块（缺凭据）",
 	CovPlan: "测试矩阵进度", CovModNote: "模块口径对应用模型计算（ADR-016）：真实流量/意图触达才算覆盖；缺凭据模块标缺口而非安全结论。",
-	CostRole: "角色", CostPrompt: "输入 tokens", CostCompletion: "输出 tokens", CostCalls: "调用次数", CostTotal: "合计",
+	CostRole: "角色", CostPrompt: "输入 tokens", CostCompletion: "输出 tokens", CostCached: "缓存命中 tokens", CostCalls: "调用次数", CostTotal: "合计",
 	CostNone:  "无 LLM 用量留痕。",
+	CostCachedNote: "缓存命中 tokens = 输入中命中 provider 缓存的部分（计费约为常规输入的 1/10），单列以免成本低估。",
 	ProvTitle: "佐证请求留痕（egress）", ProvNote: "以下请求摘自控制面 egress 留痕（执行面不可篡改），按证据声称的端点匹配，供复测参考。",
 	RemNone:      "阴性结论：本次测试未发现可利用漏洞，无需修复。建议保留该测试用例纳入回归，业务变更后复测。",
 	RemRetest:    "该结论与流量留痕矛盾或未经校验：请先人工复核/重测确认事实，再决定是否需要修复。",
@@ -282,6 +298,7 @@ var labelsZH = reportLabels{
 		"测试全程严格限定于授权范围，未对范围外系统发起任何请求。",
 		"标注「未验证」的发现存在不确定性，采信前请人工复核。",
 		"修复建议为通用最佳实践，实施时请结合具体业务上下文。",
+		"CVSS 基础分为按漏洞类别的保守估计（或执行面评估），非目标环境实测评分；对外交付前请按实际部署与业务影响重评。",
 		"本报告包含攻击细节与证据，请妥善保管，仅限授权人员查阅。",
 	},
 	StatusMap: map[string]string{
@@ -312,8 +329,13 @@ var labelsEN = reportLabels{
 	TrustUnverifiedLong: "Unverified (manual review recommended)",
 	TrustContradicted:   "Contradicted", TrustContradictedLong: "Negative claim contradicted by traffic log (re-test recommended)",
 	Description: "Description", Evidence: "Reproducible evidence", Remediation: "Remediation", DiscoveredAt: "Discovered",
+	CweL: "Weakness class", CvssL: "Severity score",
+	CvssEstNote:   "conservative platform estimate by vulnerability class, not measured on your environment; re-score for your business context",
+	CvssWorkerSrc: "assessed by the executor; review against your business context",
+	SummaryAction: "Recommended actions",
 	KindHost: "Hosts", KindEndpoint: "Endpoints", KindCredential: "Credentials", KindService: "Services", KindNote: "Notes",
 	KindGate: "Precondition gates", KindSurface: "Business surfaces", KindVariant: "Parameter variants", KindEntry: "Hidden entries", KindState: "Business states",
+	KindScreenshot: "Screenshots",
 	SecAuthz: "Authorization & scope", SecCoverage: "Attack-surface coverage", SecCost: "Resource consumption",
 	AuthzNoteL: "Authorization ref / ticket", AuthzAcked: "Authorization acknowledged",
 	AuthzMissing: "No authorization reference on file — record the authorization note / ticket ID before external delivery.",
@@ -329,8 +351,9 @@ var labelsEN = reportLabels{
 	CovNote:       "Coverage uses the same criteria as the planner's convergence check: keyword hit without a blocking gate = covered; blocked by a precondition gate ≠ verified secure; zero-traffic surface = referenced by the frontend but never touched by real traffic (hard gap).",
 	CovModTouched: "Modules touched", CovModUntouched: "Modules untouched", CovModGap: "Untestable modules (missing credentials)",
 	CovPlan: "Test-matrix progress", CovModNote: "Module coverage is computed against the application model (ADR-016): only real traffic/intent contact counts; modules without credentials are gaps, not safety conclusions.",
-	CostRole: "Role", CostPrompt: "Prompt tokens", CostCompletion: "Completion tokens", CostCalls: "Calls", CostTotal: "Total",
+	CostRole: "Role", CostPrompt: "Prompt tokens", CostCompletion: "Completion tokens", CostCached: "Cached prompt tokens", CostCalls: "Calls", CostTotal: "Total",
 	CostNone:  "No LLM usage recorded.",
+	CostCachedNote: "Cached prompt tokens = the portion of input served from the provider's prompt cache (billed at roughly 1/10 of regular input), listed separately so costs are not overstated.",
 	ProvTitle: "Corroborating requests (egress log)", ProvNote: "Requests below are excerpts from the tamper-proof control-plane egress log, matched by the endpoints claimed in the evidence — a minimal replay set for re-testing.",
 	RemNone:      "Negative result: no exploitable vulnerability was found in this test; no remediation required. Keep the test case in regression and re-test after business changes.",
 	RemRetest:    "This claim is contradicted by the traffic log or was not verified: manually review / re-test to establish the facts before deciding on remediation.",
@@ -372,6 +395,7 @@ var labelsEN = reportLabels{
 		"Testing was strictly confined to the authorized scope; no out-of-scope system was touched.",
 		"Findings marked “Unverified” carry uncertainty — review manually before acting on them.",
 		"Remediation advice is generic best practice; adapt it to your business context.",
+		"CVSS base scores are conservative estimates by vulnerability class (or executor assessments), not measurements of your environment; re-score against actual deployment and business impact before external delivery.",
 		"This report contains attack details and evidence — store it securely, authorized readers only.",
 	},
 	StatusMap: map[string]string{
@@ -412,12 +436,13 @@ func (s *Server) buildReport(ctx context.Context, taskID string, redact bool) (*
 	_ = json.Unmarshal(scopeB, &rd.Scope)
 
 	if rows, err := s.pool.Query(ctx, `
-		SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, created_at
+		SELECT id, intent_id, title, severity, detail, evidence, status, verified, corroborated, contradicted, contradiction_note, created_at, cwe, cvss, remediation
 		FROM findings WHERE task_id=$1 ORDER BY created_at`, taskID); err == nil {
 		for rows.Next() {
 			var f reportFinding
 			if rows.Scan(&f.ID, &f.IntentID, &f.Title, &f.Severity, &f.Detail, &f.Evidence,
-				&f.Status, &f.Verified, &f.Corroborated, &f.Contradicted, &f.ContradictionNote, &f.CreatedAt) == nil {
+				&f.Status, &f.Verified, &f.Corroborated, &f.Contradicted, &f.ContradictionNote, &f.CreatedAt,
+				&f.CWE, &f.CVSS, &f.Remediation) == nil {
 				rd.Findings = append(rd.Findings, f)
 				rd.SevCount[strings.ToLower(f.Severity)]++
 			}
@@ -439,11 +464,12 @@ func (s *Server) buildReport(ctx context.Context, taskID string, redact bool) (*
 
 	// ★ 成本归因: llm_usage 按角色聚合(与 getTask 同源)。
 	if rows, err := s.pool.Query(ctx, `
-		SELECT role, coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0), count(*)
+		SELECT role, coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0),
+		  coalesce(sum(cached_tokens),0), count(*)
 		FROM llm_usage WHERE task_id=$1 GROUP BY role ORDER BY role`, taskID); err == nil {
 		for rows.Next() {
 			var u reportUsage
-			if rows.Scan(&u.Role, &u.Prompt, &u.Completion, &u.Calls) == nil {
+			if rows.Scan(&u.Role, &u.Prompt, &u.Completion, &u.Cached, &u.Calls) == nil {
 				rd.Usage = append(rd.Usage, u)
 				rd.TotalTokens += u.Prompt + u.Completion
 			}
@@ -589,6 +615,7 @@ func redactReportData(rd *reportData, secrets map[string]struct{}) {
 		rd.Findings[i].Detail = mask(rd.Findings[i].Detail)
 		rd.Findings[i].Evidence = mask(rd.Findings[i].Evidence)
 		rd.Findings[i].ContradictionNote = mask(rd.Findings[i].ContradictionNote)
+		rd.Findings[i].Remediation = mask(rd.Findings[i].Remediation)
 	}
 	for i := range rd.Assets {
 		if rd.Assets[i].Kind == "credential" {
@@ -610,6 +637,7 @@ func redactReportData(rd *reportData, secrets map[string]struct{}) {
 			f.Detail = mask(f.Detail)
 			f.Evidence = mask(f.Evidence)
 			f.ContradictionNote = mask(f.ContradictionNote)
+			f.Remediation = mask(f.Remediation)
 			out[i] = f
 		}
 		return out
@@ -764,6 +792,8 @@ func kindLabel(k string, L reportLabels) string {
 		return L.KindEntry
 	case "state":
 		return L.KindState
+	case "screenshot":
+		return L.KindScreenshot
 	}
 	return k
 }
@@ -827,6 +857,12 @@ func assetMetaSummary(a reportAsset, L reportLabels) string {
 		}
 		if len(parts) > 0 {
 			return clipStr(strings.Join(parts, " · "), 200)
+		}
+	case "screenshot":
+		// ★ #196: 截图资产的 meta 带页面 URL —— 报告里呈现溯源页面,
+		// 不裸露 artifact JSON(客户读的是"哪个页面的截图")。
+		if u := artifactPageURL(a.Meta); u != "" {
+			return clipStr(u, 200)
 		}
 	}
 	return clipStr(a.Meta, 120)
@@ -1299,6 +1335,11 @@ func remediation(f reportFinding, zh bool, L reportLabels) string {
 	if isNegativeFinding(f) {
 		return L.RemNone
 	}
+	// ★ worker 显式修复建议优先(执行面上下文更准); 已过脱敏管线。
+	// 阴性/待复核分支在上面已短路 —— 未定论结论不开修复处方。
+	if strings.TrimSpace(f.Remediation) != "" {
+		return f.Remediation
+	}
 	text := strings.ToLower(f.Title + " " + f.Detail)
 	for _, rl := range remediationRules {
 		for _, re := range rl.res {
@@ -1389,6 +1430,10 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	if rd.Result != "" {
 		w("**%s**%s%s\n\n", L.PlatformConclusion, colon(zh), rd.Result)
 	}
+	// ★ 人话处置指引(2026-12-25): 先干什么/注意什么/什么没测。
+	if narr := summaryNarrative(rd, zh); narr != "" {
+		w("**%s**%s%s\n\n", L.SummaryAction, colon(zh), mdEscape(narr))
+	}
 
 	// 3. 发现汇总(三分区)
 	w("---\n\n## 3. %s\n\n", L.SecFindingsSum)
@@ -1423,6 +1468,10 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 			w("- **%s**: %s\n", L.ColEvidence, trustLong(f, L))
 			w("- **%s**: %s\n", L.ColStatus, statusLabel(f.Status, L))
 			w("- **%s**: %s\n\n", L.DiscoveredAt, f.CreatedAt.Format("2006-01-02 15:04:05"))
+			// ★ CWE/CVSS 专业标注(平台估计显式声明, 未知类别留白不编造)。
+			if meta := proMetaLine(f, zh, L); meta != "" {
+				w("%s\n\n", mdEscape(meta))
+			}
 			w("**%s**\n\n%s\n\n", L.Description, f.Detail)
 			if f.Contradicted && f.ContradictionNote != "" {
 				w("> ⚠ **%s**: %s\n\n", L.TrustContradicted, clipStr(f.ContradictionNote, 800))
@@ -1528,11 +1577,11 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	if len(rd.Usage) == 0 {
 		w("%s\n\n", L.CostNone)
 	} else {
-		w("| %s | %s | %s | %s |\n|---|---|---|---|\n", L.CostRole, L.CostPrompt, L.CostCompletion, L.CostCalls)
+		w("| %s | %s | %s | %s | %s |\n|---|---|---|---|---|\n", L.CostRole, L.CostPrompt, L.CostCompletion, L.CostCached, L.CostCalls)
 		for _, u := range rd.Usage {
-			w("| %s | %s | %s | %d |\n", u.Role, fmtTokens(u.Prompt), fmtTokens(u.Completion), u.Calls)
+			w("| %s | %s | %s | %s | %d |\n", u.Role, fmtTokens(u.Prompt), fmtTokens(u.Completion), fmtTokens(u.Cached), u.Calls)
 		}
-		w("| **%s** | | **%s** | |\n\n", L.CostTotal, fmtTokens(rd.TotalTokens))
+		w("| **%s** | | **%s** | | |\n\n%s\n\n", L.CostTotal, fmtTokens(rd.TotalTokens), L.CostCachedNote)
 	}
 
 	w("## 8. %s\n\n", L.SecMethod)
@@ -1784,6 +1833,11 @@ font-size:13px;cursor:pointer}
 	if rd.Result != "" {
 		w(`<div class="note"><b>%s%s</b>%s</div>`, e(L.PlatformConclusion), colon(zh), e(rd.Result))
 	}
+	// ★ 人话处置指引(2026-12-25)
+	if narr := summaryNarrative(rd, zh); narr != "" {
+		w(`<div class="note" style="background:#ddf4ff;border-color:#0969da55"><b>%s%s</b>%s</div>`,
+			e(L.SummaryAction), colon(zh), e(narr))
+	}
 
 	hosts := sortedHosts(rd)
 
@@ -1836,6 +1890,10 @@ font-size:13px;cursor:pointer}
 				e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), prefix, i+1, e(f.Title), cls, e(label),
 				e(L.ColStatus), colon(zh), e(statusLabel(f.Status, L)), e(L.DiscoveredAt), colon(zh), f.CreatedAt.Format("2006-01-02 15:04:05"),
 				e(L.Description), nl2br(e(f.Detail)))
+			// ★ CWE/CVSS 专业标注行(含来源声明; 未知类别留白)
+			if meta := proMetaLine(f, zh, L); meta != "" {
+				w(`<p class="sub"><code>%s</code></p>`, e(meta))
+			}
 			if f.Contradicted && f.ContradictionNote != "" {
 				w(`<p class="sub" style="color:#b91c1c"><b>⚠ %s</b>: %s</p>`, e(L.TrustContradicted), e(clipStr(f.ContradictionNote, 800)))
 			}
@@ -1947,13 +2005,14 @@ font-size:13px;cursor:pointer}
 	if len(rd.Usage) == 0 {
 		w(`<p class="sub">%s</p>`, e(L.CostNone))
 	} else {
-		w(`<table><tr><th>%s</th><th>%s</th><th>%s</th><th style="width:90px">%s</th></tr>`,
-			e(L.CostRole), e(L.CostPrompt), e(L.CostCompletion), e(L.CostCalls))
+		w(`<table><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th style="width:90px">%s</th></tr>`,
+			e(L.CostRole), e(L.CostPrompt), e(L.CostCompletion), e(L.CostCached), e(L.CostCalls))
 		for _, u := range rd.Usage {
-			w(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>`,
-				e(u.Role), fmtTokens(u.Prompt), fmtTokens(u.Completion), u.Calls)
+			w(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>`,
+				e(u.Role), fmtTokens(u.Prompt), fmtTokens(u.Completion), fmtTokens(u.Cached), u.Calls)
 		}
-		w(`<tr><td><b>%s</b></td><td colspan="2"><b>%s</b></td><td></td></tr></table>`, e(L.CostTotal), fmtTokens(rd.TotalTokens))
+		w(`<tr><td><b>%s</b></td><td colspan="2"><b>%s</b></td><td></td><td></td></tr></table>`, e(L.CostTotal), fmtTokens(rd.TotalTokens))
+		w(`<p class="sub">%s</p>`, e(L.CostCachedNote))
 	}
 
 	// 8. 方法论

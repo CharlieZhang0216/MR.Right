@@ -50,6 +50,26 @@ jobs:
         run: node --test web/index_noise_test.cjs
       - name: Facts/dispositions/traces frontend contract
         run: node --test web/index_facts_test.cjs
+      - name: Professional finding fields frontend contract
+        run: node --test web/index_pro_test.cjs
+      - name: Console theme friendliness contract
+        run: node --test web/index_theme_test.cjs
+      - name: Chat steering frontend contract
+        run: node --test web/index_hints_test.cjs
+      - name: Pause/drain/resume frontend contract
+        run: node --test web/index_pause_test.cjs
+      - name: LLM recording frontend contract
+        run: node --test web/index_llm_test.cjs
+      - name: Token budget frontend contract
+        run: node --test web/index_budget_test.cjs
+      - name: Skills library frontend contract
+        run: node --test web/index_skills_test.cjs
+      - name: Browser evidence frontend contract
+        run: node --test web/index_browser_test.cjs
+      - name: LLM protocol format frontend contract
+        run: node --test web/index_format_test.cjs
+      - name: MCP tools frontend contract
+        run: node --test web/index_mcp_test.cjs
       - name: Schema consistency
         run: cmp db/schema.sql server/schema.sql
       - name: Shell syntax
@@ -57,7 +77,7 @@ jobs:
       - name: Tool and document hygiene
         run: python3 -B scripts/check_repository.py && python3 -B scripts/check_i18n.py
       - name: Non-destructive tooling regressions
-        run: python3 -B scripts/test_dev_script.py && python3 -B scripts/test_backup_tools.py && python3 -B scripts/test_gen_evals.py
+        run: python3 -B scripts/test_dev_script.py && python3 -B scripts/test_backup_tools.py && python3 -B scripts/test_gen_evals.py && python3 -B scripts/test_browser_probe.py
 
   postgres-integration:
     runs-on: ubuntu-latest

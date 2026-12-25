@@ -210,6 +210,7 @@ func collectReportTexts(rd *reportData) []string {
 		add(f.Detail)
 		add(f.Evidence)
 		add(f.ContradictionNote)
+		add(f.Remediation)
 	}
 	for _, a := range rd.Assets {
 		// credential 值可能含中文备注, 但脱敏后才进翻译(管线在 redact 之后)。
@@ -437,6 +438,7 @@ func applyReportTranslations(rd *reportData, tr map[string]string) {
 		f.Detail = get(f.Detail)
 		f.Evidence = ev(f.Evidence)
 		f.ContradictionNote = get(f.ContradictionNote)
+		f.Remediation = get(f.Remediation)
 		return f
 	}
 	for i := range rd.Findings {

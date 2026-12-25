@@ -280,12 +280,14 @@ build_images() {
   export GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}"
   export BUILDX_CONFIG="${BUILDX_CONFIG:-/tmp/mrr-buildx}"
   local BUILD_ARGS=(--build-arg "GOPROXY=$GOPROXY")
-  if [ -n "${MRR_BUILD_PROXY:-}" ]; then
-    BUILD_ARGS+=(
-      --build-arg "http_proxy=$MRR_BUILD_PROXY" --build-arg "https_proxy=$MRR_BUILD_PROXY"
-      --build-arg "HTTP_PROXY=$MRR_BUILD_PROXY" --build-arg "HTTPS_PROXY=$MRR_BUILD_PROXY"
-    )
-  fi
+  # Docker 客户端 config.json 的 proxies 会自动注入构建容器(含 RUN 环境)。
+  # 显式传 proxy build-arg 覆盖该注入: 未设 MRR_BUILD_PROXY 时清空,
+  # 避免宿主代理不可达导致 apt/apk 失败; 设了则用用户指定的构建代理。
+  local build_proxy="${MRR_BUILD_PROXY:-}"
+  BUILD_ARGS+=(
+    --build-arg "http_proxy=$build_proxy" --build-arg "https_proxy=$build_proxy"
+    --build-arg "HTTP_PROXY=$build_proxy" --build-arg "HTTPS_PROXY=$build_proxy"
+  )
   local ver commit built
   ver=$(tr -d '[:space:]' < VERSION)
   commit=$(git rev-parse --short HEAD 2>/dev/null || printf '%s\n' unknown)

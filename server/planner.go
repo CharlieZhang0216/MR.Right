@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -28,6 +29,10 @@ type budget struct {
 	// ★ ADR-016 两阶段范式: "off" 显式禁用 Phase A 业务建模(回退旧范式,
 	// 回归对照/滚动升级用); 空/其他值默认启用。
 	Modeling string `json:"modeling"`
+	// ★ #194 token 硬顶(借鉴 ARTEX): 任务级累计输入/输出 token 上限,
+	// 0=不限(默认零回归)。命中后 planner 按预算耗尽收尾, worker 429 降级。
+	MaxInputTokens  int64 `json:"max_input_tokens"`
+	MaxOutputTokens int64 `json:"max_output_tokens"`
 }
 
 func (s *Server) startPlanner(taskID string) {
@@ -39,6 +44,9 @@ func (s *Server) startPlanner(taskID string) {
 // 本次进程运行轮次(ADR-015b)。startRound=0 为全新任务从 1 开始。
 func (s *Server) startPlannerFrom(taskID string, startRound int) {
 	s.mu.Lock()
+	if s.planners == nil { // 极简构造的 Server(测试夹具)也要安全
+		s.planners = map[string]context.CancelFunc{}
+	}
 	if _, ok := s.planners[taskID]; ok {
 		s.mu.Unlock()
 		return
@@ -74,9 +82,53 @@ func (s *Server) stopPlanner(taskID string) {
 	s.stopSandbox(taskID)
 	ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
 	defer c()
-	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', updated_at=now() WHERE id=$1 AND status='running'`, taskID)
+	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='stopped', updated_at=now() WHERE id=$1 AND status IN ('running','paused')`, taskID)
 	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "task stopped by user"})
 }
+
+// pauseTask: 软停(借鉴 ARTEX pause/resume)。与 stopPlanner 的本质区别:
+// 不杀沙箱、不打断在飞 worker —— 在飞意图跑完写回(drain)后自然收敛,
+// planner 在轮次边界看到 paused 即退出, 不再派新意图。
+// 状态置 paused 由调用方(controlTask)在 CAS 成功后执行; 这里只取消
+// planner 的派单循环。在飞 runSandbox 用的是独立 ctx, 不受 cancel 影响。
+func (s *Server) pauseTask(taskID string) {
+	s.mu.Lock()
+	cancel, ok := s.planners[taskID]
+	delete(s.planners, taskID)
+	s.mu.Unlock()
+	if ok {
+		cancel()
+	}
+	ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
+	defer c()
+	// CAS: 只把 running 置 paused(控制面已先 CAS 的场景幂等; 直接调用
+	// 也绝不把 created/done/failed 打成 paused)。
+	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='paused', updated_at=now() WHERE id=$1 AND status='running'`, taskID)
+	s.logActivity(ctx, taskID, "", "system", map[string]any{
+		"msg": "task paused by user (in-flight intents will drain; resume to continue)",
+	})
+	s.sseHub.publish(taskID)
+}
+
+// sandboxCtx: 在飞沙箱的专用 context —— 与 planner 派单循环解耦。
+// pause 的 drain 语义靠它成立: planner 被 cancel 后不再派新意图, 但已起
+// 的 runSandbox 用独立 ctx 跑完写回; stop/delete 仍经 stopSandbox 硬杀容器。
+// 超时兜底(2h)防无人值守任务无限挂起; 正常路径容器随 cmd.Run 结束而 --rm。
+func sandboxCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 2*time.Hour)
+}
+
+// taskPaused: 派单前的确定性闸门。planner 每轮开头检查 —— paused 即停止
+// 派新意图(在飞沙箱由 sandboxCtx 跑完, drain 语义)。
+func (s *Server) taskPaused(ctx context.Context, taskID string) bool {
+	var st string
+	_ = s.pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id=$1`, taskID).Scan(&st)
+	return st == "paused"
+}
+
+// errTaskPaused: decide 闸门的哨兵错误 —— 轮次循环据此静默退出,
+// 任务保持 paused(不 finishTask、不打 failed), 等 resume 水位续跑。
+var errTaskPaused = errors.New("task paused by operator")
 
 func (s *Server) finishTask(taskID, status, result string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -200,10 +252,29 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int)
 			return gaps
 		},
 		decide: func(round, limit int, notice string) (*plannerDecision, error) {
+			// ★ pause/drain: 每轮决策前查任务状态 —— paused 即停止派新意图。
+			// 用独立查询 ctx(planner ctx 可能已被 pauseTask cancel)。
+			// 在飞沙箱用独立 ctx 跑完写回; 返回哨兵错误让循环静默退出(不 finishTask,
+			// 任务保持 paused 等 resume)。
+			qctx, qc := context.WithTimeout(context.Background(), 5*time.Second)
+			paused := s.taskPaused(qctx, taskID)
+			// ★ #194 token 硬顶: 决策前查累计用量 —— 命中即按预算耗尽收尾。
+			// 与 pause 检查共用独立 ctx(planner ctx 可能已被 cancel)。
+			budgetErr := s.checkTokenBudget(qctx, taskID)
+			qc()
+			if paused {
+				return nil, errTaskPaused
+			}
+			if budgetErr != nil {
+				return nil, budgetErr
+			}
 			situation := s.buildSituation(ctx, taskID, scope, round) + notice
 			decision, err := s.askPlanner(ctx, prov, title, goal, scope, situation, round, limit)
 			if err == nil {
 				s.recordLLMUsage(ctx, taskID, "planner", decision.model, decision.usage)
+				// ★ LLM Recording: planner 决策对话留痕(截断+脱敏)。
+				s.recordLLMCall(ctx, taskID, "planner", decision.model, plannerSystem,
+					[]llm.Message{{Role: "user", Content: situation}}, decision.rawText, decision.usage)
 			}
 			return decision, err
 		},
@@ -274,6 +345,15 @@ func runPlannerRounds(ctx context.Context, startRound, baseRounds, extend, ceili
 			}
 		}
 		if err != nil {
+			// ★ pause/drain: 操作员软停 —— 静默退出, 任务保持 paused 等 resume。
+			if errors.Is(err, errTaskPaused) {
+				return "", ""
+			}
+			// ★ token 硬顶(#194): 按预算耗尽口径收尾 —— 保留已有发现,
+			// 如实呈现未闭合缺口, 不打 failed、不静默。
+			if errors.Is(err, errTokenBudgetExhausted) {
+				return "stopped", partialCoverageResult("token budget exhausted", ops.gaps())
+			}
 			if isTransientDecisionError(err) {
 				return "stopped", partialCoverageResult("planner produced empty/truncated decisions twice", ops.gaps())
 			}
@@ -464,6 +544,7 @@ type plannerDecision struct {
 	summary   string
 	usage     llm.Usage
 	model     string // 实际服务的模型(failover 后可能不是主模型)
+	rawText   string // LLM 原始输出(Recording 留痕用)
 }
 
 func (d plannerDecision) summaryOr(def string) string {
@@ -581,7 +662,7 @@ Round: %d/%d
 		}
 	}
 	out.Intents = valid
-	return &plannerDecision{intents: out.Intents, done: out.Done, reasoning: out.Reasoning, summary: out.Summary, usage: resp.Usage, model: resp.Model}, nil
+	return &plannerDecision{intents: out.Intents, done: out.Done, reasoning: out.Reasoning, summary: out.Summary, usage: resp.Usage, model: resp.Model, rawText: resp.Text}, nil
 }
 
 // targetInScope: planner 派单预检 —— 与 egress 放行同一套 core/scope 语义
@@ -671,6 +752,18 @@ func (s *Server) buildSituation(ctx context.Context, taskID string, scope []stri
 	}
 
 	sb.WriteString(fmt.Sprintf("Scope: %s\n", strings.Join(scope, ", ")))
+
+	// ★ Chat steering(2026-12-25): 操作员引导注入并标记消费。
+	// hint 是建议不是授权 —— 注入文本自带 no-scope-expansion 边界声明。
+	if hs := s.hintsSituation(ctx, taskID, round); hs != "" {
+		sb.WriteString(hs)
+	}
+
+	// ★ SKILL.md 技能系统(#195): 按 goal 匹配的可复用方法论注入。
+	// 技能是建议不是授权 —— 注入段自带边界声明, 有界(≤3 条)。
+	if ss := s.skillsSituation(ctx, taskID); ss != "" {
+		sb.WriteString(ss)
+	}
 
 	// ★ P0 事实驱动攻击链: 已确立事实 + 等待前置的挂起意图。
 	if fs := s.factsSituation(ctx, taskID); fs != "" {
@@ -917,13 +1010,19 @@ func (s *Server) recordLLMUsage(ctx context.Context, taskID, role, model string,
 		model = s.setting(ctx, "llm.model", "unknown")
 	}
 	_, _ = s.pool.Exec(ctx,
-		`INSERT INTO llm_usage(task_id, role, model, prompt_tokens, completion_tokens) VALUES($1,$2,$3,$4,$5)`,
-		taskID, role, model, u.PromptTokens, u.CompletionTokens)
+		`INSERT INTO llm_usage(task_id, role, model, prompt_tokens, completion_tokens, cached_tokens) VALUES($1,$2,$3,$4,$5,$6)`,
+		taskID, role, model, u.PromptTokens, u.CompletionTokens, u.CachedTokens)
 }
 
+// truncateStr: 超长按 rune 边界截断。字节硬切会把多字节字符(中文/emoji)
+// 切成非法 UTF-8 —— PG text 列拒收导致 500(hints 超长中文引导实测)。
 func truncateStr(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }

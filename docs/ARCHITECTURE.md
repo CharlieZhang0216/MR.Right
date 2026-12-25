@@ -77,6 +77,19 @@ P0 regressions exercise selected parsing, attribution, coverage, provenance, ded
 | Noise governor ([ADR-019](adr/0019-noise-governor.md)) | Per-task egress throttling with explicit `relaxed` (default, pass-through) / `moderate` / `strict` profiles. Over-limit requests queue with a capped wait and are forwarded with an honest annotation, never dropped. Only 429/503 trigger platform backoff; other 4xx remain test results. `throttle_wait_ms` is platform waiting, not target defense and not `denied` |
 | Facts and dispositions console | Per-task tabs expose the fact chain (including invalidated facts), waiting intents with their missing requirements, worker-written not-applicable dispositions with evidence traffic, and platform-derived closures in a separate provenance section. A trace-search tab queries the same process corpus workers use (`search_traces`), showing full match counts versus the displayed window |
 | Semantic closure and gap refresh ([ADR-020](adr/0020-fact-semantics-closure.md)) | A surface whose real probes all failed, with no contradicting success traffic, derives closure of mapped attack-surface dimensions; any contradicting 2xx revokes it. Explicit plan/model gaps are filtered at consumption time only when a single established fact line closes them; original declarations stay auditable and invalidation resurrects the gap. Closed ≠ safe |
+| Browser evidence ([ADR-021](adr/0021-browser-evidence-channel.md)) | The `browser` worker action renders JavaScript-heavy pages with headless Chromium through the same guard/approval gate as bash and the same recording egress proxy (`--proxy-server`). Screenshots are persisted as server-validated artifacts (PNG magic, size cap, task-scoped reads); upload failure is recorded honestly, never fabricated |
+| MCP tool gate ([ADR-022](adr/0022-mcp-tool-gate.md)) | External MCP tool calls become `mcp:<tool> <args>` command literals adjudicated by the same guard rules and the same approvals queue; a nil gate fails closed and a deny means zero upstream requests. Discovery is read-only; unconfigured endpoints return honest errors, not fabricated tool lists |
+
+## Operator steering, budgets and reporting
+
+| Mechanism | Contract and limitation |
+|---|---|
+| Chat steering (hints) | Operators send natural-language guidance to a running task; planner and workers consume it once per round with an explicit no-scope-expansion declaration. Hints are suggestions, never authorization: scope prechecks, guard and approvals are unchanged. Issuance is audited |
+| Pause / drain / resume | Only `running` tasks can pause (CAS); in-flight intents drain to writeback, no new intents dispatch, and resume continues from the watermark without doubling budgets |
+| Token budget hard cap | Per-task cumulative input/output caps read from the same `llm_usage` accounting as cost attribution; 0 = unlimited (default, zero regression). Planner exhaustion ends rounds keeping existing findings; worker calls get 429 and the runner degrades honestly |
+| LLM recording | Full conversation traces per task with secrets redacted before storage and explicit truncation marks; recording failure logs but never blocks the LLM path. `cached_tokens` are metered separately so cache hits do not distort cost attribution |
+| Skills library | Reusable SKILL.md methodologies (front matter name/triggers/phases) matched by objective keywords, injected bounded (≤3, truncated) with a no-scope-expansion declaration; builtin skills can be disabled but not deleted. Matching is keyword-based and target-agnostic |
+| Professional report fields | Worker-written CWE/CVSS are format/range-validated, garbage falls back to platform derivation; platform CVSS is a conservative category-based estimate explicitly labeled as an estimate, never a measured score. Executive summaries are plain-language narratives; negative results carry no classification scores |
 
 ## Migration and coordinated rollout
 

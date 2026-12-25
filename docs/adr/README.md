@@ -14,5 +14,7 @@ New architecture decisions should describe the context, decision, alternatives, 
 | [ADR-018](0018-operator-handoff.md) | Operator handoff (`ask_operator`) with four-state lifecycle and honest timeout/skip downgrades |
 | [ADR-019](0019-noise-governor.md) | Data-plane noise governor: explicit per-task profiles, FIFO queueing, 429/503-only backoff, honest throttle annotations |
 | [ADR-020](0020-fact-semantics-closure.md) | Fail-closed semantic surface closure and fact-refreshed plan gaps, with provenance and automatic revival |
+| [ADR-021](0021-browser-evidence-channel.md) | Headless browser evidence channel sharing the bash guard gate and recording egress, with server-validated screenshot artifacts |
+| [ADR-022](0022-mcp-tool-gate.md) | MCP tool calls adjudicated by the same guard rules and approval queue; nil gate fails closed |
 
 Earlier in-code ADR references (ADR-010 … ADR-016) point to implementation journals retained in the local archive described above; the maintained architecture document is the current source of truth for those mechanisms.

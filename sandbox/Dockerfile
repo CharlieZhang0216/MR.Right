@@ -16,6 +16,7 @@ FROM debian:stable-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl wget python3 python3-requests python3-pip netcat-openbsd dnsutils nmap iputils-ping jq \
       proxychains4 \
+      chromium fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 runner
 COPY --from=build /out/runner /usr/local/bin/runner
@@ -25,10 +26,13 @@ COPY sandbox/tools/enum-endpoints.py /usr/local/bin/enum-endpoints
 COPY sandbox/tools/endpoints.txt /usr/local/share/mrright/endpoints.txt
 # ★ ADR-013: 隐藏入口探测工具(发现主 UI 零链接的 admin/管理/调试页面)
 COPY sandbox/tools/entry-probe.py /usr/local/bin/entry-probe
+# ★ #196: headless 浏览器探针(JS 渲染面 DOM/路由抽取 + 截图存证)。
+#   chromium 出网经 --proxy-server 指向 egress(同一套 scope ACL 与留痕)。
+COPY sandbox/tools/browser-probe.py /usr/local/bin/browser-probe
 # ★ 外网扫描: nmap 等不读 HTTP_PROXY 的工具经 proxychains 走 egress SOCKS5,
 #   纳入同一套 scope ACL 与留痕。配置由 runner 启动时按实际代理地址生成
 #   (/tmp/proxychains.conf, 经 PROXYCHAINS_CONF_FILE 暴露给子进程)。
-RUN chmod +x /usr/local/bin/enum-endpoints /usr/local/bin/entry-probe && head -1 /usr/local/bin/enum-endpoints | grep -q python3 && head -1 /usr/local/bin/entry-probe | grep -q python3
+RUN chmod +x /usr/local/bin/enum-endpoints /usr/local/bin/entry-probe /usr/local/bin/browser-probe && head -1 /usr/local/bin/enum-endpoints | grep -q python3 && head -1 /usr/local/bin/entry-probe | grep -q python3 && head -1 /usr/local/bin/browser-probe | grep -q python3 && command -v chromium >/dev/null
 # ★ 建模豁免前提: 空的 CURL_HOME 目录, 使 curl 读不到任何用户 .curlrc,
 #   命令字面量即真实请求(见 server/sandbox.go 注入 CURL_HOME)。
 #   目录不可写, worker 无法往里塞配置。

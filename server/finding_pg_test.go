@@ -22,7 +22,7 @@ func TestFindingObservationPostgresOptional(t *testing.T) {
 	}
 	title := "IDOR on /api/orders/{id}"
 	key := findingDedupKey(title, "other users exposed", "GET /api/orders/1 -> 200")
-	if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-old", title, "critical", "old lengthy detail", "GET /api/orders/1 -> 200", key, true); err != nil {
+	if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-old", title, "critical", "old lengthy detail", "GET /api/orders/1 -> 200", key, true, "", 0.0, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(ctx, `UPDATE findings SET corroborated=true,contradicted=true,contradiction_note='old audit'`); err != nil {
@@ -32,7 +32,7 @@ func TestFindingObservationPostgresOptional(t *testing.T) {
 	if findingDedupKey(newTitle, "new detail", "GET /api/orders/2 -> 200") != key {
 		t.Fatal("positive control key unexpectedly different")
 	}
-	if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-new", newTitle, "medium", "new detail", "GET /api/orders/2 -> 200", key, false); err != nil {
+	if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-new", newTitle, "medium", "new detail", "GET /api/orders/2 -> 200", key, false, "", 0.0, ""); err != nil {
 		t.Fatal(err)
 	}
 	var gotTitle, intent, severity, detail, evidence, note string
@@ -45,12 +45,12 @@ func TestFindingObservationPostgresOptional(t *testing.T) {
 		t.Fatal("upsert mixed old and new observations")
 	}
 	negativeKey := findingDedupKey(title, "negative result: not exploitable", "GET /api/orders/1 -> 403")
-	if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-negative", title, "info", "negative result: not exploitable", "GET /api/orders/1 -> 403", negativeKey, true); err != nil {
+	if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-negative", title, "info", "negative result: not exploitable", "GET /api/orders/1 -> 403", negativeKey, true, "", 0.0, ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, module := range []string{"IDOR in payments", "IDOR in holdings"} {
 		k := findingDedupKey(module, "private data exposed", "synthetic evidence")
-		if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-module", module, "high", "private data exposed", "synthetic evidence", k, true); err != nil {
+		if _, err := db.Exec(ctx, findingWritebackSQL, "finding-task", "intent-module", module, "high", "private data exposed", "synthetic evidence", k, true, "", 0.0, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
