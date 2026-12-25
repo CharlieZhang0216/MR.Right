@@ -598,7 +598,7 @@ func recompileTestPlan(m *appModel, b budget, old *testPlan, requests []coverage
 // gap 格显式禁止浪费预算/报 negative。
 func (s *Server) planSituation(ctx context.Context, taskID string) string {
 	p := s.loadTestPlan(ctx, taskID)
-	if p == nil || len(p.Cells) == 0 {
+	if p == nil || (len(p.Cells) == 0 && len(p.Gaps) == 0) {
 		return ""
 	}
 	var pending, tested, gaps, na []string
@@ -618,9 +618,28 @@ func (s *Server) planSituation(ctx context.Context, taskID string) string {
 	sb.WriteString("== COMPILED TEST PLAN (module × dimension matrix — the real scope derived from the application model) ==\n")
 	sb.WriteString(fmt.Sprintf("Tested cells: %d/%d (dimension-related test attempts, NOT safety verdicts). Derived round budget: %d.\n", len(tested), len(p.Cells), p.DerivedRounds))
 	if len(p.Gaps) > 0 {
-		sb.WriteString("Explicit plan gaps (must remain in the final partial-coverage summary):\n")
+		// ★ 遗留修复②: 已被事实链解决的缺口不再要求写进终态摘要 ——
+		// 原始声明保留, 单列"已解决"供审, 不静默吞掉。
+		corpus := s.factCorpus(ctx, taskID)
+		var open, resolved []string
 		for _, gap := range p.Gaps {
-			sb.WriteString("  - " + gap + "\n")
+			if gapResolvedByFacts(gap, corpus) {
+				resolved = append(resolved, gap)
+			} else {
+				open = append(open, gap)
+			}
+		}
+		if len(open) > 0 {
+			sb.WriteString("Explicit plan gaps (must remain in the final partial-coverage summary):\n")
+			for _, gap := range open {
+				sb.WriteString("  - " + gap + "\n")
+			}
+		}
+		if len(resolved) > 0 {
+			sb.WriteString("Resolved plan gaps (established facts closed these — do NOT re-list them as open gaps):\n")
+			for _, gap := range resolved {
+				sb.WriteString("  - " + gap + "\n")
+			}
 		}
 	}
 	if len(pending) > 0 {
@@ -657,8 +676,17 @@ func (s *Server) planSituation(ctx context.Context, taskID string) string {
 }
 
 // planGaps: 未测格 + gap 格(扩展轮准入与 done-gate 用)。
+// ★ 遗留修复②: 显式缺口文本对照 established facts 过滤已解决项 ——
+// modeler 早期写的 "no admin session obtained" 在事实链建立 admin 会话后
+// 不得继续卡 done-gate / 污染终态 partial 文案。原始 p.Gaps 保留可审,
+// 过滤只发生在消费侧; 事实 invalidated 后缺口自动复活(每次现算)。
 func (s *Server) planGaps(ctx context.Context, taskID string) []string {
-	return planCellGaps(s.loadTestPlan(ctx, taskID))
+	p := s.loadTestPlan(ctx, taskID)
+	if p == nil {
+		return nil
+	}
+	gaps := planCellGaps(p)
+	return filterResolvedPlanGaps(gaps, s.factCorpus(ctx, taskID))
 }
 
 func planCellGaps(p *testPlan) []string {

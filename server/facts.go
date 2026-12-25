@@ -260,12 +260,13 @@ func (s *Server) taskFactsAPI(w http.ResponseWriter, r *http.Request) {
 
 // taskDispositionsAPI: GET /api/tasks/{id}/dispositions —— 不适用声明与证据流量。
 // 带上证据流量的 method/url/status, 让人能一眼判断声明是否站得住。
+// derived=语义派生关闭(surface na → 攻击面维度), 单列呈现不混入原始声明。
 func (s *Server) taskDispositionsAPI(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	taskID := r.PathValue("id")
 	// 重算是懒触发的(planner 轮/写回时); API 读前也先对照真实流量重开矛盾声明,
 	// 否则新矛盾流量到达后、下一轮 planner 前, 控制台会短暂展示已作废的声明。
-	s.activeDispositions(ctx, taskID)
+	na := s.activeDispositions(ctx, taskID)
 	items := []map[string]any{}
 	if rows, err := s.pool.Query(ctx, `
 		SELECT d.dimension, d.reason, d.status, d.traffic_id,
@@ -286,7 +287,19 @@ func (s *Server) taskDispositionsAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		rows.Close()
 	}
-	writeJSON(w, 200, map[string]any{"dispositions": items})
+	// ★ 语义派生关闭单列(可审): 原始声明是 worker 写的, 派生是平台按
+	// 词形对应+全失败流量推的 —— 两者必须分得开, 派生带来源声明溯源。
+	derived := []map[string]any{}
+	for d, reason := range na {
+		if !strings.HasPrefix(reason, "derived from ") {
+			continue
+		}
+		derived = append(derived, map[string]any{"dimension": d, "reason": reason})
+	}
+	sort.Slice(derived, func(i, j int) bool {
+		return derived[i]["dimension"].(string) < derived[j]["dimension"].(string)
+	})
+	writeJSON(w, 200, map[string]any{"dispositions": items, "derived": derived})
 }
 
 // ---------- not-applicable(凭证据关闭不适用维度) ----------
@@ -550,6 +563,14 @@ func (s *Server) activeDispositions(ctx context.Context, taskID string) map[stri
 		for _, m := range members {
 			out[m] = d.reason
 		}
+	}
+	// ★ 语义派生(遗留修复①): surface 声明关闭后, 其词形语义对应的攻击面
+	// 维度同样不适用(payment 面不存在 ⇒ payment-state 无的放矢)。
+	// fail-closed: 只派生【该面全部真实流量失败】的声明; 任何真实 2xx
+	// 否决派生(面存在)。派生条目带 "derived from" 溯源, 单列可审;
+	// 原始声明被矛盾重开时派生条目随之消失(本函数每次全量重算)。
+	for d, reason := range s.derivedSurfaceNA(ctx, out, requests) {
+		out[d] = reason
 	}
 	return out
 }

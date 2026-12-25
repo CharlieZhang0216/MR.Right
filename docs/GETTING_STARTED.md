@@ -37,6 +37,18 @@ Use container access for a read-only database health query rather than adding a 
 docker exec mrright-pg psql -U mrright -d mrright -c 'SELECT current_database();'
 ```
 
+## While a task runs
+
+| Console surface | What to do with it |
+|---|---|
+| Approvals tab | Decide allow/deny for actions that hit approval rules; a pending approval suspends the worker |
+| Questions tab (operator handoff) | Answer free-text questions (credentials, one-time codes, scope decisions). Answers are relayed verbatim. Skipping or letting a question expire (30 minutes) marks the surface not covered — the platform never fabricates an answer |
+| Facts & dispositions tab | Review the fact chain (established and invalidated), intents waiting on missing facts, evidence-backed not-applicable dispositions, and platform-derived closures listed separately with provenance. A derived closure means "applicability closed on evidence", not "safe" |
+| Trace search tab | Search the task's process observations (the same corpus workers query): parameters leaked in errors, request shapes that worked, why a path 404s. The match count is the full corpus count; the window shows only the latest entries |
+| Traffic tab | `throttle_wait_ms` marks platform queueing under a noise profile, not target defense; `denied` marks scope-ACL blocks |
+
+The per-task noise profile (`relaxed` default, `moderate`, `strict`) is chosen at task creation in the budget settings; leaving it unset never throttles. See [ADR-019](adr/0019-noise-governor.md) for the exact rates and backoff ladder.
+
 ## Script and credential contracts
 
 | Command | Behavior |

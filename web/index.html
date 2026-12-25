@@ -1683,6 +1683,8 @@ const TASK_TABS = [
   {id:'traffic', label:'流量', icon:'globe'},
   {id:'approvals', label:'审批', icon:'hand'},
   {id:'questions', label:'人工问答', icon:'chat'},
+  {id:'facts', label:'事实与声明', icon:'key'},
+  {id:'traces', label:'过程检索', icon:'search'},
   {id:'intents', label:'意图', icon:'layers'},
   {id:'graph', label:'攻击链图', icon:'layers'},
   {id:'model', label:'应用模型', icon:'box'},
@@ -1691,7 +1693,7 @@ const TASK_TABS = [
    上一个任务的流量/发现/活动/图 —— 数据泄漏到错误的任务上下文里。 */
 function clearTaskCache(){
   for(const k of ['task','tf','ta','tt','tmeta','tacts','tactMeta','tmodel','tplan',
-    'tappr','tq','intents','tgraph','tgraphTask','actUnread','actFilter','evDetailResp',
+    'tappr','tq','tfacts','tdisp','ttraces','intents','tgraph','tgraphTask','actUnread','actFilter','evDetailResp',
     'lastRetestIntent']){
     delete CUR.cache[k];
   }
@@ -1753,7 +1755,7 @@ async function viewTaskDetail(id){
 async function loadTaskCounts(tid){
   // token 消耗随任务刷新同步更新(running 任务的 llm_usage 持续增长)
   api(`/api/tasks/${tid}`).then(tk=>{ if(tk&&tk.id){ CUR.cache.task=tk; } }).catch(()=>{});
-  const [f,ap,as,tr,acts,mdl,pln,qs] = await Promise.all([
+  const [f,ap,as,tr,acts,mdl,pln,qs,fc,dp] = await Promise.all([
     api(`/api/tasks/${tid}/findings`).catch(()=>[]),
     api('/api/approvals').catch(()=>[]),
     api(`/api/tasks/${tid}/assets`).catch(()=>[]),
@@ -1761,19 +1763,24 @@ async function loadTaskCounts(tid){
     api(`/api/tasks/${tid}/activity`).catch(()=>({items:[]})),
     api(`/api/tasks/${tid}/model`).catch(()=>({has_model:false})),
     api(`/api/tasks/${tid}/plan`).catch(()=>({has_plan:false})),
-    api(`/api/questions?task_id=${tid}`).catch(()=>({items:[]}))]);
+    api(`/api/questions?task_id=${tid}`).catch(()=>({items:[]})),
+    api(`/api/tasks/${tid}/facts`).catch(()=>({facts:[],waiting_intents:[]})),
+    api(`/api/tasks/${tid}/dispositions`).catch(()=>({dispositions:[],derived:[]}))]);
   const actItems=listItems(acts);
   CUR.cache.tf=f; CUR.cache.ta=as; CUR.cache.tt=listItems(tr); CUR.cache.tmeta=tr||{};
   CUR.cache.tacts=actItems; CUR.cache.tactMeta=acts||{};
   CUR.cache.tmodel=mdl||{has_model:false}; CUR.cache.tplan=pln||{has_plan:false};
   CUR.cache.tappr=(ap||[]).filter(x=>x.task_id===tid);
   CUR.cache.tq=listItems(qs);
+  CUR.cache.tfacts=fc||{facts:[],waiting_intents:[]};
+  CUR.cache.tdisp=dp||{dispositions:[],derived:[]};
   CUR.cache.intents=extractIntents(actItems);
   const set=(k,v)=>{ const el=$(`.n[data-tn="${k}"]`); if(el){ el.textContent=v; el.classList.toggle('hidden',!v); } };
   set('findings',f.length); set('assets',as.length); set('traffic',(tr&&tr.total)||0);
   // 活动角标用服务端全量, 不拿窗口行数冒充
   set('approvals',CUR.cache.tappr.length); set('activity',(acts&&acts.total)||actItems.length); set('intents',CUR.cache.intents.length);
   set('questions',(CUR.cache.tq||[]).filter(x=>x.status==='pending').length);
+  set('facts',((CUR.cache.tfacts.facts||[]).length)+((CUR.cache.tdisp.dispositions||[]).length)+((CUR.cache.tdisp.derived||[]).length));
   if(CUR.view==='task_detail') renderTaskPane();
 }
 function extractIntents(acts){
@@ -1796,7 +1803,8 @@ function renderTaskPane(){
   const pane=$('#task-pane'); if(!pane) return;
   const tk=CUR.cache.task; if(!tk) return;
   const R={overview:paneOverview, activity:paneActivity, findings:paneFindings, assets:paneAssets,
-    traffic:paneTraffic, approvals:paneApprovals, questions:paneQuestions, intents:paneIntents, graph:paneGraph, model:paneModel};
+    traffic:paneTraffic, approvals:paneApprovals, questions:paneQuestions, facts:paneFacts, traces:paneTraces,
+    intents:paneIntents, graph:paneGraph, model:paneModel};
   // 防御: 单个 pane 渲染异常不允许白屏整个任务详情(滚动升级/脏数据兜底)
   try{
     pane.innerHTML=(R[CUR.taskTab]||paneOverview)(tk);
@@ -1808,6 +1816,7 @@ function renderTaskPane(){
   hydrateIcons(pane);
   if(CUR.taskTab==='activity') bindStreamPane();
   if(CUR.taskTab==='graph') loadGraphPane();
+  if(CUR.taskTab==='traces' && !CUR.cache.ttraces) loadTaskTraces();
 }
 function paneOverview(tk){
   const f=CUR.cache.tf||[];
@@ -2758,6 +2767,127 @@ function paneQuestions(){
     ${pend?`<div class="alert al-warn">${ic('chat')}<div><b>${t('{n} 个问题等待回答',{n:pend})}</b> —— ${t('worker 已挂起。30 分钟无人回答将超时，该测试面标注为未覆盖（不伪造答案）。')}</div></div>`:''}
     ${qs.map(q=>questionCard(q)).join('')}
   </div>`;
+}
+/* ============================================================
+   事实与声明(ADR: facts / surface_dispositions 可审面)
+   ★ 原始声明是 worker 凭证据写的, 语义派生是平台按词形+全失败流量推的,
+     两者分区呈现 —— 派生带溯源与「关闭≠安全」提示, 绝不混入原始声明。
+   ★ invalidated 事实保持可见(可审), 不静默隐藏。
+   ============================================================ */
+const FACT_STATUS={established:['已确立','b-ok'], invalidated:['已失效','b-err']};
+const DISP_STATUS={not_applicable:['不适用','b-plain'], reopened:['已重开','b-warn']};
+function factStatusBadge(s){ const m=FACT_STATUS[s]||[s,'b-plain']; return `<span class="bdg ${m[1]}">${esc(t(m[0]))}</span>`; }
+function dispStatusBadge(s){ const m=DISP_STATUS[s]||[s,'b-plain']; return `<span class="bdg ${m[1]}">${esc(t(m[0]))}</span>`; }
+function paneFacts(){
+  const fc=CUR.cache.tfacts||{facts:[],waiting_intents:[]};
+  const dp=CUR.cache.tdisp||{dispositions:[],derived:[]};
+  const facts=fc.facts||[], waiting=fc.waiting_intents||[];
+  const disps=dp.dispositions||[], derived=dp.derived||[];
+  if(!facts.length && !waiting.length && !disps.length && !derived.length){
+    return `<div class="card-b">${emptyState('key', t('暂无事实与声明'),
+      t('worker 确立的事实（凭据 / 会话 / 角色）、凭证据关闭的不适用声明与平台语义派生关闭都会出现在这里，全部可审。'))}</div>`;
+  }
+  let out='<div class="card-b">';
+  if(waiting.length){
+    out+=`<div class="alert al-warn">${ic('clock')}<div><b>${t('{n} 条意图挂起等待前置事实',{n:waiting.length})}</b> —— ${t('planner 会优先派发确立缺失事实的意图，事实落地后挂起意图自动续跑。')}</div></div>`;
+    out+=`<div class="col" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">${waiting.map(w=>`
+      <div style="padding:9px var(--sp-3);background:var(--bg-2);border:1px solid var(--bd);border-radius:var(--r-md)">
+        <div style="word-break:break-word">${esc(w.objective||'')}</div>
+        <div class="row wrap" style="gap:var(--sp-2);margin-top:4px">${(w.requires||[]).map(r=>`<span class="bdg b-warn">${ic('key','ic ic-sm')}${esc(r)}</span>`).join('')}</div>
+      </div>`).join('')}</div>`;
+  }
+  if(facts.length){
+    out+=`<div class="sec-t">${ic('key','ic ic-sm')}${t('事实链')}（${facts.length}）</div>
+    <div class="tw" style="margin-bottom:var(--sp-3)"><table class="tb">
+      <thead><tr><th style="width:180px">${t('事实键')}</th><th>${t('值')}</th><th>${t('证据')}</th>
+        <th style="width:86px">${t('状态')}</th><th style="width:96px">${t('更新时间')}</th></tr></thead>
+      <tbody>${facts.map(x=>`<tr>
+        <td><code class="mono" style="font-size:12px;word-break:break-all">${esc(x.key)}</code></td>
+        <td style="word-break:break-word">${esc(x.value||'')}</td>
+        <td class="dim" style="word-break:break-word;font-size:12px">${esc(x.evidence||'')}</td>
+        <td>${factStatusBadge(x.status)}</td>
+        <td class="dim">${fmtTime(x.updated_at)}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  if(disps.length){
+    out+=`<div class="sec-t">${ic('shield','ic ic-sm')}${t('不适用声明（worker 凭证据关闭）')}（${disps.length}）</div>
+    <div class="tw" style="margin-bottom:var(--sp-3)"><table class="tb">
+      <thead><tr><th style="width:200px">${t('维度 / 面')}</th><th style="width:86px">${t('状态')}</th>
+        <th>${t('理由')}</th><th>${t('证据流量')}</th><th style="width:96px">${t('更新时间')}</th></tr></thead>
+      <tbody>${disps.map(x=>`<tr>
+        <td><code class="mono" style="font-size:12px;word-break:break-all">${esc(x.dimension)}</code></td>
+        <td>${dispStatusBadge(x.status)}</td>
+        <td style="word-break:break-word">${esc(x.reason||'')}</td>
+        <td class="mono dim" style="font-size:11.5px;word-break:break-all">${esc(x.evidence_request||'—')}${x.evidence_status?` <span class="bdg b-plain">${Number(x.evidence_status)||0}</span>`:''}</td>
+        <td class="dim">${fmtTime(x.updated_at)}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  if(derived.length){
+    out+=`<div class="sec-t">${ic('info','ic ic-sm')}${t('语义派生关闭（平台按证据推定）')}（${derived.length}）</div>
+    <div class="alert al-info">${ic('info')}<div>${t('派生关闭 = 该面的全部真实探测失败且无矛盾成功流量，平台据此关闭对应攻击面维度。关闭≠安全 —— 出现矛盾成功流量会自动重开并恢复缺口。')}</div></div>
+    <div class="tw"><table class="tb">
+      <thead><tr><th style="width:200px">${t('维度')}</th><th>${t('来源声明与推定依据')}</th></tr></thead>
+      <tbody>${derived.map(x=>`<tr>
+        <td><code class="mono" style="font-size:12px;word-break:break-all">${esc(x.dimension)}</code></td>
+        <td class="dim" style="word-break:break-word">${esc(x.reason||'')}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  return out+'</div>';
+}
+/* ============================================================
+   过程检索(traces): 面向「同伴 worker 看到了什么」的排查视角。
+   ★ matched 是服务端全量命中数, 展示窗口只是最近 N 条 —— has_more
+     必须明示, 不拿窗口行数冒充全量(与流量/活动同一条诚实原则)。
+   ★ 检索条件经 TRACE_FILTER 保留, SSE/重渲染不吃掉打了一半的关键词。
+   ============================================================ */
+const TRACE_FILTER={q:'',kind:''};
+function paneTraces(){
+  const kinds=['','observation','tool_call','finish','writeback'];
+  const kindOpts=kinds.map(k=>`<option value="${k}" ${TRACE_FILTER.kind===k?'selected':''}>${k===''?t('全部类型'):esc(k)}</option>`).join('');
+  const head=`<div class="row wrap" style="gap:var(--sp-2);margin-bottom:var(--sp-3)">
+      <input class="inp" id="trace-q" style="flex:1;min-width:220px" value="${esc(TRACE_FILTER.q)}"
+        placeholder="${esc(t('搜索过程观察（报错泄露的参数 / 有效的请求形状 / 404 原因…）'))}"
+        oninput="TRACE_FILTER.q=this.value" onkeydown="if(event.key==='Enter')submitTraceSearch()">
+      <select class="inp" id="trace-kind" style="width:150px" onchange="TRACE_FILTER.kind=this.value">${kindOpts}</select>
+      <button class="btn btn-primary" onclick="submitTraceSearch()">${ic('search','ic ic-sm')}${t('检索')}</button>
+    </div>
+    <div class="dim" style="font-size:var(--fs-xs);margin-bottom:var(--sp-3)">${t('检索范围为该任务全部过程留痕（observation / tool_call 等），与 worker 的 search_traces 同源；命中按时间倒序取最近窗口。')}</div>`;
+  const r=CUR.cache.ttraces;
+  if(!r) return `<div class="card-b">${head}<p class="dim">${t('加载中…')}</p></div>`;
+  const items=r.items||[];
+  const matched=Number(r.matched)||0;
+  if(!matched) return `<div class="card-b">${head}${emptyState('search', t('没有命中的过程记录'),
+    t('换个关键词或放宽类型过滤；该任务尚无任何过程留痕时也会显示为空。'))}</div>`;
+  const moreNote=r.has_more?`<div class="alert al-info">${ic('info')}<div>${t('还有更早的命中未展示 —— 可用关键词收窄，或调大显示条数。')}</div></div>`:'';
+  return `<div class="card-b">${head}
+    <div class="sec-t">${t('命中 {n} 条 · 展示最近 {w} 条',{n:num(matched),w:num(items.length)})}</div>
+    ${moreNote}
+    <div class="col" style="gap:var(--sp-2)">${items.map(x=>`
+      <div style="padding:10px var(--sp-3);background:var(--bg-2);border:1px solid var(--bd);border-radius:var(--r-md)">
+        <div class="row wrap" style="gap:var(--sp-2);margin-bottom:4px">
+          <span class="bdg b-plain">${esc(x.kind||'')}</span>
+          ${x.intent_id?`<span class="mono dim" style="font-size:11px">${t('意图')} ${esc(String(x.intent_id).slice(0,8))}</span>`:''}
+          <span class="dim" style="font-size:var(--fs-xs);margin-left:auto">${fmtTime(x.created_at)}</span></div>
+        ${x.objective?`<div class="dim" style="font-size:var(--fs-xs);margin-bottom:4px;word-break:break-word">${esc(x.objective)}</div>`:''}
+        <pre class="mono" style="font-size:11.5px;white-space:pre-wrap;word-break:break-word;margin:0;max-height:220px;overflow-y:auto">${esc(x.payload||'')}</pre>
+      </div>`).join('')}</div>
+  </div>`;
+}
+async function loadTaskTraces(){
+  const tid=CUR.taskId; if(!tid) return;
+  const p=new URLSearchParams();
+  if(TRACE_FILTER.q) p.set('q',TRACE_FILTER.q);
+  if(TRACE_FILTER.kind) p.set('kind',TRACE_FILTER.kind);
+  p.set('limit','50');
+  try{
+    const r=await api(`/api/tasks/${tid}/traces?${p.toString()}`);
+    CUR.cache.ttraces=r||{items:[],matched:0,has_more:false};
+    if(CUR.taskTab==='traces') renderTaskPane();
+  }catch(e){ toast(t('过程检索失败：{msg}',{msg:e.message}),'err'); }
+}
+async function submitTraceSearch(){
+  const qEl=$('#trace-q'), kEl=$('#trace-kind');
+  if(qEl) TRACE_FILTER.q=String(qEl.value||'').trim();
+  if(kEl) TRACE_FILTER.kind=String(kEl.value||'');
+  delete CUR.cache.ttraces;
+  await loadTaskTraces();
 }
 function paneIntents(){
   const its=CUR.cache.intents||[];

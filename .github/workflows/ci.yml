@@ -48,6 +48,8 @@ jobs:
         run: node --test web/index_handoff_test.cjs
       - name: Noise governor frontend contract
         run: node --test web/index_noise_test.cjs
+      - name: Facts/dispositions/traces frontend contract
+        run: node --test web/index_facts_test.cjs
       - name: Schema consistency
         run: cmp db/schema.sql server/schema.sql
       - name: Shell syntax

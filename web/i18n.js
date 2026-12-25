@@ -870,4 +870,45 @@ window.I18N_EN = {
   "{n} 节点 · {m} 条关系（全部来自真实数据）": "{n} nodes · {m} relations (all derived from real data)",
   "点击漏洞节点打开证据抽屉；点击证据节点查看原始请求响应。":
     "Click a finding node to open its evidence drawer; click an evidence node to view the raw request/response.",
+  // ---- facts / dispositions / traces panes (#184) ----
+  "事实与声明": "Facts & Dispositions",
+  "过程检索": "Trace Search",
+  "暂无事实与声明": "No facts or dispositions yet",
+  "worker 确立的事实（凭据 / 会话 / 角色）、凭证据关闭的不适用声明与平台语义派生关闭都会出现在这里，全部可审。":
+    "Facts established by workers (credentials / sessions / roles), evidence-backed not-applicable dispositions and platform-derived closures all appear here, fully auditable.",
+  "{n} 条意图挂起等待前置事实": "{n} intents waiting on prerequisite facts",
+  "planner 会优先派发确立缺失事实的意图，事实落地后挂起意图自动续跑。":
+    "The planner dispatches intents that establish the missing facts first; waiting intents resume automatically once facts land.",
+  "事实链": "Fact chain",
+  "事实键": "Fact key",
+  "值": "Value",
+  "证据": "Evidence",
+  "状态": "Status",
+  "更新时间": "Updated",
+  "已确立": "Established",
+  "已失效": "Invalidated",
+  "不适用声明（worker 凭证据关闭）": "Not-applicable dispositions (evidence-backed closures)",
+  "不适用": "Not applicable",
+  "已重开": "Reopened",
+  "维度 / 面": "Dimension / surface",
+  "维度": "Dimension",
+  "理由": "Reason",
+  "证据流量": "Evidence traffic",
+  "语义派生关闭（平台按证据推定）": "Derived closures (platform inference from evidence)",
+  "来源声明与推定依据": "Source disposition & inference basis",
+  "派生关闭 = 该面的全部真实探测失败且无矛盾成功流量，平台据此关闭对应攻击面维度。关闭≠安全 —— 出现矛盾成功流量会自动重开并恢复缺口。":
+    "Derived closure = every real probe on this surface failed with no contradicting success traffic, so the platform closes the mapped attack-surface dimension. Closed ≠ safe — contradicting success traffic reopens it and restores the gap automatically.",
+  "全部类型": "All kinds",
+  "检索": "Search",
+  "搜索过程观察（报错泄露的参数 / 有效的请求形状 / 404 原因…）":
+    "Search process observations (params leaked in errors / request shapes that worked / why a path 404s…)",
+  "检索范围为该任务全部过程留痕（observation / tool_call 等），与 worker 的 search_traces 同源；命中按时间倒序取最近窗口。":
+    "Searches all process traces of this task (observation / tool_call etc.), same source as the workers' search_traces; matches are returned newest-first in a bounded window.",
+  "命中 {n} 条 · 展示最近 {w} 条": "{n} matches · showing latest {w}",
+  "还有更早的命中未展示 —— 可用关键词收窄，或调大显示条数。":
+    "Older matches are not shown — narrow with keywords or increase the window size.",
+  "没有命中的过程记录": "No matching process traces",
+  "换个关键词或放宽类型过滤；该任务尚无任何过程留痕时也会显示为空。":
+    "Try different keywords or relax the kind filter; this also shows empty when the task has no process traces yet.",
+  "过程检索失败：{msg}": "Trace search failed: {msg}",
 };

@@ -715,9 +715,28 @@ func (s *Server) modelSituation(ctx context.Context, taskID string) string {
 		sb.WriteString("MISSING ROLE CREDENTIALS: " + strings.Join(missing, ", ") + ". Request these specific roles from the user; do not guess or reuse another role's credentials. Record role binding in model-role.credentials or credential.meta.role. Until supplied, preserve missing-role gaps and report partial coverage.\n")
 	}
 	if len(m.Gaps) > 0 {
-		sb.WriteString("Capability gaps (NOT negative results — these surfaces are UNTESTABLE until the gap is closed; report them as gaps, never as safe):\n")
+		// ★ 遗留修复②: 对照事实链刷新 —— 已解决的缺口不再宣称 UNTESTABLE,
+		// 单列呈现(原始声明保留可审), 防终态文案与 planner 认知陈旧。
+		corpus := s.factCorpus(ctx, taskID)
+		var open, resolved []string
 		for _, g := range m.Gaps {
-			sb.WriteString("  - " + g + "\n")
+			if gapResolvedByFacts(g, corpus) {
+				resolved = append(resolved, g)
+			} else {
+				open = append(open, g)
+			}
+		}
+		if len(open) > 0 {
+			sb.WriteString("Capability gaps (NOT negative results — these surfaces are UNTESTABLE until the gap is closed; report them as gaps, never as safe):\n")
+			for _, g := range open {
+				sb.WriteString("  - " + g + "\n")
+			}
+		}
+		if len(resolved) > 0 {
+			sb.WriteString("Resolved capability gaps (established facts closed these — no longer untestable):\n")
+			for _, g := range resolved {
+				sb.WriteString("  - " + g + "\n")
+			}
 		}
 	}
 	return sb.String()

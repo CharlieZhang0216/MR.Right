@@ -6,6 +6,7 @@ Mr.Right is experimental software for authorized security testing. These maintai
 |---|---|
 | [Getting started](GETTING_STARTED.md) | Local prerequisites, startup, credentials, optional synthetic evaluation, backup and restore |
 | [Architecture](ARCHITECTURE.md) | Components, trust boundaries, evidence semantics, migration and remaining work |
+| [Architecture decisions](adr/README.md) | Published ADRs: intent attribution, operator handoff, noise governor, semantic closure |
 | [Release checklist](RELEASE_CHECKLIST.md) | Verification records, data authorization and owner-controlled publication decisions |
 | [Contributing](../CONTRIBUTING.md) | No-secret checks, isolated PostgreSQL tests and review expectations |
 | [Security policy](../SECURITY.md) | Confidential vulnerability reporting and deployment precautions |

@@ -91,6 +91,9 @@ type reportCoverage struct {
 	Blocked             []string `json:"blocked"`
 	Unexplored          []string `json:"unexplored"`
 	ZeroTrafficSurfaces []string `json:"zero_traffic_surfaces"`
+	// ★ not-applicable(凭证据关闭, ≠安全): 原始声明与语义派生关闭。
+	// 派生条目带 "derived from surface:/…" 溯源, 报告单列呈现不黑箱。
+	NotApplicable []string `json:"not_applicable,omitempty"`
 	// ★ ADR-016 模块口径(与维度口径并列): 对应用模型计算的真实触达。
 	// 维度关键词全绿但整模块未触达时, 报告如实呈现模块缺口 —— 不再自欺。
 	ModulesTouched   []string `json:"modules_touched,omitempty"`
@@ -182,6 +185,7 @@ type reportLabels struct {
 	ConfirmedNote, NegativeNote, ReviewNote                              string
 	ContradictedAlert                                                    string
 	CovCovered, CovBlocked, CovUnexplored, CovZeroSurface, CovNone       string
+	CovNA, CovNANote                                                     string
 	CovNote                                                              string
 	CovModTouched, CovModUntouched, CovModGap, CovPlan, CovModNote       string
 	CostRole, CostPrompt, CostCompletion, CostCalls, CostTotal, CostNone string
@@ -229,6 +233,8 @@ var labelsZH = reportLabels{
 	ReviewNote:        "以下结论存在不确定性：阴性结论与流量留痕矛盾（contradicted），或证据未经双层校验（unverified）。采信前请人工复核/重测。",
 	ContradictedAlert: "⚠ 重测告警：{n} 条「已验证安全」的阴性结论与 egress 流量留痕矛盾（同端点存在成功写请求），相关攻击面可能实际失守，已列入待复核区，建议优先重测。",
 	CovCovered:        "已覆盖", CovBlocked: "被门槛阻塞", CovUnexplored: "未触达", CovZeroSurface: "零流量业务面",
+	CovNA:         "不适用（凭证据关闭）",
+	CovNANote:     "不适用 = 目标上不存在该攻击面（真实流量证据支撑），不是「已验证安全」；后续出现矛盾流量会自动重开。标注 derived from 的条目为平台按业务面词形语义派生的关闭，来源声明一并列出可审。",
 	CovNone:       "无覆盖度数据（任务未产生意图/资产）。",
 	CovNote:       "覆盖判定与 planner 收敛判定同源：关键词命中且无阻塞门槛 = 已覆盖；被前置门槛挡住 ≠ 已验证安全；零流量业务面 = 前端引用但真实流量从未触达的硬缺口。",
 	CovModTouched: "已触达模块", CovModUntouched: "未触达模块", CovModGap: "不可测模块（缺凭据）",
@@ -317,6 +323,8 @@ var labelsEN = reportLabels{
 	ReviewNote:        "These claims carry uncertainty: negative results contradicted by the egress log, or evidence not checked by dual-layer validation. Review / re-test manually before trusting.",
 	ContradictedAlert: "⚠ Re-test alert: {n} negative claim(s) of \"verified secure\" are contradicted by the egress traffic log (successful writes to the same endpoints). Those surfaces may actually be exposed — listed under Needs review; re-test first.",
 	CovCovered:        "Covered", CovBlocked: "Blocked by gates", CovUnexplored: "Unexplored", CovZeroSurface: "Zero-traffic surfaces",
+	CovNA:         "Not applicable (evidence-backed closure)",
+	CovNANote:     "Not applicable = the surface does not exist on the target (backed by real traffic evidence) — NOT 'verified secure'; contradicting traffic reopens it automatically. Entries marked 'derived from' are platform-derived closures from business-surface semantics; the source declaration is listed for audit.",
 	CovNone:       "No coverage data (task produced no intents/assets).",
 	CovNote:       "Coverage uses the same criteria as the planner's convergence check: keyword hit without a blocking gate = covered; blocked by a precondition gate ≠ verified secure; zero-traffic surface = referenced by the frontend but never touched by real traffic (hard gap).",
 	CovModTouched: "Modules touched", CovModUntouched: "Modules untouched", CovModGap: "Untestable modules (missing credentials)",
@@ -446,6 +454,11 @@ func (s *Server) buildReport(ctx context.Context, taskID string, redact bool) (*
 	// ★ 覆盖度: 复用 planner 的 coverageSplit(同一判定核心, 不另造口径)。
 	gaps, covered := s.coverageSplit(ctx, taskID)
 	rd.Coverage.Covered = covered
+	// ★ not-applicable 单列(关闭≠安全): 原始声明+语义派生都如实呈现。
+	for d, reason := range s.activeDispositions(ctx, taskID) {
+		rd.Coverage.NotApplicable = append(rd.Coverage.NotApplicable, d+" — "+truncateStr(reason, 200))
+	}
+	sort.Strings(rd.Coverage.NotApplicable)
 	for _, g := range gaps {
 		switch {
 		case strings.HasPrefix(g, "surface:"):
@@ -1447,7 +1460,7 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	// 5. 攻击面覆盖度
 	w("## 5. %s\n\n", L.SecCoverage)
 	cov := rd.Coverage
-	if len(cov.Covered)+len(cov.Blocked)+len(cov.Unexplored)+len(cov.ZeroTrafficSurfaces) == 0 {
+	if len(cov.Covered)+len(cov.Blocked)+len(cov.Unexplored)+len(cov.ZeroTrafficSurfaces)+len(cov.NotApplicable) == 0 {
 		w("%s\n\n", L.CovNone)
 	} else {
 		w("| %s | %s |\n|---|---|\n", zhLabel(zh, "状态", "State"), zhLabel(zh, "维度", "Dimensions"))
@@ -1463,6 +1476,9 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		if len(cov.ZeroTrafficSurfaces) > 0 {
 			w("| ⚠ %s | %s |\n", L.CovZeroSurface, strings.Join(cov.ZeroTrafficSurfaces, ", "))
 		}
+		if len(cov.NotApplicable) > 0 {
+			w("| ⊘ %s | %s |\n", L.CovNA, mdEscape(strings.Join(cov.NotApplicable, "; ")))
+		}
 		// ★ ADR-016 模块口径(与维度口径并列呈现)
 		if len(cov.ModulesTouched) > 0 {
 			w("| ✓ %s | %s |\n", L.CovModTouched, strings.Join(cov.ModulesTouched, ", "))
@@ -1477,6 +1493,9 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 			w("| ◔ %s | %d/%d |\n", L.CovPlan, cov.TestPlanTested, cov.TestPlanCells)
 		}
 		w("\n> %s\n\n", L.CovNote)
+		if len(cov.NotApplicable) > 0 {
+			w("> %s\n\n", L.CovNANote)
+		}
 		if len(cov.ModulesTouched)+len(cov.ModulesUntouched)+len(cov.ModulesGap) > 0 {
 			w("> %s\n\n", L.CovModNote)
 		}
@@ -1856,7 +1875,7 @@ font-size:13px;cursor:pointer}
 	// 5. 攻击面覆盖度
 	w(`<h2>5. %s</h2>`, e(L.SecCoverage))
 	cov := rd.Coverage
-	if len(cov.Covered)+len(cov.Blocked)+len(cov.Unexplored)+len(cov.ZeroTrafficSurfaces) == 0 {
+	if len(cov.Covered)+len(cov.Blocked)+len(cov.Unexplored)+len(cov.ZeroTrafficSurfaces)+len(cov.NotApplicable) == 0 {
 		w(`<p class="sub">%s</p>`, e(L.CovNone))
 	} else {
 		w(`<table><tr><th style="width:170px">%s</th><th>%s</th></tr>`,
@@ -1873,6 +1892,9 @@ font-size:13px;cursor:pointer}
 		if len(cov.ZeroTrafficSurfaces) > 0 {
 			w(`<tr><td><span class="trust err">⚠ %s</span></td><td><code>%s</code></td></tr>`, e(L.CovZeroSurface), e(strings.Join(cov.ZeroTrafficSurfaces, "</code> <code>")))
 		}
+		if len(cov.NotApplicable) > 0 {
+			w(`<tr><td><span class="trust">⊘ %s</span></td><td class="sub">%s</td></tr>`, e(L.CovNA), e(strings.Join(cov.NotApplicable, "; ")))
+		}
 		// ★ ADR-016 模块口径(与维度口径并列呈现)
 		if len(cov.ModulesTouched) > 0 {
 			w(`<tr><td><span class="trust ok">✓ %s</span></td><td>%s</td></tr>`, e(L.CovModTouched), e(strings.Join(cov.ModulesTouched, ", ")))
@@ -1887,6 +1909,9 @@ font-size:13px;cursor:pointer}
 			w(`<tr><td><span class="trust">◔ %s</span></td><td>%d/%d</td></tr>`, e(L.CovPlan), cov.TestPlanTested, cov.TestPlanCells)
 		}
 		w(`</table><p class="sub">%s</p>`, e(L.CovNote))
+		if len(cov.NotApplicable) > 0 {
+			w(`<p class="sub">%s</p>`, e(L.CovNANote))
+		}
 		if len(cov.ModulesTouched)+len(cov.ModulesUntouched)+len(cov.ModulesGap) > 0 {
 			w(`<p class="sub">%s</p>`, e(L.CovModNote))
 		}

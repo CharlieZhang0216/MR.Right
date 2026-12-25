@@ -20,10 +20,10 @@ This is experimental software, not a production security assurance service. A fi
 
 | Area | Current capability |
 |---|---|
-| Planning | Application modeling and module-by-dimension test planning |
-| Execution | Containerized runners, task-scoped egress checks, command prechecks and approval records |
-| Evidence | Runner self-checks and separate egress-derived corroboration, subject to visibility and attribution limits |
-| Review | Bilingual console and HTML, Markdown, and JSON reports |
+| Planning | Application modeling and module-by-dimension test planning; fact-driven intent chains with evidence-backed applicability closures |
+| Execution | Containerized runners, task-scoped egress checks, command prechecks and approval records; operator handoff for credentials/MFA/scope questions; optional per-task noise profiles |
+| Evidence | Runner self-checks and separate egress-derived corroboration with intent-level traffic attribution, subject to visibility and attribution limits |
+| Review | Bilingual console (facts/dispositions audit and process-trace search included) and HTML, Markdown, and JSON reports |
 
 Runners are untrusted. The server and its Docker socket are trusted, high-privilege components. Existing controls do not guarantee that every command obeys approval, every event is delivered, or a compromised runner cannot disclose task data. See the maintained [architecture and limitations](docs/ARCHITECTURE.md).
 

@@ -4,6 +4,18 @@ This file records reviewed changes, not inferred release dates or acceptance res
 
 ## Unreleased
 
+### Execution coordination (intent attribution, operator handoff, noise governor)
+
+Traffic now carries intent-level attribution from an authenticated proxy identity (`taskID.intentID`) injected into runner bash children; the server accepts an explicit intent only when it belongs to the same task, attributes precisely under a single active intent, and leaves attribution honestly empty under parallelism instead of guessing (ADR-017). `ask_operator` gives workers a free-text question channel with a 30-minute window; skip/expiry are honest downgrades (surface not covered, never a fabricated answer), and questions/answers enter the audit chain (ADR-018). A per-task noise governor enforces explicit `relaxed` (default, zero regression) / `moderate` / `strict` egress profiles with FIFO queueing, capped waits, 429/503-only backoff and honest `throttle_wait_ms` annotations (ADR-019).
+
+### Coverage semantics (semantic closure, fact-refreshed gaps)
+
+A surface whose real probes all failed, with no contradicting success traffic anywhere in the task, derives closure of mapped attack-surface dimensions via a fixed word-form table; any contradicting 2xx revokes the derivation and restores the gap. Derived closures keep `derived from …` provenance and are listed separately from worker-written dispositions in the API, console and reports, with an explicit "closed ≠ safe" note. Explicit plan/model gaps are filtered at consumption time only when a single established fact line closes them; original declarations remain auditable and fact invalidation resurrects the gap (ADR-020). These are deterministic server-side mechanisms with no LLM judgment and no target-specific cases.
+
+### Console audit surfaces
+
+New per-task tabs: facts & dispositions (fact chain including invalidated facts, waiting intents with missing requirements, evidence-backed dispositions, separate derived-closure section) and trace search (same corpus as workers' `search_traces`, full match count versus displayed window, drafts preserved across refreshes). All worker-controlled text is escaped; frontend contracts and the i18n coverage gate cover the new surfaces.
+
 ### Documentation
 
 The English and Simplified Chinese READMEs now describe an experimental platform for authorized testing and link maintained operating, architecture and release guides. Contributor and security reporting guidance distinguish no-secret code regressions from optional isolated PostgreSQL tests and paid synthetic LLM Evals. Issue and pull request templates request redacted, reproducible information without soliciting sensitive public evidence.

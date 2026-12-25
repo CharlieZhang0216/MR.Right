@@ -68,6 +68,16 @@ Coverage is dimension-specific. For example, authorization testing needs meaning
 
 P0 regressions exercise selected parsing, attribution, coverage, provenance, deduplication, bootstrap and UI contracts. They are not end-to-end production security acceptance, business-safety acceptance or detection-rate acceptance. Authorized synthetic LLM Evals remain separate and subject to nondeterminism, scoring limits, missing observations and human review; CI does not run them.
 
+## Execution coordination and audit surfaces
+
+| Mechanism | Contract and limitation |
+|---|---|
+| Intent traffic attribution ([ADR-017](adr/0017-intent-traffic-attribution.md)) | Runner bash children carry an authenticated `taskID.intentID` proxy identity; egress reports the intent with each observation and the server accepts it only for intents of the same task. Without explicit identity: one active intent attributes precisely, multiple active intents leave attribution empty rather than guessing. Attribution is an audit aid, not proof of execution binding |
+| Operator handoff ([ADR-018](adr/0018-operator-handoff.md)) | `ask_operator` questions wait up to 30 minutes; `skipped`/`expired` are honest downgrades (surface marked not covered, never a fabricated answer). Questions and answers enter the audit chain; the console shows all four states and keeps drafts across refreshes |
+| Noise governor ([ADR-019](adr/0019-noise-governor.md)) | Per-task egress throttling with explicit `relaxed` (default, pass-through) / `moderate` / `strict` profiles. Over-limit requests queue with a capped wait and are forwarded with an honest annotation, never dropped. Only 429/503 trigger platform backoff; other 4xx remain test results. `throttle_wait_ms` is platform waiting, not target defense and not `denied` |
+| Facts and dispositions console | Per-task tabs expose the fact chain (including invalidated facts), waiting intents with their missing requirements, worker-written not-applicable dispositions with evidence traffic, and platform-derived closures in a separate provenance section. A trace-search tab queries the same process corpus workers use (`search_traces`), showing full match counts versus the displayed window |
+| Semantic closure and gap refresh ([ADR-020](adr/0020-fact-semantics-closure.md)) | A surface whose real probes all failed, with no contradicting success traffic, derives closure of mapped attack-surface dimensions; any contradicting 2xx revokes it. Explicit plan/model gaps are filtered at consumption time only when a single established fact line closes them; original declarations stay auditable and invalidation resurrects the gap. Closed ≠ safe |
+
 ## Migration and coordinated rollout
 
 The first traffic-source migration marks pre-existing traffic as `legacy` and withdraws old traffic-derived `corroborated`/`contradicted` judgments and their contradiction notes. This does not alter finding narrative/evidence text or runner `verified`, and does not delete historical traffic. A later idempotent migration run must not withdraw new egress-derived judgments again. Consumers must allow unknown corroboration rather than interpreting a reset as a new safety verdict.
@@ -81,7 +91,7 @@ Before rollout, preserve a database backup and sensitive deployment configuratio
 | Task credentials and approval enforcement | Strengthen task-bound credential issuance and validation, and server-side linkage of precheck/approval to actual execution; current records do not establish that every action was authorized |
 | Traffic delivery | Improve reliable reporting, retries, acknowledgement, ordering and loss accounting; a missing record may be transport loss rather than absence of activity |
 | Opaque TLS | CONNECT/SOCKS tunnels can hide HTTP requests and responses; do not credit body-level coverage or exploit proof from opaque transport alone |
-| Intent attribution | Tighten intent time-window and execution-bound binding; task/intent identifiers and a completed intent alone may not prove the request belongs to the intended execution |
+| Intent attribution | Explicit authenticated attribution is in place ([ADR-017](adr/0017-intent-traffic-attribution.md)); execution-bound binding remains open — task/intent identifiers and a completed intent alone may not prove the request belongs to the intended execution |
 | Plaintext CONNECT with bodies | Address parsing and request/response binding for body-bearing plaintext HTTP carried through CONNECT; current visibility/binding must not be treated as complete |
 | Independent acceptance | Production hardening and detection distributions require separate authorized validation; P0 passes and a synthetic score do not replace it |
 
