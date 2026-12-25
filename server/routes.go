@@ -50,6 +50,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}", s.requireAuth(s.getTask))
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.requireAuth(s.controlTask))
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.requireAuth(s.deleteTask))
+	// ★ #201 归档: 软标记隔离演示/测试任务, 数据与审计链保留
+	mux.HandleFunc("POST /api/tasks/{id}/archive", s.requireAuth(s.archiveTask))
 	mux.HandleFunc("GET /api/tasks/{id}/activity", s.requireAuth(s.taskActivity))
 	mux.HandleFunc("GET /api/tasks/{id}/traces", s.requireAuth(s.taskTraces))
 	mux.HandleFunc("GET /api/tasks/{id}/facts", s.requireAuth(s.taskFactsAPI))

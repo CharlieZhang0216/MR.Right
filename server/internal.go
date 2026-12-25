@@ -134,10 +134,11 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var taskID, objective, target, goal, mode, taskStatus string
 	var scopeB, reqB []byte
+	var archivedAt *time.Time
 	err = s.pool.QueryRow(ctx, `
-		SELECT i.task_id, i.objective, i.target, t.goal, t.scope, i.mode, i.requires, t.status
+		SELECT i.task_id, i.objective, i.target, t.goal, t.scope, i.mode, i.requires, t.status, t.archived_at
 		FROM intents i JOIN tasks t ON t.id=i.task_id WHERE i.id=$1`, req.IntentID).
-		Scan(&taskID, &objective, &target, &goal, &scopeB, &mode, &reqB, &taskStatus)
+		Scan(&taskID, &objective, &target, &goal, &scopeB, &mode, &reqB, &taskStatus, &archivedAt)
 	if err != nil {
 		writeErr(w, 404, "intent not found")
 		return
@@ -146,6 +147,12 @@ func (s *Server) internalClaim(w http.ResponseWriter, r *http.Request) {
 	// 照常跑完写回)。409 而非 404 —— 意图存在, resume 后可续。
 	if taskStatus == "paused" {
 		writeErr(w, 409, "task is paused; resume to claim new intents")
+		return
+	}
+	// ★ #201 归档闸(与 paused 同层): 已归档任务的意图不可领取 ——
+	// 遗留 pending 意图(如重测排队)不得让归档任务悄悄复活出网。
+	if archivedAt != nil {
+		writeErr(w, 409, "task is archived; unarchive to claim intents")
 		return
 	}
 	// ★ 事实驱动攻击链(P0): 前置事实未全部就绪的意图不可领取 ——

@@ -149,12 +149,34 @@ type reportData struct {
 	Confirmed []reportFinding `json:"confirmed"`
 	Negative  []reportFinding `json:"negative"`
 	Review    []reportFinding `json:"review"`
+	// ★ #204 人工驳回区: false_positive 不进确认/待复核, 但保留在报告中
+	// 可审计(驳回不是删除)。人工确认(confirmed)优先于机器验证信号。
+	Dismissed []reportFinding `json:"dismissed,omitempty"`
 	// NegativeCount/ReviewCount 供摘要 KPI; SevCount 仍为全量分布。
 	ConfirmedSev map[string]int `json:"confirmed_sev_count"`
 	Redacted     bool           `json:"redacted"`
 	// ★ 数据层双语(2026-11-30): lang=en 时未译成功的字符串条数。
 	// 0=全译或本就无中文; >0 时渲染层显式标注, 绝不静默混排。
 	Untranslated int `json:"untranslated,omitempty"`
+
+	// ★ 展示层派生字段(#199/#200/#202): 与 HTML/MD 同一口径, JSON 消费方
+	// (客户系统/自动化)拿到的摘要叙事、终态结论与报告编号不再需要自行
+	// 拼装。Result 原文保留(result_raw), result 字段为展示口径。
+	SummaryNarrative string `json:"summary_narrative,omitempty"`
+	ResultRaw        string `json:"result_raw,omitempty"`
+	ReportNumber     string `json:"report_number,omitempty"`
+}
+
+// applyDisplayFields: 导出前统一计算展示层派生字段(三格式一致, #199)。
+// 在数据层翻译之后调用 —— 叙事基于已翻译的 finding 标题, EN 报告零 CJK。
+func applyDisplayFields(rd *reportData, lang string) {
+	zh := lang != "en"
+	rd.SummaryNarrative = summaryNarrative(rd, zh)
+	rd.ReportNumber = reportNumber(rd)
+	if rd.Result != "" {
+		rd.ResultRaw = rd.Result
+		rd.Result = localizeResult(rd.Result, zh)
+	}
 }
 
 var sevOrder = []string{"critical", "high", "medium", "low", "info"}
@@ -193,6 +215,7 @@ type reportLabels struct {
 	AuthzNoteL, AuthzAcked, AuthzMissing                                 string
 	ConfirmedL, NegativeL, ReviewL                                       string
 	ConfirmedNote, NegativeNote, ReviewNote                              string
+	DismissedL, DismissedNote                                            string
 	ContradictedAlert                                                    string
 	CovCovered, CovBlocked, CovUnexplored, CovZeroSurface, CovNone       string
 	CovNA, CovNANote                                                     string
@@ -243,7 +266,9 @@ var labelsZH = reportLabels{
 	AuthzNoteL: "授权依据 / 工单号", AuthzAcked: "授权确认时间",
 	AuthzMissing: "未登记授权依据 —— 对外交付前请补录授权说明/工单号（建任务时填写）。",
 	ConfirmedL:   "确认漏洞", NegativeL: "阴性结论（已测未破）", ReviewL: "待复核",
-	ConfirmedNote:     "以下发现经执行器验证或控制面流量佐证，计入整体风险定级。",
+	DismissedL:        "已驳回（人工复核判定误报）",
+	DismissedNote:     "以下发现经人工复核判定为误报，不计入风险定级；保留原文与证据供审计追溯，可在控制台恢复待处理。",
+	ConfirmedNote:     "以下发现经执行器验证、控制面流量佐证或人工确认，计入整体风险定级。",
 	NegativeNote:      "以下为「已测试、未发现可利用漏洞」的阴性结论，作为覆盖佐证呈现，不计入风险定级；标注「与流量矛盾」者已移入待复核区。",
 	ReviewNote:        "以下结论存在不确定性：阴性结论与流量留痕矛盾（contradicted），或证据未经双层校验（unverified）。采信前请人工复核/重测。",
 	ContradictedAlert: "⚠ 重测告警：{n} 条「已验证安全」的阴性结论与 egress 流量留痕矛盾（同端点存在成功写请求），相关攻击面可能实际失守，已列入待复核区，建议优先重测。",
@@ -305,6 +330,7 @@ var labelsZH = reportLabels{
 		"created": "待启动", "running": "运行中", "done": "已完成", "stopped": "已停止", "failed": "失败",
 		// finding 状态
 		"open": "待处理", "rejected": "已驳回", "fixed": "已修复", "accepted": "已接受",
+		"confirmed": "已确认（人工）", "false_positive": "已驳回（误报）",
 		// approval 状态(此前裸英文直接漏进中英文报告)
 		"pending": "待审批", "approved": "已批准", "denied": "已拒绝", "expired": "已超时",
 	},
@@ -340,7 +366,9 @@ var labelsEN = reportLabels{
 	AuthzNoteL: "Authorization ref / ticket", AuthzAcked: "Authorization acknowledged",
 	AuthzMissing: "No authorization reference on file — record the authorization note / ticket ID before external delivery.",
 	ConfirmedL:   "Confirmed vulnerabilities", NegativeL: "Negative results (tested, not exploitable)", ReviewL: "Needs review",
-	ConfirmedNote:     "Findings below are executor-verified or corroborated by control-plane traffic; they drive the overall risk rating.",
+	DismissedL:        "Dismissed (human-reviewed false positives)",
+	DismissedNote:     "Findings below were judged false positives by human review; excluded from the risk rating. Original claims and evidence are kept for audit and can be reopened in the console.",
+	ConfirmedNote:     "Findings below are executor-verified, corroborated by control-plane traffic, or confirmed by human review; they drive the overall risk rating.",
 	NegativeNote:      "Negative results below document tests that found no exploitable vulnerability. They are coverage evidence, not risk items; claims contradicted by traffic are moved to the review section.",
 	ReviewNote:        "These claims carry uncertainty: negative results contradicted by the egress log, or evidence not checked by dual-layer validation. Review / re-test manually before trusting.",
 	ContradictedAlert: "⚠ Re-test alert: {n} negative claim(s) of \"verified secure\" are contradicted by the egress traffic log (successful writes to the same endpoints). Those surfaces may actually be exposed — listed under Needs review; re-test first.",
@@ -401,6 +429,7 @@ var labelsEN = reportLabels{
 	StatusMap: map[string]string{
 		"created": "Created", "running": "Running", "done": "Done", "stopped": "Stopped", "failed": "Failed",
 		"open": "Open", "rejected": "Rejected", "fixed": "Fixed", "accepted": "Accepted",
+		"confirmed": "Confirmed (human)", "false_positive": "Dismissed (false positive)",
 		"pending": "Pending", "approved": "Approved", "denied": "Denied", "expired": "Expired",
 	},
 	DeciderMap: map[string]string{"approval-memory": "auto-approved (memory)", "task-preauth": "auto-approved (task preauthorization)"},
@@ -645,6 +674,7 @@ func redactReportData(rd *reportData, secrets map[string]struct{}) {
 	rd.Confirmed = rebuild(rd.Confirmed)
 	rd.Negative = rebuild(rd.Negative)
 	rd.Review = rebuild(rd.Review)
+	rd.Dismissed = rebuild(rd.Dismissed) // ★ #204: 驳回分区同口径脱敏, 防明文凭据泄漏
 }
 
 // ---------- HTTP handler ----------
@@ -676,6 +706,9 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 		s.translateReportData(tctx, rd)
 		tcancel()
 	}
+	// ★ #199: 三格式统一展示口径(叙事/终态中文化/报告编号)。在翻译之后
+	// 计算 —— EN 叙事基于已译标题; HTML/MD 渲染层对已本地化文本幂等。
+	applyDisplayFields(rd, lang)
 
 	slug := sanitizeFilename(rd.Title)
 	if slug == "" {
@@ -1170,10 +1203,17 @@ func isInconclusiveFinding(f reportFinding) bool {
 // contradicted 优先(矛盾即待复核) → negative 措辞(明确"已测未破"压过
 // inconclusive 的历史引用) → inconclusive 未定论 → 未验证 → confirmed。
 func partitionFindings(rd *reportData) {
-	rd.Confirmed, rd.Negative, rd.Review = nil, nil, nil
+	rd.Confirmed, rd.Negative, rd.Review, rd.Dismissed = nil, nil, nil, nil
 	rd.ConfirmedSev = map[string]int{}
 	for _, f := range rd.Findings {
 		switch {
+		// ★ #204 人工裁决优先: 驳回 → 独立审计区(不抬风险, 不混待复核);
+		// 人工确认 → 确认区(即使机器未验证 —— 判定权在人, 机器信号是辅助)。
+		case f.Status == "false_positive" || f.Status == "rejected":
+			rd.Dismissed = append(rd.Dismissed, f)
+		case f.Status == "confirmed" && !f.Contradicted && !isNegativeFinding(f):
+			rd.Confirmed = append(rd.Confirmed, f)
+			rd.ConfirmedSev[strings.ToLower(f.Severity)]++
 		case f.Contradicted:
 			rd.Review = append(rd.Review, f)
 		case isNegativeFinding(f):
@@ -1389,17 +1429,24 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		w("| **%s** | %s |\n", L.AuthzAcked, rd.AcknowledgedAt.Format(timeFmt))
 	}
 	w("\n")
+	// ★ #199: 原始任务指令留档(审计可查, 不进摘要)。
+	if rd.Goal != "" {
+		w("**%s**%s\n\n```\n%s\n```\n\n",
+			zhLabel(zh, "原始任务指令（审计留档）", "Original task instructions (audit record)"), colon(zh), rd.Goal)
+	}
 
-	// 2. 执行摘要(三分区口径)
+	// 2. 执行摘要(三分区口径; #199 人话叙事开头, 原始 goal 已在第 1 节留档)
 	w("---\n\n## 2. %s\n\n", L.SecSummary)
-	w("**%s**: %s\n\n", L.Objective, rd.Goal)
-	nConf, nNeg, nRev := len(rd.Confirmed), len(rd.Negative), len(rd.Review)
+	if narr := summaryNarrative(rd, zh); narr != "" {
+		w("**%s**%s%s\n\n", L.SummaryAction, colon(zh), mdEscape(narr))
+	}
+	nConf, nNeg, nRev, nDis := len(rd.Confirmed), len(rd.Negative), len(rd.Review), len(rd.Dismissed)
 	if zh {
-		w("本次评估共记录 **%d 项发现**：确认漏洞 **%d**、阴性结论（已测未破）**%d**、待复核 **%d**。整体风险按确认漏洞定级。\n\n",
-			len(rd.Findings), nConf, nNeg, nRev)
+		w("本次评估共记录 **%d 项发现**：确认漏洞 **%d**、阴性结论（已测未破）**%d**、待复核 **%d**、已驳回 **%d**。整体风险按确认漏洞定级。\n\n",
+			len(rd.Findings), nConf, nNeg, nRev, nDis)
 	} else {
-		w("This assessment recorded **%d finding(s)**: **%d confirmed vulnerabilit(ies)**, **%d negative result(s)** (tested, not exploitable), **%d needing review**. Overall risk is rated on confirmed vulnerabilities only.\n\n",
-			len(rd.Findings), nConf, nNeg, nRev)
+		w("This assessment recorded **%d finding(s)**: **%d confirmed vulnerabilit(ies)**, **%d negative result(s)** (tested, not exploitable), **%d needing review**, **%d dismissed**. Overall risk is rated on confirmed vulnerabilities only.\n\n",
+			len(rd.Findings), nConf, nNeg, nRev, nDis)
 	}
 	if nConf > 0 {
 		parts := []string{}
@@ -1428,11 +1475,8 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 	w("| %s | %d |\n", L.HumanDecisions, len(rd.Approvals))
 	w("| %s | %s |\n\n", zhLabel(zh, "LLM tokens 合计", "Total LLM tokens"), fmtTokens(rd.TotalTokens))
 	if rd.Result != "" {
-		w("**%s**%s%s\n\n", L.PlatformConclusion, colon(zh), rd.Result)
-	}
-	// ★ 人话处置指引(2026-12-25): 先干什么/注意什么/什么没测。
-	if narr := summaryNarrative(rd, zh); narr != "" {
-		w("**%s**%s%s\n\n", L.SummaryAction, colon(zh), mdEscape(narr))
+		// ★ #200: 终态机器口径中文化。
+		w("**%s**%s%s\n\n", L.PlatformConclusion, colon(zh), localizeResult(rd.Result, zh))
 	}
 
 	// 3. 发现汇总(三分区)
@@ -1456,6 +1500,7 @@ func renderMarkdown(rd *reportData, L reportLabels, lang string) string {
 		mdTable(L.ConfirmedL, L.ConfirmedNote, rd.Confirmed)
 		mdTable(L.ReviewL, L.ReviewNote, rd.Review)
 		mdTable(L.NegativeL, L.NegativeNote, rd.Negative)
+		mdTable(L.DismissedL, L.DismissedNote, rd.Dismissed) // #204 人工驳回可审计
 		w("> %s\n\n", L.EvidenceNote)
 	}
 
@@ -1714,11 +1759,26 @@ font-size:12.5px;margin:10px 0}
 .toolbar{max-width:900px;margin:16px auto 0;text-align:right}
 .toolbar button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:8px 18px;
 font-size:13px;cursor:pointer}
+.report-cover{border-bottom:3px solid var(--acc);padding-bottom:20px;margin-bottom:8px}
+.cover-class{display:inline-block;margin:10px 0 2px;padding:3px 12px;border:1px solid var(--crit);
+color:var(--crit);border-radius:4px;font-size:11.5px;font-weight:700;letter-spacing:1px}
+.toc{background:var(--soft);border:1px solid var(--bd);border-radius:8px;padding:14px 22px;margin:18px 0;font-size:13px}
+.toc ol{margin:8px 0 2px 20px;columns:2;column-gap:32px}
+.toc li{margin:3px 0}
+.toc a{color:var(--acc);text-decoration:none}
+.toc a:hover{text-decoration:underline}
+.goal-appendix{margin:12px 0;font-size:13px}
+.goal-appendix summary{cursor:pointer;color:var(--mut)}
+.cat-hint{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:10px;font-size:11px;
+background:#ddf4ff;color:#0969da;border:1px solid #0969da44;white-space:nowrap}
 @media print{
   body{background:#fff}
   .page{box-shadow:none;margin:0;max-width:none;padding:24px 32px;border-radius:0}
   .toolbar{display:none}
   h2{break-after:avoid}
+  .toc{break-inside:avoid}
+  .goal-appendix{display:none}
+  a{color:inherit;text-decoration:none}
 }
 </style></head><body>
 <div class="toolbar"><button onclick="window.print()">🖨 %s</button></div>
@@ -1729,10 +1789,13 @@ font-size:13px;cursor:pointer}
 </div>
 `, lang, e(L.DocTitle), e(rd.Title), zhLabel(zh, "打印 / 存为 PDF", "Print / Save as PDF"), brandMarkSVG)
 
-	// 封面
-	w(`<h1>%s</h1>
+	// 封面(#202): 报告编号/密级/日期 + 目录锚点, 客户交付物形式要素。
+	w(`<div class="report-cover">
+<h1>%s</h1>
 <div class="sub">%s</div>
+<div class="cover-class">%s</div>
 <div class="meta">
+<div><b>%s</b><code>%s</code></div>
 <div><b>%s</b><code>%s</code></div>
 <div><b>%s</b>%s</div>
 <div><b>%s</b>%s</div>
@@ -1740,8 +1803,11 @@ font-size:13px;cursor:pointer}
 <div><b>%s</b>%s</div>
 <div><b>%s</b>%s</div>
 <div style="grid-column:1/-1"><b>%s</b>Mr.Right · %s</div>
+</div>
 </div>`,
 		e(L.ReportTitle), e(rd.Title),
+		zhLabel(zh, "机密 · 仅限授权接收方", "CONFIDENTIAL · authorized recipients only"),
+		e(zhLabel(zh, "报告编号", "Report no.")), e(reportNumber(rd)),
 		e(L.TaskID), e(rd.TaskID),
 		e(L.TaskStatus), e(statusLabel(rd.Status, L)),
 		e(L.TestTarget), e(strings.Join(rd.Scope, ", ")),
@@ -1750,12 +1816,21 @@ font-size:13px;cursor:pointer}
 		e(L.EndTime), rd.UpdatedAt.Format(timeFmt),
 		e(L.GenBy), e(L.Tagline))
 
+	// 目录(#202): 锚点与章节 id 一一对应。
+	sections := []string{L.SecAuthz, L.SecSummary, L.SecFindingsSum, L.SecFindingsDetail,
+		L.SecCoverage, L.SecAssets, L.SecCost, L.SecMethod, L.SecAudit, L.SecDisclaimer}
+	w(`<div class="toc"><b>%s</b><ol>`, zhLabel(zh, "目录", "Contents"))
+	for i, s := range sections {
+		w(`<li><a href="#sec-%d">%s</a></li>`, i+1, e(s))
+	}
+	w(`</ol></div>`)
+
 	if !zh && rd.Untranslated > 0 {
 		w(`<div class="note" style="background:#ffebe9;border-color:#cf222e66;color:#b91c1c">%s</div>`, e(untranslatedNote(rd.Untranslated)))
 	}
 
 	// 1. 授权与范围
-	w(`<h2>1. %s</h2>
+	w(`<h2 id="sec-1">1. %s</h2>
 <div class="meta">
 <div><b>%s</b>%s</div>
 <div><b>%s</b>%s</div>`,
@@ -1771,30 +1846,38 @@ font-size:13px;cursor:pointer}
 		w(`<div><b>%s</b>%s</div>`, e(L.AuthzAcked), rd.AcknowledgedAt.Format(timeFmt))
 	}
 	w(`</div>`)
+	// ★ #199: 原始任务指令(goal)折叠进授权与范围 —— 完整可审计, 不前置污染摘要。
+	if rd.Goal != "" {
+		w(`<details class="goal-appendix"><summary>%s</summary><pre>%s</pre></details>`,
+			e(zhLabel(zh, "原始任务指令（审计留档，点击展开）", "Original task instructions (audit record, click to expand)")),
+			e(rd.Goal))
+	}
 
-	// 2. 执行摘要(三分区口径: KPI 只计确认漏洞)
-	nConf, nNeg, nRev := len(rd.Confirmed), len(rd.Negative), len(rd.Review)
-	w(`<h2>2. %s</h2>
-<p><b>%s%s</b>%s</p>
-<div class="kpis">
+	// 2. 执行摘要(分区口径: KPI 只计确认漏洞; #199 人话叙事开头; #204 驳回计数对账)
+	nConf, nNeg, nRev, nDis := len(rd.Confirmed), len(rd.Negative), len(rd.Review), len(rd.Dismissed)
+	w(`<h2 id="sec-2">2. %s</h2>`, e(L.SecSummary))
+	if narr := summaryNarrative(rd, zh); narr != "" {
+		w(`<div class="note" style="background:#ddf4ff;border-color:#0969da55"><b>%s%s</b>%s</div>`,
+			e(L.SummaryAction), colon(zh), e(narr))
+	}
+	w(`<div class="kpis">
 <div class="kpi"><div class="v" style="color:%s">%s</div><div class="l">%s</div></div>
 <div class="kpi"><div class="v">%d</div><div class="l">%s</div></div>
 <div class="kpi"><div class="v" style="color:var(--crit)">%d</div><div class="l">%s</div></div>
 <div class="kpi"><div class="v">%d</div><div class="l">%s</div></div>
 <div class="kpi"><div class="v">%d</div><div class="l">%s</div></div>
 </div>`,
-		e(L.SecSummary), e(L.Objective), colon(zh), e(rd.Goal),
 		riskColor, e(riskLabel), e(L.RiskLevel),
 		nConf, e(L.ConfirmedL),
 		rd.ConfirmedSev["critical"]+rd.ConfirmedSev["high"], e(L.CritHigh),
 		nRev, e(L.ReviewL),
 		rd.Traffic.Total, e(L.EgressLogged))
 	if zh {
-		w(`<p class="sub">共记录 %d 项发现：确认漏洞 %d · 阴性结论（已测未破）%d · 待复核 %d · LLM tokens %s</p>`,
-			total, nConf, nNeg, nRev, fmtTokens(rd.TotalTokens))
+		w(`<p class="sub">共记录 %d 项发现：确认漏洞 %d · 阴性结论（已测未破）%d · 待复核 %d · 已驳回 %d · LLM tokens %s</p>`,
+			total, nConf, nNeg, nRev, nDis, fmtTokens(rd.TotalTokens))
 	} else {
-		w(`<p class="sub">%d findings recorded: %d confirmed · %d negative (tested, not exploitable) · %d needs review · %s LLM tokens</p>`,
-			total, nConf, nNeg, nRev, fmtTokens(rd.TotalTokens))
+		w(`<p class="sub">%d findings recorded: %d confirmed · %d negative (tested, not exploitable) · %d needs review · %d dismissed · %s LLM tokens</p>`,
+			total, nConf, nNeg, nRev, nDis, fmtTokens(rd.TotalTokens))
 	}
 	// ★ contradicted 摘要级告警
 	nContra := 0
@@ -1831,18 +1914,14 @@ font-size:13px;cursor:pointer}
 		w(`<div>%s</div>`, legend.String())
 	}
 	if rd.Result != "" {
-		w(`<div class="note"><b>%s%s</b>%s</div>`, e(L.PlatformConclusion), colon(zh), e(rd.Result))
-	}
-	// ★ 人话处置指引(2026-12-25)
-	if narr := summaryNarrative(rd, zh); narr != "" {
-		w(`<div class="note" style="background:#ddf4ff;border-color:#0969da55"><b>%s%s</b>%s</div>`,
-			e(L.SummaryAction), colon(zh), e(narr))
+		// ★ #200: 终态机器口径中文化(未知口径原样保留)。
+		w(`<div class="note"><b>%s%s</b>%s</div>`, e(L.PlatformConclusion), colon(zh), e(localizeResult(rd.Result, zh)))
 	}
 
 	hosts := sortedHosts(rd)
 
 	// 3. 发现汇总(三分区)
-	w(`<h2>3. %s</h2>`, e(L.SecFindingsSum))
+	w(`<h2 id="sec-3">3. %s</h2>`, e(L.SecFindingsSum))
 	if total == 0 {
 		w(`<p>%s</p>`, e(L.NoFindings))
 	} else {
@@ -1861,19 +1940,20 @@ font-size:13px;cursor:pointer}
 				case "corroborated", "executor":
 					cls, label = "trust ok", trustShort(f, L)
 				}
-				w(`<tr><td>%d</td><td><span class="badge b-%s">%s</span></td><td>%s</td><td><span class="%s">%s</span></td><td>%s</td></tr>`,
-					i+1, e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), e(f.Title), cls, e(label), e(statusLabel(f.Status, L)))
+				w(`<tr><td>%d</td><td><span class="badge b-%s">%s</span></td><td>%s%s</td><td><span class="%s">%s</span></td><td>%s</td></tr>`,
+					i+1, e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), e(f.Title), titleHintHTML(f.Title, zh), cls, e(label), e(statusLabel(f.Status, L)))
 			}
 			w(`</table>`)
 		}
 		htmlTable(L.ConfirmedL, L.ConfirmedNote, rd.Confirmed)
 		htmlTable(L.ReviewL, L.ReviewNote, rd.Review)
 		htmlTable(L.NegativeL, L.NegativeNote, rd.Negative)
+		htmlTable(L.DismissedL, L.DismissedNote, rd.Dismissed) // #204 人工驳回可审计
 		w(`<p class="sub">%s</p>`, e(L.EvidenceNote))
 	}
 
 	// 4. 详情(确认漏洞 + 待复核全量; 阴性结论折叠清单)
-	w(`<h2>4. %s</h2>`, e(L.SecFindingsDetail))
+	w(`<h2 id="sec-4">4. %s</h2>`, e(L.SecFindingsDetail))
 	htmlDetail := func(prefix string, fs []reportFinding) {
 		for i, f := range fs {
 			cls, label := "trust warn", L.TrustUnverifiedLong
@@ -1887,7 +1967,7 @@ font-size:13px;cursor:pointer}
 <div class="head"><span class="badge b-%s">%s</span><h3>%s.%d %s</h3><span class="%s">%s</span></div>
 <p class="sub">%s%s%s · %s%s%s</p>
 <p><b>%s</b></p><p>%s</p>`,
-				e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), prefix, i+1, e(f.Title), cls, e(label),
+				e(strings.ToLower(f.Severity)), e(strings.ToUpper(f.Severity)), prefix, i+1, e(f.Title)+titleHintHTML(f.Title, zh), cls, e(label),
 				e(L.ColStatus), colon(zh), e(statusLabel(f.Status, L)), e(L.DiscoveredAt), colon(zh), f.CreatedAt.Format("2006-01-02 15:04:05"),
 				e(L.Description), nl2br(e(f.Detail)))
 			// ★ CWE/CVSS 专业标注行(含来源声明; 未知类别留白)
@@ -1931,7 +2011,7 @@ font-size:13px;cursor:pointer}
 	}
 
 	// 5. 攻击面覆盖度
-	w(`<h2>5. %s</h2>`, e(L.SecCoverage))
+	w(`<h2 id="sec-5">5. %s</h2>`, e(L.SecCoverage))
 	cov := rd.Coverage
 	if len(cov.Covered)+len(cov.Blocked)+len(cov.Unexplored)+len(cov.ZeroTrafficSurfaces)+len(cov.NotApplicable) == 0 {
 		w(`<p class="sub">%s</p>`, e(L.CovNone))
@@ -1976,7 +2056,7 @@ font-size:13px;cursor:pointer}
 	}
 
 	// 6. 资产
-	w(`<h2>6. %s</h2>`, e(L.SecAssets))
+	w(`<h2 id="sec-6">6. %s</h2>`, e(L.SecAssets))
 	if rd.Redacted {
 		w(`<p class="sub">%s</p>`, e(L.RedactNote))
 	}
@@ -2001,7 +2081,7 @@ font-size:13px;cursor:pointer}
 	}
 
 	// 7. 资源消耗
-	w(`<h2>7. %s</h2>`, e(L.SecCost))
+	w(`<h2 id="sec-7">7. %s</h2>`, e(L.SecCost))
 	if len(rd.Usage) == 0 {
 		w(`<p class="sub">%s</p>`, e(L.CostNone))
 	} else {
@@ -2016,7 +2096,7 @@ font-size:13px;cursor:pointer}
 	}
 
 	// 8. 方法论
-	w(`<h2>8. %s</h2>
+	w(`<h2 id="sec-8">8. %s</h2>
 <p>%s</p>
 <table>
 <tr><th style="width:150px">%s</th><th>%s</th></tr>
@@ -2038,7 +2118,7 @@ font-size:13px;cursor:pointer}
 		e(L.MethodTrail), e(L.MethodTrailD))
 
 	// 9. 审计
-	w(`<h2>9. %s</h2>
+	w(`<h2 id="sec-9">9. %s</h2>
 <h3>9.1 %s%s</h3>
 <table><tr><th>%s</th><th style="width:100px">%s</th></tr>`,
 		e(L.SecAudit), e(L.AuditTraffic),
@@ -2068,7 +2148,7 @@ font-size:13px;cursor:pointer}
 	}
 
 	// 10. 免责
-	w(`<div class="disclaimer"><h2 style="border:0;margin-top:0">10. %s</h2><ul>`, e(L.SecDisclaimer))
+	w(`<div class="disclaimer"><h2 id="sec-10" style="border:0;margin-top:0">10. %s</h2><ul>`, e(L.SecDisclaimer))
 	for i, d := range L.DispItems {
 		scopeNote := ""
 		if i == 1 {

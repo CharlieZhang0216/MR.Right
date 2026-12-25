@@ -70,6 +70,10 @@ jobs:
         run: node --test web/index_format_test.cjs
       - name: MCP tools frontend contract
         run: node --test web/index_mcp_test.cjs
+      - name: Task archive / demo-data isolation frontend contract
+        run: node --test web/index_archive_test.cjs
+      - name: Finding human-verdict frontend contract
+        run: node --test web/index_verdict_test.cjs
       - name: Schema consistency
         run: cmp db/schema.sql server/schema.sql
       - name: Shell syntax

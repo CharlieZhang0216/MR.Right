@@ -19,8 +19,14 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	// ★ P1-5: 分档计数与总数一次查回。只回总数时用户无法判断「12 个发现」
 	// 是 12 条 info 观察还是 3 个 critical, 任务多了必须逐个点进去看。
 	// 未知 severity 归 info(与前端 sevBadge 的兜底一致), 保证五档之和 == 总数。
+	// ★ #201: 默认隐藏已归档任务(演示/测试数据隔离); include_archived=1
+	// 显式审计口径。总数与列表同一过滤 —— 不拿全量冒充窗口。
+	where := ` WHERE t.archived_at IS NULL`
+	if r.URL.Query().Get("include_archived") == "1" {
+		where = ""
+	}
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT t.id, t.title, t.goal, t.scope, t.status, t.result, t.created_at, t.updated_at,
+		SELECT t.id, t.title, t.goal, t.scope, t.status, t.result, t.created_at, t.updated_at, t.archived_at,
 		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id) AS findings,
 		       (SELECT count(*) FROM intents i WHERE i.task_id=t.id) AS intents,
 		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id AND lower(f.severity)='critical') AS crit,
@@ -29,7 +35,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id AND lower(f.severity)='low') AS low,
 		       (SELECT count(*) FROM findings f WHERE f.task_id=t.id
 		          AND lower(f.severity) NOT IN ('critical','high','medium','low')) AS info
-		FROM tasks t ORDER BY created_at DESC LIMIT 100`)
+		FROM tasks t`+where+` ORDER BY created_at DESC LIMIT 100`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -40,14 +46,16 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		var id, title, goal, status, result string
 		var scope []byte
 		var created, updated time.Time
+		var archivedAt *time.Time
 		var nf, ni, crit, high, med, low, info int
-		if err := rows.Scan(&id, &title, &goal, &scope, &status, &result, &created, &updated,
+		if err := rows.Scan(&id, &title, &goal, &scope, &status, &result, &created, &updated, &archivedAt,
 			&nf, &ni, &crit, &high, &med, &low, &info); err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
 			"id": id, "title": title, "goal": goal, "scope": jsonRaw(scope), "status": status,
 			"result": result, "created_at": created, "updated_at": updated,
+			"archived_at": archivedAt,
 			"findings": nf, "intents": ni,
 			"severity_counts": map[string]int{
 				"critical": crit, "high": high, "medium": med, "low": low, "info": info,
@@ -56,7 +64,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	// ★ P2-10: 窗口(LIMIT 100)必须自报全量口径, 否则前端拿窗口行数冒充总数。
 	var total int
-	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM tasks`).Scan(&total)
+	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM tasks t`+where).Scan(&total)
 	writeJSON(w, 200, map[string]any{"items": out, "total": total, "window": len(out)})
 }
 
@@ -173,13 +181,13 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	var title, goal, status, result, authorization string
 	var scopeB, budget []byte
 	var created, updated time.Time
-	var acked, preauthAt *time.Time
+	var acked, preauthAt, archivedAt *time.Time
 	var preauth bool
 	err := s.pool.QueryRow(r.Context(),
 		`SELECT title, goal, scope, status, budget, result, created_at, updated_at,
-		        acknowledged_at, authz_note, preauth_writes, preauth_writes_at FROM tasks WHERE id=$1`, id).
+		        acknowledged_at, authz_note, preauth_writes, preauth_writes_at, archived_at FROM tasks WHERE id=$1`, id).
 		Scan(&title, &goal, &scopeB, &status, &budget, &result, &created, &updated, &acked, &authorization,
-			&preauth, &preauthAt)
+			&preauth, &preauthAt, &archivedAt)
 	if err != nil {
 		writeErr(w, 404, "not found")
 		return
@@ -213,6 +221,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		// 预授权是高权限开关, 任务详情必须可见 —— 否则无人值守跑完后
 		// 用户无法从控制台确认写操作当时是否免逐条审批。
 		"preauth_writes": preauth, "preauth_writes_at": preauthAt,
+		"archived_at": archivedAt, // #201: 详情页据此显示归档徽章与取消归档
 	})
 }
 
@@ -226,6 +235,16 @@ func (s *Server) controlTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	// ★ #201: 已归档任务不可直接启动 —— 先取消归档(显式意图, 不静默复活)。
+	var archivedAt *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT archived_at FROM tasks WHERE id=$1`, id).Scan(&archivedAt); err != nil {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	if archivedAt != nil && (req.Action == "start" || req.Action == "resume") {
+		writeErr(w, 409, "task is archived; unarchive before starting")
+		return
+	}
 	switch req.Action {
 	case "start":
 		// 已有意图 = 续跑(stop→start / failed 重启), 轮次从水位续接(ADR-015b)
@@ -303,6 +322,50 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// archiveTask: ★ #201 任务归档(演示/测试数据隔离)。
+// 软标记 archived_at, 不删数据 —— 审计链完整保留, 可随时取消归档。
+// running/paused 不可归档: 在飞执行必须先停, 不静默切断(与 pause/drain
+// 同一原则)。归档/取消归档幂等且入活动流留痕。
+func (s *Server) archiveTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	req, err := decode[struct {
+		Archived bool `json:"archived"`
+	}](r)
+	if err != nil {
+		writeErr(w, 400, "bad request")
+		return
+	}
+	ctx := r.Context()
+	var status string
+	var archivedAt *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT status, archived_at FROM tasks WHERE id=$1`, id).
+		Scan(&status, &archivedAt); err != nil {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	if req.Archived && (status == "running" || status == "paused") {
+		writeErr(w, 409, "running or paused tasks cannot be archived; stop the task first")
+		return
+	}
+	// 幂等: 已是目标状态直接 200(不重复留痕刷屏)。
+	if (archivedAt != nil) == req.Archived {
+		writeJSON(w, 200, map[string]any{"ok": true, "archived": req.Archived})
+		return
+	}
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE tasks SET archived_at=CASE WHEN $2 THEN now() ELSE NULL END, updated_at=now() WHERE id=$1`,
+		id, req.Archived); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	msg := "task unarchived by user"
+	if req.Archived {
+		msg = "task archived by user"
+	}
+	s.logActivity(ctx, id, "", "archive", map[string]any{"msg": msg, "archived": req.Archived})
+	writeJSON(w, 200, map[string]any{"ok": true, "archived": req.Archived})
 }
 
 // taskActivity: ★ P2-8 服务端筛选/检索/翻页。
@@ -513,8 +576,21 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "status required")
 		return
 	}
-	if _, err := s.pool.Exec(r.Context(), `UPDATE findings SET status=$2 WHERE id=$1`, id, req.Status); err != nil {
+	// ★ #204: 人工裁决状态白名单 —— 拼错的值(如 "comfirmed")不得静默入库
+	// 变成报告分区读不懂的孤儿状态。与前端按钮/报告分区同一词表。
+	switch req.Status {
+	case "open", "confirmed", "false_positive", "rejected", "fixed", "accepted":
+	default:
+		writeErr(w, 400, "invalid status: must be open, confirmed, false_positive, rejected, fixed or accepted")
+		return
+	}
+	tag, err := s.pool.Exec(r.Context(), `UPDATE findings SET status=$2 WHERE id=$1`, id, req.Status)
+	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeErr(w, 404, "finding not found")
 		return
 	}
 	// 人工状态变更入审计链(谁在何时改成了什么, 事后不可抵赖/不可悄悄改写)。

@@ -769,3 +769,10 @@ BEGIN
       WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
   END IF;
 END $$;
+
+-- ============ 迁移: 任务归档 (2026-12-25, #201 演示数据隔离) ============
+-- 客户控制台第一屏不应混入 [e2e]/[eval] 测试任务。归档是软标记:
+-- 列表默认过滤 archived_at IS NOT NULL; include_archived=1 显式审计口径。
+-- 数据与审计链完整保留, 可取消归档; running/paused 不可归档(API 层 409)。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+CREATE INDEX IF NOT EXISTS tasks_archived_idx ON tasks(archived_at);

@@ -146,6 +146,10 @@ func normalizeReportPunct(rd *reportData, tr map[string]string) {
 	for i := range rd.Review {
 		rd.Review[i] = normFinding(rd.Review[i])
 	}
+	// ★ #204: Dismissed 分区同样做全角标点归一(与其余分区同一口径)。
+	for i := range rd.Dismissed {
+		rd.Dismissed[i] = normFinding(rd.Dismissed[i])
+	}
 	for i := range rd.Assets {
 		rd.Assets[i].Value = norm(rd.Assets[i].Value)
 		rd.Assets[i].Meta = norm(rd.Assets[i].Meta)
@@ -452,6 +456,11 @@ func applyReportTranslations(rd *reportData, tr map[string]string) {
 	}
 	for i := range rd.Review {
 		rd.Review[i] = trFinding(rd.Review[i])
+	}
+	// ★ #204: Dismissed(人工驳回)分区与其余分区同步翻译 —— 分区副本不得
+	// 落后于 Findings 主表, 否则 EN 报告里被驳回的中文标题原样泄漏。
+	for i := range rd.Dismissed {
+		rd.Dismissed[i] = trFinding(rd.Dismissed[i])
 	}
 	for i := range rd.Assets {
 		rd.Assets[i].Value = get(rd.Assets[i].Value)

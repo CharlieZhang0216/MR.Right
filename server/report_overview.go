@@ -29,6 +29,7 @@ type overviewRow struct {
 	Confirmed   int       `json:"confirmed"`
 	Negative    int       `json:"negative"`
 	Review      int       `json:"review"`
+	Dismissed   int       `json:"dismissed"`
 	CritHigh    int       `json:"crit_high"`
 	CoveredDims int       `json:"covered_dims"`
 	TotalTokens int64     `json:"total_tokens"`
@@ -46,6 +47,7 @@ type overviewData struct {
 	Confirmed   int   `json:"confirmed"`
 	Negative    int   `json:"negative"`
 	Review      int   `json:"review"`
+	Dismissed   int   `json:"dismissed"`
 	CritHigh    int   `json:"crit_high"`
 	TotalTokens int64 `json:"total_tokens"`
 	Traffic     int   `json:"traffic"`
@@ -55,10 +57,11 @@ type overviewData struct {
 
 func (s *Server) buildOverview(ctx context.Context, statusFilter string) (*overviewData, error) {
 	od := &overviewData{Generated: time.Now(), StatusFilter: statusFilter, DimUnion: map[string]int{}}
-	q := `SELECT id FROM tasks`
+	// ★ #201: 汇总与任务列表同口径 —— 已归档(测试/演示)任务不进客户交付汇总。
+	q := `SELECT id FROM tasks WHERE archived_at IS NULL`
 	args := []any{}
 	if statusFilter != "" {
-		q += ` WHERE status=$1`
+		q += ` AND status=$1`
 		args = append(args, statusFilter)
 	}
 	q += ` ORDER BY created_at`
@@ -84,6 +87,7 @@ func (s *Server) buildOverview(ctx context.Context, statusFilter string) (*overv
 		row := overviewRow{
 			TaskID: rd.TaskID, Title: rd.Title, Scope: rd.Scope, Status: rd.Status,
 			Confirmed: len(rd.Confirmed), Negative: len(rd.Negative), Review: len(rd.Review),
+			Dismissed:   len(rd.Dismissed),
 			CritHigh:    rd.ConfirmedSev["critical"] + rd.ConfirmedSev["high"],
 			CoveredDims: len(rd.Coverage.Covered), TotalTokens: rd.TotalTokens,
 			Traffic: rd.Traffic.Total, Rounds: rd.Rounds, CreatedAt: rd.CreatedAt,
@@ -96,6 +100,7 @@ func (s *Server) buildOverview(ctx context.Context, statusFilter string) (*overv
 		od.Confirmed += row.Confirmed
 		od.Negative += row.Negative
 		od.Review += row.Review
+		od.Dismissed += row.Dismissed
 		od.CritHigh += row.CritHigh
 		od.TotalTokens += row.TotalTokens
 		od.Traffic += row.Traffic
@@ -124,12 +129,14 @@ func (s *Server) buildReportLite(ctx context.Context, taskID string) (*reportDat
 	_ = json.Unmarshal(scopeB, &rd.Scope)
 
 	if rows, err := s.pool.Query(ctx, `
-		SELECT id, title, severity, detail, evidence, verified, corroborated, contradicted
+		SELECT id, title, severity, detail, evidence, status, verified, corroborated, contradicted
 		FROM findings WHERE task_id=$1`, taskID); err == nil {
 		for rows.Next() {
 			var f reportFinding
+			// ★ #204: 装载 status —— 汇总分区必须与单任务报告同口径反映人工裁决
+			// (驳回/人工确认), 否则客户拿到的汇总与单任务报告对不上。
 			if rows.Scan(&f.ID, &f.Title, &f.Severity, &f.Detail, &f.Evidence,
-				&f.Verified, &f.Corroborated, &f.Contradicted) == nil {
+				&f.Status, &f.Verified, &f.Corroborated, &f.Contradicted) == nil {
 				rd.Findings = append(rd.Findings, f)
 			}
 		}
@@ -204,18 +211,18 @@ func renderOverviewMarkdown(od *overviewData, L reportLabels, lang string) strin
 		w(" · %s: %s", zhLabel(zh, "状态筛选", "Status filter"), od.StatusFilter)
 	}
 	w("\n\n")
-	w("| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|---|---|---|\n",
+	w("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|---|---|---|---|\n",
 		zhLabel(zh, "任务", "Task"), zhLabel(zh, "范围", "Scope"),
-		L.ConfirmedL, L.NegativeL, L.ReviewL, "C/H",
+		L.ConfirmedL, L.NegativeL, L.ReviewL, L.DismissedL, "C/H",
 		zhLabel(zh, "覆盖维度", "Covered dims"), "Tokens", zhLabel(zh, "流量", "Traffic"))
 	for _, row := range od.Rows {
-		w("| %s | %s | %d | %d | %d | %d | %d | %s | %d |\n",
+		w("| %s | %s | %d | %d | %d | %d | %d | %d | %s | %d |\n",
 			mdEscape(row.Title), mdEscape(strings.Join(row.Scope, ", ")),
-			row.Confirmed, row.Negative, row.Review, row.CritHigh,
+			row.Confirmed, row.Negative, row.Review, row.Dismissed, row.CritHigh,
 			row.CoveredDims, fmtTokens(row.TotalTokens), row.Traffic)
 	}
-	w("| **%s** | | **%d** | **%d** | **%d** | **%d** | | **%s** | **%d** |\n\n",
-		zhLabel(zh, "合计", "Total"), od.Confirmed, od.Negative, od.Review, od.CritHigh,
+	w("| **%s** | | **%d** | **%d** | **%d** | **%d** | **%d** | | **%s** | **%d** |\n\n",
+		zhLabel(zh, "合计", "Total"), od.Confirmed, od.Negative, od.Review, od.Dismissed, od.CritHigh,
 		fmtTokens(od.TotalTokens), od.Traffic)
 
 	w("## %s\n\n", zhLabel(zh, "覆盖维度并集（至少一个任务覆盖）", "Coverage union (covered by ≥1 task)"))
@@ -265,18 +272,18 @@ td.num{text-align:right;font-family:ui-monospace,Menlo,monospace}
 		w(" · %s: %s", e(zhLabel(zh, "状态筛选", "Status filter")), e(od.StatusFilter))
 	}
 	w(`</p>`)
-	w(`<table><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>C/H</th><th>%s</th><th>Tokens</th><th>%s</th></tr>`,
+	w(`<table><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>C/H</th><th>%s</th><th>Tokens</th><th>%s</th></tr>`,
 		e(zhLabel(zh, "任务", "Task")), e(zhLabel(zh, "范围", "Scope")),
-		e(L.ConfirmedL), e(L.NegativeL), e(L.ReviewL),
+		e(L.ConfirmedL), e(L.NegativeL), e(L.ReviewL), e(L.DismissedL),
 		e(zhLabel(zh, "覆盖维度", "Covered dims")), e(zhLabel(zh, "流量", "Traffic")))
 	for _, row := range od.Rows {
-		w(`<tr><td>%s</td><td class="sub">%s</td><td class="num">%d</td><td class="num">%d</td><td class="num">%d</td><td class="num">%d</td><td class="num">%d</td><td class="num">%s</td><td class="num">%d</td></tr>`,
+		w(`<tr><td>%s</td><td class="sub">%s</td><td class="num">%d</td><td class="num">%d</td><td class="num">%d</td><td class="num">%d</td><td class="num">%d</td><td class="num">%d</td><td class="num">%s</td><td class="num">%d</td></tr>`,
 			e(row.Title), e(strings.Join(row.Scope, ", ")),
-			row.Confirmed, row.Negative, row.Review, row.CritHigh,
+			row.Confirmed, row.Negative, row.Review, row.Dismissed, row.CritHigh,
 			row.CoveredDims, fmtTokens(row.TotalTokens), row.Traffic)
 	}
-	w(`<tr><td><b>%s</b></td><td></td><td class="num"><b>%d</b></td><td class="num"><b>%d</b></td><td class="num"><b>%d</b></td><td class="num"><b>%d</b></td><td></td><td class="num"><b>%s</b></td><td class="num"><b>%d</b></td></tr></table>`,
-		e(zhLabel(zh, "合计", "Total")), od.Confirmed, od.Negative, od.Review, od.CritHigh,
+	w(`<tr><td><b>%s</b></td><td></td><td class="num"><b>%d</b></td><td class="num"><b>%d</b></td><td class="num"><b>%d</b></td><td class="num"><b>%d</b></td><td class="num"><b>%d</b></td><td></td><td class="num"><b>%s</b></td><td class="num"><b>%d</b></td></tr></table>`,
+		e(zhLabel(zh, "合计", "Total")), od.Confirmed, od.Negative, od.Review, od.Dismissed, od.CritHigh,
 		fmtTokens(od.TotalTokens), od.Traffic)
 
 	w(`<h2>%s</h2>`, e(zhLabel(zh, "覆盖维度并集（至少一个任务覆盖）", "Coverage union (covered by ≥1 task)")))

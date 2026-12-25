@@ -449,6 +449,35 @@ func TestRedactReportDataMasksLoadedAssets(t *testing.T) {
 	}
 }
 
+// TestRedactReportDataMasksDismissedPartition: #204 新增的 Dismissed(人工驳回)
+// 分区同样持有 finding 值拷贝, redact 后必须重建 —— 否则 ?redact=1 对外交付时
+// 被驳回发现的证据/详情仍泄漏明文凭据(安全相关, 与其余分区同一口径)。
+func TestRedactReportDataMasksDismissedPartition(t *testing.T) {
+	f := reportFinding{
+		Title:    "注册接口允许特殊字符用户名",
+		Detail:   "注册时用 demo1234 作密码, all password demo1234",
+		Evidence: "REGISTER user / demo1234 -> 302; reset to hacked123",
+		Status:   "false_positive",
+	}
+	rd := &reportData{
+		Findings:  []reportFinding{f},
+		Dismissed: []reportFinding{f},
+	}
+	secrets := map[string]struct{}{"demo1234": {}, "hacked123": {}}
+	redactReportData(rd, secrets)
+	for _, ff := range rd.Dismissed {
+		if strings.Contains(ff.Detail, "demo1234") || strings.Contains(ff.Detail, "hacked123") {
+			t.Errorf("credential leak in Dismissed detail: %q", ff.Detail)
+		}
+		if strings.Contains(ff.Evidence, "demo1234") || strings.Contains(ff.Evidence, "hacked123") {
+			t.Errorf("credential leak in Dismissed evidence: %q", ff.Evidence)
+		}
+	}
+	if rd.Findings[0].Detail != rd.Dismissed[0].Detail {
+		t.Error("Findings master and Dismissed copy must be masked in sync")
+	}
+}
+
 // ---------- 英文报告数据层双语(2026-11-30) ----------
 //
 // 背景: ?lang=en 此前只切换标签结构体, 数据层(标题/目标/发现/证据/资产/覆盖)

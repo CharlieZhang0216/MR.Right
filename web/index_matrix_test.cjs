@@ -623,10 +623,10 @@ function plain(v) { return JSON.parse(JSON.stringify(v)); }
 
 function evCtx(extra = []) {
   const c = ctxWith({}, ['esc', 'truncate', 'num', 'fmtFull', ...extra]);
-  for (const n of ['EVIDENCE_ROLE', 'EVIDENCE_ROLE_ORDER', 'EVIDENCE_ROLE_CLASS']) {
+  for (const n of ['EVIDENCE_ROLE', 'EVIDENCE_ROLE_ORDER', 'EVIDENCE_ROLE_CLASS', 'FIND_STATUS_LABEL', 'FIND_STATUS_CLASS']) {
     vm.runInContext(constant(n), c);
   }
-  for (const n of ['evidenceGroups', 'evidenceRoleLabel', 'evidenceSummary', 'retestNotice', 'renderEvidenceChain']) {
+  for (const n of ['evidenceGroups', 'evidenceRoleLabel', 'evidenceSummary', 'retestNotice', 'renderEvidenceChain', 'findStatusBadge']) {
     vm.runInContext(declaration(n), c);
   }
   return c;

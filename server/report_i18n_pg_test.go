@@ -592,6 +592,46 @@ func TestApplyReportTranslationsEvidenceKeepsOriginal(t *testing.T) {
 	}
 }
 
+// TestApplyReportTranslationsDismissedPartition: #204 新增的 Dismissed(人工驳回)
+// 分区必须与 Confirmed/Negative/Review 一样同步翻译 —— 否则 EN 报告里被驳回的
+// 中文标题原样泄漏(线上实证: "注册接口允许单引号与连字符用户名" 未译)。
+// 通用契约: 任何分区副本都不得落后于 Findings 主表的翻译。
+func TestApplyReportTranslationsDismissedPartition(t *testing.T) {
+	rd := enPunctCleanRD()
+	rd.Findings[0].Title = "注册接口允许单引号与连字符用户名"
+	rd.Findings[0].Detail = "注册成功不等于漏洞：未观察到注入。"
+	rd.Findings[0].Evidence = "REGISTER \"inq'xwkmiz\" -> 302 响应：重定向 /login"
+	rd.Findings[0].Status = "false_positive"
+	rd.Dismissed = []reportFinding{rd.Findings[0]}
+	tr := map[string]string{
+		"注册接口允许单引号与连字符用户名":                    "Registration accepts single-quote and hyphen usernames",
+		"注册成功不等于漏洞：未观察到注入。":                  "Successful registration is not a vulnerability: no injection observed.",
+		"REGISTER \"inq'xwkmiz\" -> 302 响应：重定向 /login": "REGISTER \"inq'xwkmiz\" -> 302 response: redirect /login",
+	}
+	applyReportTranslations(rd, tr)
+	if rd.Dismissed[0].Title != "Registration accepts single-quote and hyphen usernames" {
+		t.Errorf("Dismissed partition title must be translated in sync: %q", rd.Dismissed[0].Title)
+	}
+	if rd.Dismissed[0].Detail != "Successful registration is not a vulnerability: no injection observed." {
+		t.Errorf("Dismissed partition detail must be translated: %q", rd.Dismissed[0].Detail)
+	}
+	if rd.Findings[0].Title != rd.Dismissed[0].Title {
+		t.Error("Findings master and Dismissed copy must stay in sync")
+	}
+	ev := rd.Dismissed[0].Evidence
+	if !strings.Contains(ev, "response: redirect") || !strings.Contains(ev, "响应：重定向") ||
+		!strings.Contains(ev, evidenceOriginalMarker) {
+		t.Errorf("Dismissed evidence must keep verbatim original with marker: %q", ev)
+	}
+	// 标点归一同样覆盖 Dismissed: 已译文本(无汉字)里的全角括号转 ASCII。
+	rd2 := enPunctCleanRD()
+	rd2.Dismissed = []reportFinding{{Title: "Dismissed（human review）", Status: "false_positive"}}
+	normalizeReportPunct(rd2, map[string]string{})
+	if strings.Contains(rd2.Dismissed[0].Title, "（") || strings.Contains(rd2.Dismissed[0].Title, "）") {
+		t.Errorf("Dismissed fullwidth punct must be normalized: %q", rd2.Dismissed[0].Title)
+	}
+}
+
 // TestSplitTranslateBatches: 字节预算分批; 超预算单条独立成批不丢。
 func TestSplitTranslateBatches(t *testing.T) {
 	long := strings.Repeat("长", 4000) // 12000 字节 > 6000 预算

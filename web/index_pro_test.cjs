@@ -71,6 +71,7 @@ function ctxWith(cache = {}, hooks = {}) {
     console,
   });
   const src = [declaration('esc'), declaration('cvssBand'), declaration('cvssMeta'),
+    constant('FIND_STATUS_LABEL'), constant('FIND_STATUS_CLASS'), declaration('findStatusBadge'),
     declaration('renderFindingDrawer')];
   vm.runInContext(src.join('\n'), context);
   context.__calls = calls;

@@ -43,6 +43,16 @@ func (s *Server) startPlanner(taskID string) {
 // 轮次水位从 intents 表 max(round)+1 续接, 预算语义=任务累计轮次而非
 // 本次进程运行轮次(ADR-015b)。startRound=0 为全新任务从 1 开始。
 func (s *Server) startPlannerFrom(taskID string, startRound int) {
+	// ★ #201 纵深防御: 已归档任务不可启动(API 层已 409; 这里挡住任何
+	// 未来新增的启动路径)。归档语义 = 冻结, 先取消归档才可能续跑。
+	gctx, gcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var archivedAt *time.Time
+	if err := s.pool.QueryRow(gctx, `SELECT archived_at FROM tasks WHERE id=$1`, taskID).Scan(&archivedAt); err == nil && archivedAt != nil {
+		gcancel()
+		log.Printf("[planner %s] start refused: task is archived", taskID)
+		return
+	}
+	gcancel()
 	s.mu.Lock()
 	if s.planners == nil { // 极简构造的 Server(测试夹具)也要安全
 		s.planners = map[string]context.CancelFunc{}
