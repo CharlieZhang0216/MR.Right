@@ -367,3 +367,71 @@ func TestOverviewReflectsHumanVerdictPostgresOptional(t *testing.T) {
 		t.Error("overview html must show dismissed column")
 	}
 }
+
+// AR-10 (#201): 全局聚合(stats / findings 库 / metrics)必须与任务列表同口径
+// 排除已归档任务 —— 否则仪表盘 KPI 仍混入测试任务的漏洞/流量, 演示隔离形同虚设。
+func TestGlobalAggregatesExcludeArchivedPostgresOptional(t *testing.T) {
+	s, ctx := archiveFixture(t)
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO findings(id,task_id,title,severity,verified,status) VALUES
+		('ag-live','a-live','live finding','high',true,'open'),
+		('ag-e2e','a-e2e','e2e finding','critical',true,'open')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO traffic(task_id,host,denied) VALUES ('a-live','shop.test',false),('a-e2e','shop.test',true)`); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := archiveReq(t, s, "a-e2e", true); code != 200 {
+		t.Fatalf("archive: %d", code)
+	}
+	// stats: 任务/发现/流量都只计未归档。
+	req := httptest.NewRequest("GET", "/api/stats", nil)
+	rec := httptest.NewRecorder()
+	s.stats(rec, req)
+	var st map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st["tasks"] != float64(2) {
+		t.Errorf("stats.tasks must exclude archived (want 2: a-live+a-run), got %v", st["tasks"])
+	}
+	if st["findings"] != float64(1) {
+		t.Errorf("stats.findings must exclude archived (want 1), got %v", st["findings"])
+	}
+	if st["traffic"] != float64(1) {
+		t.Errorf("stats.traffic must exclude archived (want 1), got %v", st["traffic"])
+	}
+	// findings 库: total/severity/items 都排除归档。
+	req2 := httptest.NewRequest("GET", "/api/findings", nil)
+	rec2 := httptest.NewRecorder()
+	s.listFindings(rec2, req2)
+	var fl map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &fl); err != nil {
+		t.Fatal(err)
+	}
+	if fl["total"] != float64(1) {
+		t.Errorf("findings total must exclude archived (want 1), got %v", fl["total"])
+	}
+	sev, _ := fl["severity"].(map[string]any)
+	if sev["critical"] != float64(0) || sev["high"] != float64(1) {
+		t.Errorf("findings severity must exclude archived, got %#v", sev)
+	}
+	for _, it := range fl["items"].([]any) {
+		m := it.(map[string]any)
+		if m["task_id"] == "a-e2e" {
+			t.Error("findings items must not include archived task")
+		}
+	}
+	// metrics: findings_total 排除归档。
+	req3 := httptest.NewRequest("GET", "/api/metrics", nil)
+	rec3 := httptest.NewRecorder()
+	s.metrics(rec3, req3)
+	var mt map[string]any
+	if err := json.Unmarshal(rec3.Body.Bytes(), &mt); err != nil {
+		t.Fatal(err)
+	}
+	if mt["findings_total"] != float64(1) {
+		t.Errorf("metrics.findings_total must exclude archived (want 1), got %v", mt["findings_total"])
+	}
+}

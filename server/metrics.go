@@ -10,26 +10,43 @@ package server
 import (
 	"context"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 )
 
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
 	m := map[string]any{}
+	// ★ #201: 平台质量指标与任务列表同口径排除已归档(测试/演示)任务。
+	// live 把 "FROM <table> [别名]" 重写为带 task_id 归档过滤的子查询(别名保留),
+	// 正则容忍换行/多空格/末尾边界; 无 task_id 的派生表(如 sub)不在词表内, 原样保留。
+	const liveTask = `SELECT id FROM tasks WHERE archived_at IS NULL`
+	liveRe := regexp.MustCompile(`FROM (intents|findings|activity|approvals|llm_usage)(\s+[a-z]\b)?`)
+	live := func(sql string) string {
+		return liveRe.ReplaceAllStringFunc(sql, func(m string) string {
+			parts := strings.Fields(m) // ["FROM", table] 或 ["FROM", table, alias]
+			alias := ""
+			if len(parts) > 2 {
+				alias = " " + parts[2]
+			}
+			return "FROM (SELECT * FROM " + parts[1] + " WHERE task_id IN (" + liveTask + ")) " + parts[1] + alias
+		})
+	}
 
 	// ---- 意图执行质量 ----
 	var intentsTotal, intentsDone, intentsFailed, exhausted, salvaged, salvagedWithFindings int
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM intents`).Scan(&intentsTotal)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM intents WHERE status='done'`).Scan(&intentsDone)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM intents WHERE status='failed'`).Scan(&intentsFailed)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM intents `)).Scan(&intentsTotal)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM intents WHERE status='done'`)).Scan(&intentsDone)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM intents WHERE status='failed'`)).Scan(&intentsFailed)
 	// 预算耗尽: finish 写回的 summary 含 "budget exhausted"(salvage 版含 "(salvage report)")
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM intents WHERE summary LIKE '%budget exhausted%'`).Scan(&exhausted)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM intents WHERE summary LIKE '%salvage report%'`).Scan(&salvaged)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM intents WHERE summary LIKE '%budget exhausted%'`)).Scan(&exhausted)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM intents WHERE summary LIKE '%salvage report%'`)).Scan(&salvaged)
 	// salvage 真正救回东西: 耗尽且该意图名下有 finding
-	_ = s.pool.QueryRow(ctx, `
+	_ = s.pool.QueryRow(ctx, live(`
 		SELECT count(*) FROM intents i
 		WHERE i.summary LIKE '%salvage report%'
-		  AND EXISTS (SELECT 1 FROM findings f WHERE f.intent_id = i.id)`).Scan(&salvagedWithFindings)
+		  AND EXISTS (SELECT 1 FROM findings f WHERE f.intent_id = i.id)`)).Scan(&salvagedWithFindings)
 	m["intents_total"] = intentsTotal
 	m["intents_done"] = intentsDone
 	m["intents_failed"] = intentsFailed
@@ -42,11 +59,11 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	// ---- 证据三态漏斗: reported → verified(runner 自检) → corroborated(流量佐证) ----
 	// contradicted 单独计数(证伪结论被流量推翻, 不属于漏斗而属于质量警报)。
 	var fTotal, fVerified, fCorroborated, fContradicted, fHighVerified int
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings`).Scan(&fTotal)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE verified`).Scan(&fVerified)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE corroborated`).Scan(&fCorroborated)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE contradicted`).Scan(&fContradicted)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE verified AND severity IN ('critical','high')`).Scan(&fHighVerified)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM findings`)).Scan(&fTotal)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM findings WHERE verified`)).Scan(&fVerified)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM findings WHERE corroborated`)).Scan(&fCorroborated)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM findings WHERE contradicted`)).Scan(&fContradicted)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM findings WHERE verified AND severity IN ('critical','high')`)).Scan(&fHighVerified)
 	m["findings_total"] = fTotal
 	m["findings_verified"] = fVerified
 	m["findings_corroborated"] = fCorroborated
@@ -59,33 +76,33 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	// payload->>'dur_ms' 由 runSandbox 写入; 直接取 finished 事件的 dur_ms。
 	var roundAvgMs, roundMaxMs float64
 	var rounds int
-	_ = s.pool.QueryRow(ctx, `
+	_ = s.pool.QueryRow(ctx, live(`
 		SELECT count(*), coalesce(avg((payload->>'dur_ms')::bigint),0), coalesce(max((payload->>'dur_ms')::bigint),0)
-		FROM activity WHERE kind='system' AND payload->>'msg'='sandbox finished'`).Scan(&rounds, &roundAvgMs, &roundMaxMs)
+		FROM activity WHERE kind='system' AND payload->>'msg'='sandbox finished'`)).Scan(&rounds, &roundAvgMs, &roundMaxMs)
 	m["rounds"] = rounds
 	m["round_avg_ms"] = int64(roundAvgMs)
 	m["round_max_ms"] = int64(roundMaxMs)
 
 	// 意图平均执行时长(claimed→finish 的 updated_at 差不可靠, 用 activity 首末事件跨度)
 	var intentAvgMs float64
-	_ = s.pool.QueryRow(ctx, `
+	_ = s.pool.QueryRow(ctx, live(`
 		SELECT coalesce(avg(span_ms),0) FROM (
 		  SELECT extract(epoch FROM (max(created_at)-min(created_at)))*1000 AS span_ms
 		  FROM activity WHERE intent_id<>'' GROUP BY task_id, intent_id
 		  HAVING count(*)>1
-		) q`).Scan(&intentAvgMs)
+		) q`)).Scan(&intentAvgMs)
 	m["intent_avg_ms"] = int64(intentAvgMs)
 
 	// ---- 审批效率 ----
 	var apprTotal, apprPending, apprApproved, apprDenied int
 	var apprWaitAvgMs float64
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM approvals`).Scan(&apprTotal)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM approvals WHERE status='pending'`).Scan(&apprPending)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM approvals WHERE status='approved'`).Scan(&apprApproved)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM approvals WHERE status='denied'`).Scan(&apprDenied)
-	_ = s.pool.QueryRow(ctx, `
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM approvals`)).Scan(&apprTotal)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM approvals WHERE status='pending'`)).Scan(&apprPending)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM approvals WHERE status='approved'`)).Scan(&apprApproved)
+	_ = s.pool.QueryRow(ctx, live(`SELECT count(*) FROM approvals WHERE status='denied'`)).Scan(&apprDenied)
+	_ = s.pool.QueryRow(ctx, live(`
 		SELECT coalesce(avg(extract(epoch FROM (decided_at-created_at)))*1000,0)
-		FROM approvals WHERE decided_at IS NOT NULL`).Scan(&apprWaitAvgMs)
+		FROM approvals WHERE decided_at IS NOT NULL`)).Scan(&apprWaitAvgMs)
 	m["approvals_total"] = apprTotal
 	m["approvals_pending"] = apprPending
 	m["approvals_approved"] = apprApproved
@@ -94,9 +111,9 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 
 	// ---- token 效率: prompt/completion 比例 + 每 finding 成本 + 每轮消耗 ----
 	var pt, ct, llmCalls int
-	_ = s.pool.QueryRow(ctx, `
+	_ = s.pool.QueryRow(ctx, live(`
 		SELECT coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0), count(*)
-		FROM llm_usage`).Scan(&pt, &ct, &llmCalls)
+		FROM llm_usage`)).Scan(&pt, &ct, &llmCalls)
 	m["prompt_tokens"] = pt
 	m["completion_tokens"] = ct
 	m["llm_calls"] = llmCalls
@@ -123,11 +140,11 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		Tokens   int    `json:"tokens"`
 	}
 	var trend []roundPoint
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.pool.Query(ctx, live(`
 		SELECT task_id, coalesce((payload->>'dur_ms')::bigint,0), created_at
 		FROM activity
 		WHERE kind='system' AND payload->>'msg'='sandbox finished'
-		ORDER BY id DESC LIMIT 10`)
+		ORDER BY id DESC LIMIT 10`))
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {

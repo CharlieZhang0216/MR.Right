@@ -530,11 +530,13 @@ func (s *Server) taskFindings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listFindings(w http.ResponseWriter, r *http.Request) {
 	// ★ P2-10: 窗口(LIMIT 200)与全量口径分离 —— total/severity 基于全库,
 	// 前端 KPI 不再拿窗口行数冒充「全部发现」。
+	// ★ #201: 全局漏洞库与任务列表同口径排除已归档任务(演示数据隔离)。
+	const liveTask = `SELECT id FROM tasks WHERE archived_at IS NULL`
 	var total int
-	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM findings`).Scan(&total)
+	_ = s.pool.QueryRow(r.Context(), `SELECT count(*) FROM findings WHERE task_id IN (`+liveTask+`)`).Scan(&total)
 	sevAll := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
 	if rows, err := s.pool.Query(r.Context(),
-		`SELECT lower(severity), count(*) FROM findings GROUP BY lower(severity)`); err == nil {
+		`SELECT lower(severity), count(*) FROM findings WHERE task_id IN (`+liveTask+`) GROUP BY lower(severity)`); err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var k string
@@ -549,7 +551,8 @@ func (s *Server) listFindings(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT f.id, f.task_id, t.title, f.title, f.severity, f.status, f.created_at
-		FROM findings f JOIN tasks t ON t.id=f.task_id ORDER BY f.created_at DESC LIMIT 200`)
+		FROM findings f JOIN tasks t ON t.id=f.task_id
+		WHERE t.archived_at IS NULL ORDER BY f.created_at DESC LIMIT 200`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -897,15 +900,18 @@ func (s *Server) listTraffic(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
+	// ★ #201: 仪表盘 KPI 与任务列表同口径 —— 已归档(测试/演示)任务不计入,
+	// 否则客户第一屏仍混入测试任务的漏洞/流量, 演示隔离形同虚设。
+	const liveTask = `SELECT id FROM tasks WHERE archived_at IS NULL`
 	var tasks, running, findings, open, traffic, denied int
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM tasks`).Scan(&tasks)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE status='running'`).Scan(&running)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings`).Scan(&findings)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE status='open'`).Scan(&open)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic`).Scan(&traffic)
-	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic WHERE denied`).Scan(&denied)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE archived_at IS NULL`).Scan(&tasks)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE status='running' AND archived_at IS NULL`).Scan(&running)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE task_id IN (`+liveTask+`)`).Scan(&findings)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM findings WHERE status='open' AND task_id IN (`+liveTask+`)`).Scan(&open)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic WHERE task_id IN (`+liveTask+`)`).Scan(&traffic)
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM traffic WHERE denied AND task_id IN (`+liveTask+`)`).Scan(&denied)
 	var pt, ct int
-	_ = s.pool.QueryRow(ctx, `SELECT coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0) FROM llm_usage`).Scan(&pt, &ct)
+	_ = s.pool.QueryRow(ctx, `SELECT coalesce(sum(prompt_tokens),0), coalesce(sum(completion_tokens),0) FROM llm_usage WHERE task_id IN (`+liveTask+`)`).Scan(&pt, &ct)
 	writeJSON(w, 200, map[string]any{
 		"tasks": tasks, "running": running, "findings": findings, "open_findings": open,
 		"traffic": traffic, "denied_traffic": denied,
