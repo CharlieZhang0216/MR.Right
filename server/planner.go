@@ -39,6 +39,19 @@ func (s *Server) startPlanner(taskID string) {
 	s.startPlannerFrom(taskID, 0)
 }
 
+// plannerRoundCeiling: 本次执行的绝对轮次天花板。
+// 取 max(base, min(base*2, 40)) + extend —— 2× 与 40 是防烧钱封顶(小预算任务
+// 不被大模型拖进长尾), extend 是覆盖 frontier 未闭合时的有界追加。
+// ★ 必须用**有效 base**(Phase B 派生后)调用: 派生抬高 base 后 ceiling 同步抬高,
+// 续跑水位才不会被原始 ceiling 卡死(PC-01)。封顶语义不回归(PC-02)。
+func plannerRoundCeiling(base, extend int) int {
+	ceiling := base
+	if derivedCap := min(base*2, 40); derivedCap > ceiling {
+		ceiling = derivedCap
+	}
+	return ceiling + extend
+}
+
 // plannerReg: planner 注册句柄。指针身份唯一 —— context.CancelFunc 是闭包,
 // 同一字面量产生的不同闭包 reflect 代码指针相同, 无法区分多次注册;
 // 用 *plannerReg 指针比对才能保证「旧协程退出只清理自己的注册」(PR-04)。
@@ -224,13 +237,12 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int,
 	if extend < 0 {
 		extend = 0 // 负数显式禁用
 	}
-	// 本次执行的绝对预算天花板只计算一次。新模块可消耗有界派生额度，
+	// 本次执行的绝对预算天花板。新模块可消耗有界派生额度，
 	// done/空派单重试不能每轮重新追加 extend 或无限抬高轮数。
-	roundCeiling := b.MaxRounds
-	if derivedCap := min(b.MaxRounds*2, 40); derivedCap > roundCeiling {
-		roundCeiling = derivedCap
-	}
-	roundCeiling += extend
+	// ★ 续跑修复(PC-01): ceiling 必须跟随**有效 base**(Phase B 派生后),
+	// 否则续跑水位落在 [原始ceiling, 派生base+extend] 区间时被原始 ceiling
+	// 卡死, 循环几乎不进即收尾(running 窗口极短, Pause/Resume 按钮闪跳)。
+	roundCeiling := plannerRoundCeiling(b.MaxRounds, extend)
 
 	// ★ ADR-015b 轮次水位: 续跑(重启恢复/stop→start)从 intents 水位续接,
 	// 不再从 1 重计 —— 否则重启一次预算就翻倍, 且 situation 轮次语境失真。
@@ -268,6 +280,9 @@ func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int,
 					"cells": len(p.Cells), "modeling_rounds": p.ModelingRounds,
 				})
 				b.MaxRounds = p.DerivedRounds
+				// ★ PC-01: base 抬高后 ceiling 同步重算 —— 否则续跑水位被
+				// 原始 ceiling 卡死, 派生轮永远跑不到(瞬间收尾)。
+				roundCeiling = plannerRoundCeiling(b.MaxRounds, extend)
 			}
 		}
 	}
