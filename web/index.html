@@ -2908,7 +2908,7 @@ function paneApprovals(){
         <th style="width:110px">${t('决策人')}</th><th style="width:96px">${t('时间')}</th><th style="width:150px" class="text-r">${t('操作')}</th></tr></thead>
       <tbody>${a.map(x=>`<tr>
         <td><code class="mono" style="font-size:11.5px;word-break:break-all;display:block;max-width:420px">${esc(x.command)}</code></td>
-        <td class="dim">${esc(x.rule_name||'—')}</td>
+        <td class="dim">${x.rule_name?esc(t(x.rule_name)):'—'}</td>
         <td>${x.status==='pending'?`<span class="bdg b-warn pulse"><span class="dot"></span>${t('待处理')}</span>`
           :`<span class="bdg ${x.status==='approved'?'b-ok':'b-err'}">${x.status==='approved'?t('已放行'):t('已拒绝')}</span>`}</td>
         <td class="dim">${esc(x.decided_by||'—')}${x.decided_by==='approval-memory'?` <span class="bdg b-pur" style="font-size:9.5px;padding:0 5px">${t('记忆')}</span>`:''}</td>
@@ -3390,7 +3390,7 @@ function renderApprRows(){
     <tbody>${rows.map(a=>`<tr ${a.status==='pending'?'style="background:var(--warn-bg)"':''}>
       <td><code class="mono" style="font-size:11.5px;word-break:break-all;display:block;max-width:380px">${esc(a.command)}</code></td>
       <td class="dim trunc" style="max-width:160px"><a onclick="openTask('${a.task_id}')" style="cursor:pointer">${esc(truncate(tmap[a.task_id]||a.task_id||'—',22))}</a></td>
-      <td class="dim">${esc(a.rule_name||'—')}</td>
+      <td class="dim">${a.rule_name?esc(t(a.rule_name)):'—'}</td>
       <td>${a.status==='pending'?`<span class="bdg b-warn pulse"><span class="dot"></span>${t('待处理')}</span>`
         :`<span class="bdg ${a.status==='approved'?'b-ok':'b-err'}">${a.status==='approved'?t('已放行'):t('已拒绝')}</span>`}</td>
       <td class="dim">${esc(a.decided_by||'—')}</td>
@@ -3895,9 +3895,9 @@ async function viewRules(){
             const baseline=(r.priority<=1&&r.action==='deny'&&r.target==='host')||r.hard===true;
             return `<tr>
               <td class="num">${r.priority}</td>
-              <td><div class="strong">${esc(r.name)}</div>
+              <td><div class="strong">${esc(t(r.name))}</div>
                   <code class="mono dim" style="word-break:break-all;display:block;max-width:420px">${esc(truncate(r.pattern||'',110))}</code>
-                  ${r.message?`<div class="dim mt-2">${esc(r.message)}</div>`:''}</td>
+                  ${r.message?`<div class="dim mt-2">${esc(t(r.message))}</div>`:''}</td>
               <td class="dim">${esc(r.type||'—')}</td>
               <td><span class="bdg ${a.c}">${ic(a.i,'ic ic-sm')}${a.l}</span></td>
               <td>${r.builtin?`<span class="bdg b-plain" title="${esc(t('平台内置规则'))}">${ic('lock','ic ic-sm')}${t('内置')}</span>`:'<span class="dim">—</span>'}</td>

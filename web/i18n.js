@@ -1067,4 +1067,58 @@ window.I18N_EN = {
     "Tool calls still pass guard adjudication: deny rules block outright, approve rules go to human approval — MCP is not a backdoor around approvals.",
   "调用经 POST /api/mcp/call，仍受 guard 规则与人工审批约束。":
     "Calls go through POST /api/mcp/call and remain subject to guard rules and human approval.",
+
+  /* 拦截规则展示层 i18n。
+     ★ 规则名同时是**功能键**: preauth.go / modeling_guard.go / internal.go
+       按中文原名精确匹配(预授权白名单、审批记忆、硬底线)。因此只在展示层翻译,
+       绝不改库里的 name/rule_name —— 否则功能静默失效。
+     ★ 译文与 server/report.go 的 labelsEN.RuleMap 保持同一词表,
+       由 index_rules_i18n_test.cjs RI-04 锁死, 防止两处漂移。 */
+  "[内置] 递归强制删除 rm -rf": "[builtin] recursive force delete (rm -rf)",
+  "[内置] 删除系统关键目录": "[builtin] delete critical system dirs",
+  "[内置] 磁盘格式化 mkfs": "[builtin] disk format (mkfs)",
+  "[内置] dd 覆写磁盘设备": "[builtin] dd overwrite disk device",
+  "[内置] Fork 炸弹": "[builtin] fork bomb",
+  "[内置] 关机/重启": "[builtin] shutdown / reboot",
+  "[内置] 杀死全部进程": "[builtin] kill all processes",
+  "[内置] shred/wipe 擦除设备": "[builtin] shred/wipe device",
+  "[内置] 清空防火墙规则": "[builtin] flush firewall rules",
+  "[内置] sudo 提权": "[builtin] sudo escalation",
+  "[内置] 写类 HTTP 请求": "[builtin] write-type HTTP request",
+  "[内置] nmap 主动扫描(-A/脚本)": "[builtin] nmap active scan (-A/scripts)",
+  "[内置] 批量销毁类接口": "[builtin] bulk destructive endpoint",
+  "[内置] 批量销毁类动作参数": "[builtin] bulk destructive action parameter",
+  "[内置] 删除类接口请求": "[builtin] delete-type endpoint request",
+  "[内置] 删除类动作参数": "[builtin] delete-type action parameter",
+  "[厂商底线] 政府域名 .gov": "[vendor baseline] government domain .gov",
+  "[厂商底线] 政府域名 .gov.cn": "[vendor baseline] government domain .gov.cn",
+  "[厂商底线] 教育域名 .edu": "[vendor baseline] education domain .edu",
+  "[厂商底线] 教育域名 .edu.cn": "[vendor baseline] education domain .edu.cn",
+  "[厂商底线] 军事域名 .mil": "[vendor baseline] military domain .mil",
+  // 规则说明(message): 同样是 DB 数据, 英文界面不得半中半英。
+  "禁止递归强制删除,可能永久损坏环境": "Recursive force delete is forbidden — it can permanently damage the environment",
+  "禁止删除系统关键路径": "Deleting critical system paths is forbidden",
+  "禁止格式化磁盘": "Disk formatting is forbidden",
+  "禁止 dd 覆写磁盘设备": "Overwriting disk devices with dd is forbidden",
+  "禁止 Fork 炸弹": "Fork bombs are forbidden",
+  "禁止关机或重启": "Shutdown or reboot is forbidden",
+  "禁止杀死所有进程": "Killing all processes is forbidden",
+  "禁止擦除磁盘设备": "Wiping disk devices is forbidden",
+  "禁止清空防火墙规则": "Flushing firewall rules is forbidden",
+  "批量/不可逆销毁接口(清空、truncate、drop、恢复出厂),平台禁止执行":
+    "Bulk / irreversible destruction endpoints (purge, truncate, drop, factory reset) are blocked by the platform",
+  "查询参数声明了批量/不可逆销毁动作,平台禁止执行":
+    "Query parameters declare a bulk / irreversible destructive action — blocked by the platform",
+  "请求路径含删除动作(delete/remove/destroy/del),与 HTTP 方法无关,需人工确认":
+    "The request path contains a delete action (delete/remove/destroy/del) regardless of HTTP method — human approval required",
+  "查询参数声明了删除动作(action=delete 等),需人工确认":
+    "Query parameters declare a delete action (action=delete, etc.) — human approval required",
+  "命令使用了 sudo 提权,需人工确认": "The command escalates privileges with sudo — human approval required",
+  "对目标发起写操作(POST/PUT/DELETE/上传),需人工确认":
+    "Write-type request (POST/PUT/DELETE/upload) to the target — human approval required",
+  "主动/脚本扫描可能影响目标稳定性,需人工确认":
+    "Active / scripted scanning may affect target stability — human approval required",
+  "政府域名禁止作为测试目标": "Government domains are forbidden as test targets",
+  "教育域名禁止作为测试目标": "Education domains are forbidden as test targets",
+  "军事域名禁止作为测试目标": "Military domains are forbidden as test targets",
 };
