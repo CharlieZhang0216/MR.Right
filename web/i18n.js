@@ -986,6 +986,7 @@ window.I18N_EN = {
     "Click Resume (top right) to continue from the round breakpoint without double-counting budget; Stop terminates for good.",
   "暂停期间可在「引导」页补充方向建议，续跑后下一轮规划即采纳。":
     "While paused, add direction suggestions on the Steering tab — they are adopted at the first planning round after resume.",
+  "LLM 记录": "LLM records",
   "LLM 记录加载失败：{msg}": "Failed to load LLM records: {msg}",
   "任务启动后，规划与执行的每次模型调用都会在此留痕；尚未产生调用时显示为空。":
     "Once the task starts, every model call made by planning and execution is recorded here; it shows empty until the first call happens.",

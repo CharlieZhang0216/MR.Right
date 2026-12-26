@@ -25,6 +25,25 @@ for m in re.finditer(r'data-i18n="([^"]+)"', html):
 # 必须计入覆盖率, 否则漏译在未知取值时才暴露(见 BLOCK_KIND)。
 for m in re.finditer(r"\bt\(\s*[^()'\"]*\|\|\s*'((?:[^'\\]|\\.)*)'", html):
     keys.add(m.group(1).replace("\\'", "'"))
+# t(x.label) 形态: TASK_TABS / NAV 等常量表经字段间接引用(如 ${t(tb.label)})。
+# 只提取「被 t(标识符.字段) 真正引用」的表, 不放宽为全部 label: 字面量,
+# 避免把非 i18n 文案(靶机预设等自带 labelEn 的结构)误计入覆盖率。
+# 先红后绿: 该形态曾漏掉 TASK_TABS 的 'LLM 记录'(英文界面回退中文)。
+_tab_refs = set(re.findall(r"\bt\(\s*([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*\)", html))
+if _tab_refs:
+    CJK0 = re.compile(r"[一-鿿]")
+    for tbl in ("TASK_TABS", "NAV"):
+        m = re.search(r"^const " + tbl + r"\s*=\s*\[", html, re.M)
+        if not m:
+            continue
+        tail = html[m.start():]
+        end = re.search(r"^\];", tail, re.M)
+        body = tail[: end.end()] if end else tail
+        for fld in {f for (_t, f) in _tab_refs}:
+            for lm in re.finditer(r"\b" + fld + r":\s*'((?:[^'\\]|\\.)*)'", body):
+                s = lm.group(1).replace("\\'", "'")
+                if CJK0.search(s):
+                    keys.add(s)
 
 # 解析 EN 词典键(逐行 "key": )
 en_keys = set()
