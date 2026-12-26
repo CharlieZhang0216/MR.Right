@@ -32,7 +32,7 @@ type Server struct {
 	jwtKey []byte
 
 	mu        sync.Mutex
-	planners  map[string]context.CancelFunc // taskID -> planner 停止
+	planners  map[string]*plannerReg // taskID -> planner 注册句柄(指针身份, 见 planner.go)
 	sandboxes map[string]string             // taskID -> runner 容器名
 	// ★ 活动意图时间窗(2026-11-20 报告证据溯源): taskID -> intentID -> 开始时间。
 	// runner step("worker started"/"worker finished") 维护; internalTraffic
@@ -95,7 +95,7 @@ func New(cfg Config) (*Server, error) {
 
 	s := &Server{
 		cfg: cfg, pool: pool, jwtKey: key,
-		planners:        map[string]context.CancelFunc{},
+		planners:        map[string]*plannerReg{},
 		sandboxes:       map[string]string{},
 		activeIntents:   map[string]map[string]time.Time{},
 		sseHub:          NewSSEHub(),
@@ -175,8 +175,8 @@ func (s *Server) recoverOnStartup() {
 func (s *Server) Close() {
 	// 停止全部 planner 并回收沙箱
 	s.mu.Lock()
-	for id, cancel := range s.planners {
-		cancel()
+	for id, reg := range s.planners {
+		reg.cancel()
 		delete(s.planners, id)
 	}
 	tasks := make([]string, 0, len(s.sandboxes))

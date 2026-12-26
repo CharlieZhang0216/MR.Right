@@ -39,6 +39,24 @@ func (s *Server) startPlanner(taskID string) {
 	s.startPlannerFrom(taskID, 0)
 }
 
+// plannerReg: planner 注册句柄。指针身份唯一 —— context.CancelFunc 是闭包,
+// 同一字面量产生的不同闭包 reflect 代码指针相同, 无法区分多次注册;
+// 用 *plannerReg 指针比对才能保证「旧协程退出只清理自己的注册」(PR-04)。
+type plannerReg struct {
+	cancel context.CancelFunc
+}
+
+// forgetPlannerIfSelf: 身份比对清理。旧协程退出可能晚于 resume 注册新协程,
+// 无条件 delete 会把新句柄删掉 —— 之后 pause/stop 找不到 cancel, 新协程失控
+// (继续派单/烧预算)。仅当当前注册就是自己时才删除; 幂等。
+func (s *Server) forgetPlannerIfSelf(taskID string, self *plannerReg) {
+	s.mu.Lock()
+	if s.planners[taskID] == self {
+		delete(s.planners, taskID)
+	}
+	s.mu.Unlock()
+}
+
 // startPlannerFrom: startRound>0 表示续跑(重启恢复/stop 后 start),
 // 轮次水位从 intents 表 max(round)+1 续接, 预算语义=任务累计轮次而非
 // 本次进程运行轮次(ADR-015b)。startRound=0 为全新任务从 1 开始。
@@ -55,14 +73,15 @@ func (s *Server) startPlannerFrom(taskID string, startRound int) {
 	gcancel()
 	s.mu.Lock()
 	if s.planners == nil { // 极简构造的 Server(测试夹具)也要安全
-		s.planners = map[string]context.CancelFunc{}
+		s.planners = map[string]*plannerReg{}
 	}
 	if _, ok := s.planners[taskID]; ok {
 		s.mu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s.planners[taskID] = cancel
+	reg := &plannerReg{cancel: cancel}
+	s.planners[taskID] = reg
 	s.mu.Unlock()
 
 	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status='running', updated_at=now() WHERE id=$1`, taskID)
@@ -71,7 +90,7 @@ func (s *Server) startPlannerFrom(taskID string, startRound int) {
 		msg = fmt.Sprintf("planner resumed at round %d (watermark from intents)", startRound)
 	}
 	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": msg})
-	go s.plannerLoop(ctx, taskID, startRound)
+	go s.plannerLoop(ctx, taskID, startRound, reg)
 }
 
 // resumeRound: 从 intents 水位计算续跑起点。无任何意图 → 1(全新)。
@@ -83,11 +102,11 @@ func (s *Server) resumeRound(ctx context.Context, taskID string) int {
 
 func (s *Server) stopPlanner(taskID string) {
 	s.mu.Lock()
-	cancel, ok := s.planners[taskID]
+	reg, ok := s.planners[taskID]
 	delete(s.planners, taskID)
 	s.mu.Unlock()
 	if ok {
-		cancel()
+		reg.cancel()
 	}
 	s.stopSandbox(taskID)
 	ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
@@ -103,11 +122,11 @@ func (s *Server) stopPlanner(taskID string) {
 // planner 的派单循环。在飞 runSandbox 用的是独立 ctx, 不受 cancel 影响。
 func (s *Server) pauseTask(taskID string) {
 	s.mu.Lock()
-	cancel, ok := s.planners[taskID]
+	reg, ok := s.planners[taskID]
 	delete(s.planners, taskID)
 	s.mu.Unlock()
 	if ok {
-		cancel()
+		reg.cancel()
 	}
 	ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
 	defer c()
@@ -143,32 +162,45 @@ var errTaskPaused = errors.New("task paused by operator")
 func (s *Server) finishTask(taskID, status, result string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, _ = s.pool.Exec(ctx, `UPDATE tasks SET status=$2, result=$3, updated_at=now() WHERE id=$1`, taskID, status, result)
-	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": "task " + status, "result": result})
-	// ★ P2-7: 任务终态推送。通知失败只记日志, 不影响任务收尾。
-	if status == "done" || status == "failed" {
-		s.emitNotify(ctx, taskID, "task_"+status, "", "任务"+status, truncateStr(result, 800),
-			map[string]any{"status": status})
+	// ★ CAS(PR-01/PR-02): 终态只允许从 running 转移。用户 stop/pause 先落库时,
+	// 后到的 planner 收尾不得把 stopped/paused 改写成 done/failed —— 用户意图优先。
+	// paused 不是终态: 覆盖它会让 resume 409(只有 paused 可 resume), 断点续跑失效。
+	tag, _ := s.pool.Exec(ctx, `UPDATE tasks SET status=$2, result=$3, updated_at=now() WHERE id=$1 AND status='running'`, taskID, status, result)
+	applied := tag.RowsAffected() > 0
+	// 活动留痕始终保留(诚实呈现 planner 的结论); 被用户控制抢占时如实标注,
+	// 不伪造「任务已 done/failed」—— 状态归用户, 结论归审计。
+	msg := "task " + status
+	if !applied {
+		msg = "planner finish (" + status + ") superseded by user control; task state preserved"
 	}
-	// ★ 流量佐证(ADR-009): 终态后用 egress 流量留痕对高危发现做服务端佐证(独立于执行面)
-	if status == "done" {
-		s.corroborateFindings(ctx, taskID)
+	s.logActivity(ctx, taskID, "", "system", map[string]any{"msg": msg, "result": result, "applied": applied})
+	// 终态推送/流量佐证/沙箱回收仅在实际转移成功时执行。被抢占说明用户已
+	// stop(沙箱已回收)或 pause(drain 语义: 不能杀在飞 worker), 重复执行会破坏语义。
+	if applied {
+		// ★ P2-7: 任务终态推送。通知失败只记日志, 不影响任务收尾。
+		if status == "done" || status == "failed" {
+			s.emitNotify(ctx, taskID, "task_"+status, "", "任务"+status, truncateStr(result, 800),
+				map[string]any{"status": status})
+		}
+		// ★ 流量佐证(ADR-009): 终态后用 egress 流量留痕对高危发现做服务端佐证(独立于执行面)
+		if status == "done" {
+			s.corroborateFindings(ctx, taskID)
+		}
+		s.stopSandbox(taskID)
 	}
-	s.stopSandbox(taskID)
-	s.mu.Lock()
-	delete(s.planners, taskID)
-	s.mu.Unlock()
+	// 注册句柄的清理由 plannerLoop 的 defer 按身份比对负责(forgetPlannerIfSelf),
+	// 这里不再无条件 delete —— 避免删掉 resume 注册的新协程句柄(PR-04)。
 }
 
-func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int) {
+func (s *Server) plannerLoop(ctx context.Context, taskID string, startRound int, reg *plannerReg) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[planner %s] panic: %v", taskID, r)
 			s.finishTask(taskID, "failed", fmt.Sprintf("planner panic: %v", r))
 		}
-		s.mu.Lock()
-		delete(s.planners, taskID)
-		s.mu.Unlock()
+		// ★ PR-04: 只清理自己的注册。旧协程退出晚于 resume 注册新协程时,
+		// 无条件 delete 会删掉新句柄 → 新协程失控。身份比对保证幂等且不误删。
+		s.forgetPlannerIfSelf(taskID, reg)
 	}()
 
 	prov, b, scope, goal, title, err := s.plannerContext(ctx, taskID)
