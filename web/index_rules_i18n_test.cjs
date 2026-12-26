@@ -85,6 +85,32 @@ test('RI-05 builtin rule messages have EN entries', () => {
   assert.deepEqual(missing, [], `missing EN entries for rule messages:\n${missing.join('\n')}`);
 });
 
+// RI-07: 技能库描述/边界经 t() 渲染(同为 DB 展示数据)
+test('RI-07 skill card renders description/boundaries through t()', () => {
+  const start = inlineScript.indexOf('function skillCard(');
+  assert.notEqual(start, -1, 'missing skillCard');
+  const body = inlineScript.slice(start, start + 3500);
+  assert.ok(/\$\{esc\(t\(sk\.description\)\)\}/.test(body), 'skill description must go through t()');
+  assert.ok(/\$\{esc\(t\(sk\.boundaries\)\)\}/.test(body), 'skill boundaries must go through t()');
+  // 方法论正文是 Markdown 长文, 不做逐句翻译; 但必须显式标注语言, 不能假装已译。
+  assert.ok(/skillBodyLangNote|方法论正文为中文/.test(body), 'skill body must disclose its language honestly');
+});
+
+// RI-08: 内置技能描述/边界有 EN 词条; 触发词是匹配键, 不得翻译
+test('RI-08 builtin skill descriptions/boundaries have EN entries, triggers untouched', () => {
+  const skillsGo = fs.readFileSync(path.join(ROOT, 'server', 'skills.go'), 'utf8');
+  const blk = skillsGo.slice(skillsGo.indexOf('var builtinSkills = []skillRow{'));
+  const desc = [...blk.matchAll(/Description:\s*"([^"]+)"/g)].map(m => m[1]);
+  const bnd = [...blk.matchAll(/Boundaries:\s*"([^"]+)"/g)].map(m => m[1]);
+  assert.ok(desc.length >= 4 && bnd.length >= 4, 'expected >=4 builtin skills');
+  const missing = [...desc, ...bnd].filter(s => !enKeys.has(s));
+  assert.deepEqual(missing, [], `missing EN entries for skills:\n${missing.join('\n')}`);
+  // 触发词参与服务端 goal 匹配 → 前端必须裸渲染, 不许经 t()
+  const card = inlineScript.slice(inlineScript.indexOf('function skillCard('), inlineScript.indexOf('function skillCard(') + 600);
+  assert.ok(/const trigs=\(sk\.triggers\|\|\[\]\)\.map\(x=>`<span[^`]*\$\{esc\(x\)\}/.test(card),
+    'triggers are functional match keys and must NOT be translated');
+});
+
 // RI-06: 翻译不得改写功能键 —— 规则名仍是匹配用的原值
 test('RI-06 translation never rewrites the rule_name functional key', () => {
   assert.ok(!/rule_name\s*=\s*t\(/.test(inlineScript), 'must not assign t() back to rule_name');

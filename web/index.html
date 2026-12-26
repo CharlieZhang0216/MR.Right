@@ -3934,12 +3934,12 @@ function skillCard(sk){
         ${sk.builtin?'':`<button class="btn btn-ghost btn-icon" title="${esc(t('删除技能'))}" onclick="deleteSkillUI('${esc(sk.id)}')">${ic('trash','ic ic-sm')}</button>`}
       </div>
     </div>
-    ${sk.description?`<p class="dim" style="margin:var(--sp-2) 0 0;font-size:12.5px">${esc(sk.description)}</p>`:''}
-    <div class="row wrap" style="gap:4px;margin-top:var(--sp-2)">${trigs}</div>
+    ${sk.description?`<p class="dim" style="margin:var(--sp-2) 0 0;font-size:12.5px">${esc(t(sk.description))}</p>`:''}
+    <div class="row wrap" style="gap:4px;margin-top:var(--sp-2);align-items:center">${LANG==='en'&&(sk.triggers||[]).some(x=>/[一-鿿]/.test(x))?`<span class="dim" style="font-size:10.5px">${t('触发词（含中文关键词，按原文匹配）')}:</span>`:''}${trigs}</div>
     ${phases?`<div class="row wrap" style="gap:4px;margin-top:4px">${phases}</div>`:''}
-    ${sk.boundaries?`<div class="dim" style="font-size:11.5px;margin-top:var(--sp-2)">${ic('shield','ic ic-sm')} ${esc(sk.boundaries)}</div>`:''}
+    ${sk.boundaries?`<div class="dim" style="font-size:11.5px;margin-top:var(--sp-2)">${ic('shield','ic ic-sm')} ${esc(t(sk.boundaries))}</div>`:''}
     <details style="margin-top:var(--sp-2)">
-      <summary class="dim" style="cursor:pointer;font-size:var(--fs-xs)">${t('查看方法论正文')}</summary>
+      <summary class="dim" style="cursor:pointer;font-size:var(--fs-xs)">${t('查看方法论正文')}${LANG==='en'&&/[一-鿿]/.test(sk.body||'')?` <span class="dim">· ${t('方法论正文为中文')}</span>`:''}</summary>
       <pre class="mono" style="font-size:11.5px;white-space:pre-wrap;word-break:break-word;margin:var(--sp-2) 0 0;max-height:260px;overflow-y:auto">${esc(sk.body||'')}</pre>
     </details>
   </div></div>`;

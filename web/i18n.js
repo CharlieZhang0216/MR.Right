@@ -1121,4 +1121,28 @@ window.I18N_EN = {
   "政府域名禁止作为测试目标": "Government domains are forbidden as test targets",
   "教育域名禁止作为测试目标": "Education domains are forbidden as test targets",
   "军事域名禁止作为测试目标": "Military domains are forbidden as test targets",
+
+  /* 技能库展示层 i18n。
+     ★ triggers 是服务端 goal 匹配键, 绝不翻译(前端裸渲染);
+       description / boundaries 是展示文案, 走 t()。
+     ★ body 是 Markdown 长方法论, 不做逐句机器翻译 —— 英文界面显式标注
+       「方法论正文为中文」, 诚实降级而不是假装已译。 */
+  "多步业务流滥用: 先走通正常流, 再乱序/重放/跨步/数值滥用":
+    "Multi-step business-flow abuse: walk the happy path first, then reorder / replay / cross-step / numeric abuse",
+  "水平/垂直越权矩阵: 角色×对象×操作逐格验证":
+    "Horizontal / vertical authorization matrix: verify every role × object × action cell",
+  "注入面系统扫测: SQLi/命令注入/路径穿越/SSTI 的证据化验证":
+    "Systematic injection sweep: evidence-backed verification of SQLi / command injection / path traversal / SSTI",
+  "攻击面侦察: 前端引用×真实流量交叉, 找出零流量业务面":
+    "Attack-surface recon: cross front-end references with real traffic to find zero-traffic business surfaces",
+  "只用授权账号与正常业务入口建立前置; 不扩大 scope, 不绕过审批":
+    "Establish preconditions only via authorized accounts and normal business entry points; never expand scope or bypass approvals",
+  "只用任务提供的角色凭据; 不猜测未授权凭据, 不扩大 scope":
+    "Use only the role credentials supplied by the task; never guess unauthorized credentials or expand scope",
+  "只做读取型/时间型验证载荷; 破坏性载荷走审批, 不扩大 scope":
+    "Read-only / time-based verification payloads only; destructive payloads require approval, never expand scope",
+  "只触达 scope 内主机; 枚举限速, 不绕过审批":
+    "Touch only in-scope hosts; rate-limit enumeration and never bypass approvals",
+  "方法论正文为中文": "methodology body is in Chinese",
+  "触发词（含中文关键词，按原文匹配）": "Trigger keywords (matched verbatim, incl. Chinese)",
 };
